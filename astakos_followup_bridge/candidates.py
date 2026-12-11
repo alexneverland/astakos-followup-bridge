@@ -14,6 +14,7 @@ from .candidate_rules import (
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
 CHANGE_ACTIONS = {"ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET", "ARCHIVE", "ARCHIVE_EXPIRED_SLOT"}
+NON_AUTO_ACTIVATE_STATUSES = frozenset({"proposed", "blocked", "needs_recheck", "needs_rebind_review"})
 PAGE_SIZE = 50
 SWEEP_SIZE = 25
 
@@ -531,7 +532,7 @@ class CandidateProcessor:
                 updated_cond["event_policy_expiry"] = decision.event_policy_expiry
             else:
                 updated_cond.pop("event_policy_expiry", None)
-            target_status = bound["status"] if bound["status"] in {"proposed", "blocked"} else "active"
+            target_status = bound["status"] if bound["status"] in NON_AUTO_ACTIVATE_STATUSES else "active"
             unchanged = (
                 bound["bound_fact_id"] == fact["id"]
                 and int(bound["bound_revision"]) == int(fact["revision"])
@@ -644,6 +645,16 @@ class CandidateProcessor:
             self._handle_tx_result(res, bound, scope)
         return decision.status, decision.reason
 
+    def _handle_superseded(self, conn, scope, case, fact, now):
+        children = {_tracked_id(value) for value in fact["children"]} - {""}
+        if len(children) > 1 and case and case["source_fact_id"] == fact["id"]:
+            if case["decision"] not in {"suppressed", "revoked"}:
+                self._save_state(conn, case, "proposed", "ambiguous_lineage", now)
+            for child in sorted(children)[:PAGE_SIZE]:
+                child_fact = self._fact(scope, child)
+                if child_fact is not None:
+                    self._link(conn, case["id"], child)
+
     def _consume(self, conn, scope, state, action, fact_id, now):
         existing = self._case(conn, fact_id)
         fact = self._fact(scope, fact_id)
@@ -652,16 +663,7 @@ class CandidateProcessor:
                 self._save_state(conn, existing, "revoked", "source_unavailable", now, clear=True)
             return
         if fact["status"] == "superseded":
-            children = {_tracked_id(value) for value in fact["children"]} - {""}
-            if len(children) > 1:
-                if existing and existing["source_fact_id"] == fact_id:
-                    if existing["decision"] not in {"suppressed", "revoked"}:
-                        self._save_state(conn, existing, "proposed", "ambiguous_lineage", now)
-                    for child in sorted(children)[:PAGE_SIZE]:
-                        child_fact = self._fact(scope, child)
-                        if child_fact is not None:
-                            self._link(conn, existing["id"], child)
-                return
+            self._handle_superseded(conn, scope, existing, fact, now)
             return  # The committed UPDATE/MERGE event supplies a new target.
         if fact["status"] != "active" or not is_interval_current(fact["valid_from"], fact["valid_until"], now):
             case = existing
@@ -787,6 +789,9 @@ class CandidateProcessor:
             fact = self._fact(scope, case["source_fact_id"])
             if fact is None or fact["status"] in {"forgotten", "archived"}:
                 self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+                continue
+            if fact["status"] == "superseded":
+                self._handle_superseded(conn, scope, case, fact, now)
                 continue
             if fact["status"] != "active" or not is_interval_current(fact["valid_from"], fact["valid_until"], now):
                 self._expire_or_hold_invalid(conn, scope, state, case, fact, now)

@@ -760,16 +760,21 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(runner.gate.evaluate_followup(held, ctx=p.owner, now=check_now).decision, "held_recheck")
             self.assertFalse(runner.verifier.verify(held["id"], ctx=p.owner, now=check_now, require_lease=False).ok)
 
-        # Valid date re-activates with new schedule; past date expires atomically.
+        # Valid date updates bound fact and schedule without auto-activating needs_recheck; past date expires.
         p.advance(1)
         fourth = p.update(third, "event_reconcile", {"followup_v1": {
             "category": "reply", "status": "pending", "start_at": "2026-12-16",
         }})
         p.tick()
-        [reactivated] = p.rows()
-        self.assertEqual(reactivated["bound_fact_id"], fourth)
-        self.assertEqual(reactivated["status"], "active")
-        self.assertEqual(reactivated["next_eval_at_utc"], "2026-12-13T08:03:00+00:00")
+        [still_held] = p.rows()
+        self.assertEqual(still_held["bound_fact_id"], fourth)
+        self.assertEqual(still_held["status"], "needs_recheck")
+        self.assertEqual(still_held["next_eval_at_utc"], "2026-12-13T08:03:00+00:00")
+        self.assertEqual(still_held["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
+        with p.open() as (_, store, _, runner):
+            check_now = datetime(2026, 12, 13, 9, 0, tzinfo=timezone.utc)
+            self.assertEqual(runner.gate.evaluate_followup(still_held, ctx=p.owner, now=check_now).decision, "held_recheck")
+            self.assertFalse(runner.verifier.verify(still_held["id"], ctx=p.owner, now=check_now, require_lease=False).ok)
 
         p.advance(1)
         p.update(fourth, "event_reconcile", {"followup_v1": {
@@ -881,6 +886,38 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
         with p.open() as (worker, _, _, _), patch.object(worker, "_fact", side_effect=AssertionError("reclassified")):
             self.assertEqual(worker.tick(), 0)
+
+    def test_classifier_upgrade_defers_superseded_source_beyond_page_size(self):
+        p = self.profile
+        p.enable()
+        first = p.add("paged_v1", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-13",
+        }})
+        p.tick()
+        with p.open() as (_, store, _, _):
+            store._conn.execute(
+                "UPDATE candidate_cases SET classifier='deterministic_v1' WHERE source_fact_id=?", (first,),
+            )
+            store._conn.commit()
+        for i in range(55):
+            p.add(f"spacer_{i:02d}", {})
+        p.advance(1)
+        second = p.update(first, "paged_v1", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-15",
+        }})
+        self.assertEqual(p.tick(), 50)
+        [mid_row] = p.rows()
+        self.assertEqual(mid_row["status"], "active")
+        [mid_case] = [c for c in p.cases() if c["followup_id"] == mid_row["id"]]
+        self.assertNotEqual(mid_case["decision"], "stale")
+        self.assertGreater(p.tick(), 0)
+        [final_row] = p.rows()
+        self.assertEqual(final_row["status"], "active")
+        self.assertEqual(final_row["bound_fact_id"], second)
+        self.assertEqual(final_row["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
+        self.assertEqual(final_row["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
+        [final_case] = [c for c in p.cases() if c["followup_id"] == final_row["id"]]
+        self.assertEqual(final_case["classifier"], CLASSIFIER_VERSION)
 
     def test_custom_quiet_hours_align_candidate_and_gate_and_revoke_grant(self):
         p = self.profile
