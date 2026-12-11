@@ -2,6 +2,11 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev4] — Date-aware rechecks (2026-12-11)
+
+- Cap automatic rechecks for date-only `followup_v1.start_at` at a configurable prior-day cutoff. Respect the event zone, validity, and quiet hours. Keep a proposal when there is no eligible pre-event window.
+- Keep existing grants compatible with the default `20:00` policy and retain schema v6. The Astakos Memory beta.5 and beta.6 envelopes use the same contract.
+
 ## [0.1.0.dev3] — Milestone M5: Automatic Follow-up Intelligence (2026-12-11)
 
 - **Version & Packaging (`0.1.0.dev3`)**: Bumped Python package (`pyproject.toml`, `astakos_followup_bridge/__init__.py`) and Hermes self-contained plugin manifest (`plugin.yaml`) to `0.1.0.dev3`, with `tzdata>=2024.1; sys_platform == 'win32'` declared for Windows timezones and fenced profile-local package loading (`M4.1`).

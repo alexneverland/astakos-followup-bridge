@@ -1,7 +1,7 @@
 """Deterministic mapping from a small Astakos v3 structured projection."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
 import re
@@ -55,6 +55,9 @@ SCHEDULE_FIELDS = (
 )
 SAFE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 CLASSIFIER_VERSION = "deterministic_v1"
+DEFAULT_EVENT_RECHECK_CUTOFF = "20:00"
+EVENT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+EVENT_CUTOFF = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 
 def canonical(value):
@@ -121,7 +124,7 @@ def source_veto(value):
 def project_structure(raw):
     """Discard unrelated private structured fields before candidate classification."""
     keys = {"category", "kind", "type", "status", "state", "assertion", "modality",
-            "requires_preparation", "episode_key"} | NON_ASSERTIONS
+            "requires_preparation", "episode_key", "timezone"} | NON_ASSERTIONS
     keys |= {path for path, _, _ in SCHEDULE_FIELDS if "." not in path}
 
     def fields(mapping):
@@ -143,7 +146,66 @@ def project_structure(raw):
     return selected
 
 
-def classify(fact, recheck_hours, now):
+def _wall_instant(day, clock, zone):
+    wall = datetime.combine(day, clock)
+    possible = (wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc) for fold in (0, 1))
+    # Round-trip rejects skipped wall times. For repeated times use the earlier instant.
+    return min((dt for dt in possible if dt.astimezone(zone).replace(tzinfo=None) == wall), default=None)
+
+
+def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until):
+    # The Send Gate module imports the store, which imports this module via authz.
+    from .gate import SendGatePolicy, resolve_gate_tzinfo
+
+    now = now.astimezone(timezone.utc)
+    if valid_until is not None and valid_until <= now:
+        return "stale", "time_passed", None
+    gate = SendGatePolicy()
+    if zone_name is None:
+        zone_name = gate.timezone
+    if not isinstance(zone_name, str) or not isinstance(cutoff, str) or not EVENT_CUTOFF.fullmatch(cutoff):
+        return "proposed", "clarify_time", None
+    try:
+        day = date.fromisoformat(value)
+        zone = resolve_gate_tzinfo(zone_name)
+        event_limit = _wall_instant(day, time.min, zone)
+        cap = _wall_instant(day - timedelta(days=1), time.fromisoformat(cutoff), zone)
+        local_day = now.astimezone(zone).date()
+    except (ValueError, OverflowError):
+        return "proposed", "clarify_time", None
+    if day < local_day:
+        return "stale", "time_passed", None
+    if event_limit is None or cap is None or (fact.get("valid_until") and valid_until is None):
+        return "proposed", "clarify_time", None
+    if hours is None:
+        return "proposed", "missing_schedule", None
+    observed = _instant(fact.get("observed_at"))
+    if observed is None or observed > now:
+        return "proposed", "invalid_observation_time", None
+
+    limit = min(event_limit, valid_until) if valid_until is not None else event_limit
+    target = max(now, min(observed + timedelta(hours=hours), cap))
+    if target >= limit:
+        return "proposed", "no_pre_event_window", None
+
+    # Search on the UTC timeline so repeated or skipped wall hours cannot delay past the event date.
+    minute = timedelta(minutes=1)
+    schedule = target
+    search_end = min(limit, target + timedelta(hours=48))
+    while schedule < search_end and gate.is_quiet_hour(schedule)[0]:
+        schedule = schedule.replace(second=0, microsecond=0) + minute
+    if schedule < search_end:
+        return "eligible", "event_policy_recheck", schedule.isoformat()
+    # A configured cutoff in evening quiet hours can still leave time earlier that evening.
+    before = target.replace(second=0, microsecond=0) - minute
+    while before >= max(now, target - timedelta(hours=48)) and gate.is_quiet_hour(before)[0]:
+        before -= minute
+    if before >= max(now, target - timedelta(hours=48)):
+        return "eligible", "event_policy_recheck", before.isoformat()
+    return "proposed", "no_pre_event_window", None
+
+
+def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF):
     """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
     if fact.get("source_veto"):
         return Decision("rejected", "source_veto")
@@ -196,6 +258,17 @@ def classify(fact, recheck_hours, now):
     present = [(field, rule, offset, raw) for field, rule, offset in SCHEDULE_FIELDS
                for found, raw in [extract_json_path(data, field)] if found and raw is not None]
     valid_until = _instant(fact.get("valid_until"))
+    start_date = data.get("start_at")
+    if (prefix == "followup_v1." and len(present) == 1 and present[0][0] == "start_at"
+            and isinstance(start_date, str) and EVENT_DATE.fullmatch(start_date)):
+        zone_name = data.get("timezone", structured.get("timezone"))
+        outcome, reason, next_at = _date_recheck(
+            fact, start_date, zone_name, event_recheck_cutoff, recheck_hours.get(category), now, valid_until,
+        )
+        return Decision(outcome, reason, category, trigger, next_at=next_at, episode=episode,
+                        schedule_policy="event_policy_recheck" if next_at else "",
+                        semantic=fingerprint([category, status, start_date, zone_name, event_recheck_cutoff,
+                                              recheck_hours.get(category), next_at]))
     if present:
         field, rule, offset, value = present[0]
         anchor = _instant(value)

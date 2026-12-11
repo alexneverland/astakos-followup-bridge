@@ -7,7 +7,10 @@ from uuid import uuid4
 
 from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_current
 from .bridge_store import OPEN_STATUSES, utc_now
-from .candidate_rules import CATEGORIES, CLASSIFIER_VERSION, SAFE_ID, canonical, classify, fingerprint
+from .candidate_rules import (
+    CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
+    canonical, classify, fingerprint,
+)
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
 CHANGE_ACTIONS = {"ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET", "ARCHIVE", "ARCHIVE_EXPIRED_SLOT"}
@@ -20,6 +23,7 @@ class AutomaticPolicy:
     ceiling: int = 0
     include_unscoped: bool = False
     recheck_hours: dict[str, int] = field(default_factory=dict)
+    event_recheck_cutoff: str = DEFAULT_EVENT_RECHECK_CUTOFF
 
     @classmethod
     def load(cls, read):
@@ -30,13 +34,15 @@ class AutomaticPolicy:
             raise ValueError("invalid_automatic_policy")
         detect, create, enroll, unscoped = switches
         hours = read("automatic_recheck_hours", {})
+        cutoff = read("automatic_event_recheck_cutoff", DEFAULT_EVENT_RECHECK_CUTOFF)
         if (
             create and not detect or enroll and not create or not isinstance(hours, dict)
+            or not isinstance(cutoff, str) or not EVENT_CUTOFF.fullmatch(cutoff)
             or any(key not in CATEGORIES or type(value) is not int or not 1 <= value <= 720
                    for key, value in hours.items())
         ):
             raise ValueError("invalid_automatic_policy")
-        return cls(int(detect) + int(create) + int(enroll), unscoped, dict(hours))
+        return cls(int(detect) + int(create) + int(enroll), unscoped, dict(hours), cutoff)
 
 
 def scope_key(config):
@@ -49,7 +55,10 @@ def _consent_key(config):
 
 def _signature(config):
     policy = config.automatic
-    return fingerprint([config.recipient, policy.ceiling, policy.include_unscoped, policy.recheck_hours])
+    fields = [config.recipient, policy.ceiling, policy.include_unscoped, policy.recheck_hours]
+    if policy.event_recheck_cutoff != DEFAULT_EVENT_RECHECK_CUTOFF:
+        fields.append(policy.event_recheck_cutoff)
+    return fingerprint(fields)
 
 
 def _read_state(conn, key):
@@ -428,7 +437,8 @@ class CandidateProcessor:
 
     def _consider(self, conn, scope, state, existing, fact, now):
         fact_id = fact["id"]
-        decision = classify(fact, self.config.automatic.recheck_hours, now)
+        policy = self.config.automatic
+        decision = classify(fact, policy.recheck_hours, now, event_recheck_cutoff=policy.event_recheck_cutoff)
         parents = {}
         for raw in fact["parents"][:PAGE_SIZE]:
             parent_id = _tracked_id(raw)

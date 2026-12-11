@@ -23,3 +23,5 @@ plugins:
         # delivery 48, repair 72, commitment 24, task 24, dependency 72,
         # administrative 72, recheck 24. Deadline/appointment require explicit time.
         automatic_recheck_hours: {}
+        # Local time on the day before an event with a date but no known time.
+        automatic_event_recheck_cutoff: "20:00"
