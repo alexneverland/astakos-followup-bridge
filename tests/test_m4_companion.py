@@ -273,6 +273,57 @@ class M4CompanionTests(unittest.TestCase):
         with self.queue() as queue:
             self.assertEqual(queue.wake(), f"retry ids {fid} generation 2")
 
+    def test_owner_link_revoked_after_wake_blocks_model_egress(self):
+        _, fid = self.create()
+        links = self.home / "astakos_memory" / "owner-links.json"
+        with self.queue() as queue:
+            signal = queue.wake()
+            links.write_text(json.dumps({"telegram": {"999000222": "owner_2"}}), encoding="utf-8")
+            model = Mock()
+            self.assertEqual(queue.review(signal, model), "tool_failure")
+            model.assert_not_called()
+            _, state = queue.read()
+            self.assertIsNone(state["batch"])
+            self.assertEqual(state["evaluations"], 0)
+            self.assertEqual(state["items"][fid]["outcome"], "tool_failure")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.assertEqual(queue.store.get_delivery_attempts(fid, ctx=self.owner), [])
+
+    def test_owner_link_revoked_during_inference_claim_blocks_model_egress(self):
+        _, fid = self.create()
+        links = self.home / "astakos_memory" / "owner-links.json"
+        with self.queue() as queue:
+            signal = queue.wake()
+            commit = queue.commit
+
+            def revoke_after_commit(raw, state, versions=None):
+                committed = commit(raw, state, versions)
+                if committed and state["evaluations"] == 1 and state["batch"] is not None:
+                    links.write_text(json.dumps({"telegram": {"555000111": "owner_2"}}), encoding="utf-8")
+                return committed
+
+            model = Mock()
+            with patch.object(queue, "commit", side_effect=revoke_after_commit):
+                self.assertEqual(queue.review(signal, model), "tool_failure")
+            model.assert_not_called()
+            _, state = queue.read()
+            self.assertIsNone(state["batch"])
+            self.assertEqual(state["items"][fid]["outcome"], "tool_failure")
+            self.assertEqual(queue.runner.transport.calls, [])
+
+    def test_owner_link_revoked_during_model_discards_decision(self):
+        _, fid = self.create()
+        links = self.home / "astakos_memory" / "owner-links.json"
+        with self.queue() as queue:
+            def model(_data):
+                links.unlink()
+                return canonical({fid: {"action": "send"}})
+
+            self.assertEqual(queue.review(queue.wake(), model), "tool_failure")
+            _, state = queue.read()
+            self.assertEqual(state["items"][fid]["outcome"], "tool_failure")
+            self.assertEqual(queue.runner.transport.calls, [])
+
     def test_shadow_handles_legacy_uncertainty_without_counting_a_send(self):
         _, fid = self.create()
         with self.queue() as queue:

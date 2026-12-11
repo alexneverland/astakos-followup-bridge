@@ -8,6 +8,7 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 - Added a paused Hermes script-only job definition, deterministic wake signal, local digest and host-model shadow review with fenced generations and capped backoff.
 - Added profile-specific configuration and storage without a schema migration. Actual sends remain disabled by the M4 companion.
 - Added isolated Hermes compatibility tests and shadow installation and rollback instructions.
+- PR #1 P1: reload owner-link authorization before inference accounting and immediately before model handoff, retaining post-inference validation. Revocation fails closed; the external inference boundary is not atomic with the local policy file.
 
 ## Milestone M3 & M3.1 — Send Gate, Delivery Hardening & Post-Claim Dispatch Barrier
 - **Schema v5 (`bridge_store.py`)**:

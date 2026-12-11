@@ -309,10 +309,16 @@ class ReviewQueue:
             now = self.clock()
             if now.timestamp() >= batch["started_at"] + REVIEW_LEASE_SECONDS:
                 return "expired"
+            # The runner holds a snapshot of owner links. Re-read the current
+            # profile policy before accounting for inference and again after the
+            # durable claim, immediately before private data leaves the process.
+            # A revocation or unreadable policy must fail closed.
+            self.config.links()
             state["evaluations"] += 1
             if not self.commit(claimed, state, batch["versions"]):
                 return "fenced"
             claimed = canonical(state)
+            self.config.links()
             try:
                 raw_decisions = model(data)
             except TimeoutError:
