@@ -2,6 +2,13 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev3] — Milestone M5: Automatic Follow-up Intelligence (2026-12-11)
+
+- **Version & Packaging (`0.1.0.dev3`)**: Bumped Python package (`pyproject.toml`, `astakos_followup_bridge/__init__.py`) and Hermes self-contained plugin manifest (`plugin.yaml`) to `0.1.0.dev3`, with `tzdata>=2024.1; sys_platform == 'win32'` declared for Windows timezones and fenced profile-local package loading (`M4.1`).
+- **Schema v6 & Durable Processing (`bridge_store.py`, `candidates.py`)**: Atomic `v5 -> v6` migration adding `candidate_cases` and `candidate_fact_links`, explicit owner opt-in epoch & consent tracking, incremental `curator_log` cursor/anchor/mutation-sequence checkpoints, lineage-aware deduplication, cancellation/dismissal tombstones, and `FORGET`/purge/restore handling.
+- **Zero-LLM Classification & Explicit Opt-In (`candidate_rules.py`, `hermes_plugin.py`, `hermes_cron.py`)**: Deterministic Greek/Greeklish/English candidate recognition inside `bridge-tick.py` (0 additional LLM classification calls), one-time owner activation via `/bridge auto enable detect|create|enroll` in the linked Telegram DM, `/bridge auto proposals|dismiss|off`, shadow review integration (`shadow_mode: true`, `live_delivery_enabled: false`), and Autonomous parallel coexistence diagnostics (`AutonomousCoexistenceReader` + overlap/counterfactual metrics; temporary inter-system duplicates accepted during comparative evaluation while Bridge internal delivery safety guarantees remain mandatory).
+- **Astakos Memory `v0.2.0-beta.5` Compatibility & Benchmark Caveat (`docs/M5_BENCHMARK.md`, `tests/test_m5_benchmark.py`)**: Verified against Astakos Memory `v0.2.0-beta.5` (`followup_v1` support inside the existing curator invocation). On the 51-case synthetic corpus (`29` pending), baseline curator fixtures yield `23/29` recognized (`19` enrolled, `4` proposed, `6` missed `b16`–`b21`, `0` false positives), while mocked `beta.5` `followup_v1` replay covers `29/29` (`0` false positives) — measuring deterministic schema/adapter compatibility on synthetic fixtures, not live LLM recall.
+
 ## Milestone M4 — Hermes companion preview
 
 - Added owner-bound plugin tools and `/bridge` commands, including explicit scheduled enrollment and manual rebind, restore and uncertain close.

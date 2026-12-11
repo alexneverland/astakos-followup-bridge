@@ -2,7 +2,7 @@
 
 ## Architecture & Invariants
 1. **Strict Separation from Core Systems**:
-   - Never modify `astakos-memory` (`v0.2.0-beta.4`), `hermes-autonomous`, or active Hermes profiles/databases when developing this repository.
+   - Never modify `astakos-memory` (`v0.2.0-beta.5`), `hermes-autonomous`, or active Hermes profiles/databases when developing this repository.
    - `AstakosReadOnlyClient` opens Astakos SQLite strictly with `?mode=ro` and `PRAGMA query_only=ON`. Do not write to `astakos_memory.db`.
 2. **Zero-LLM Deterministic Reconciler**:
    - All M2/M2.1 logic in `reconciler.py` and `structured_rules.py` MUST remain purely deterministic and offline. Never extract dates/times from free-text `content`.
@@ -30,6 +30,13 @@
 - Preserve the Bridge journal when a worker crashes. Fence model completion with a generation and lifecycle versions. Keep retry times internal and monitor stdout canonical.
 - Defer legacy owner dispatch recovery that would set a real cooldown. Preserve existing Astakos Memory and Hermes Autonomous data and settings during development and testing.
 
+## M5 automatic detection
+
+- Keep opt-in ceilings off by default. A verified owner grant, source/channel scope and policy epoch must authorize auto creation and enrollment.
+- Restrict candidate discovery to committed hints and bounded, structured projections. Keep raw fact prose and Curator log reasons out of candidate state and diagnostics.
+- Persist candidate changes, automatic enrollment and cursor advancement atomically in Bridge SQLite. Use synthetic `v0.2.0-beta.5` curator replay and exercise the real Hermes integration with mocked inference.
+- Preserve the Windows bootstrap workaround and delivery barriers. Live activation belongs to the separately approved pilot.
+
 ## Verification
 
 Run the full unittest suite on system Python 3.14.10 and on the Python 3.14.9 venv of the **running** Hermes gateway. Discover the venv from the gateway process. Run the actual Hermes API cases under the Hermes interpreter with `BRIDGE_TEST_HERMES=1` and `HERMES_HOME` set to a disposable home before importing Hermes.
@@ -42,4 +49,4 @@ $env:HERMES_HOME = $DisposableTestProfile
 git diff --check
 ```
 
-Use synthetic storage and mocked inference and transports. Keep the M4 changes local and uncommitted pending independent review. Installation requires separate approval.
+Use synthetic storage and mocked inference and transports. Keep work on its feature branch pending independent review. Installation requires separate approval.

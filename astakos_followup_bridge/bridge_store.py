@@ -34,7 +34,7 @@ from .secrets import (
 )
 from .structured_rules import validate_condition_rules
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 OPEN_STATUSES = frozenset(
     {"proposed", "active", "blocked", "needs_recheck", "needs_rebind_review", "uncertain_sent"}
@@ -505,6 +505,46 @@ def _apply_migration_v5(conn: sqlite3.Connection, now_iso: str) -> None:
     )
 
 
+def _apply_migration_v6(conn: sqlite3.Connection, now_iso: str) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS candidate_cases (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            case_key TEXT NOT NULL,
+            source_fact_id TEXT NOT NULL,
+            source_revision INTEGER NOT NULL,
+            semantic TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            trigger_kind TEXT NOT NULL DEFAULT '',
+            decision TEXT NOT NULL CHECK(decision IN
+                ('detected','rejected','proposed','accepted','enrolled','stale','revoked','suppressed')),
+            reason TEXT NOT NULL,
+            classifier TEXT NOT NULL,
+            schedule_policy TEXT NOT NULL DEFAULT '',
+            next_eval_at TEXT,
+            deadline TEXT,
+            policy_epoch INTEGER NOT NULL,
+            state_version INTEGER NOT NULL DEFAULT 1,
+            followup_id TEXT REFERENCES followups(id),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(scope, case_key)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS candidate_fact_links (
+            scope TEXT NOT NULL,
+            fact_id TEXT NOT NULL,
+            candidate_id TEXT NOT NULL REFERENCES candidate_cases(id),
+            PRIMARY KEY(scope, fact_id)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_candidates_scope_id ON candidate_cases(scope, id)")
+    conn.execute(
+        "UPDATE cursor_meta SET value = '6', updated_at = ? WHERE key = 'schema_version'", (now_iso,),
+    )
+
+
 class BridgeStore:
     """Single-file SQLite WAL store for Astakos Follow-up Bridge."""
 
@@ -647,6 +687,8 @@ class BridgeStore:
                 _apply_migration_v4(conn, now_iso)
             if current < 5:
                 _apply_migration_v5(conn, now_iso)
+            if current < 6:
+                _apply_migration_v6(conn, now_iso)
 
         self._write_tx("migrate_schema", _migrate)
 
@@ -817,8 +859,14 @@ class BridgeStore:
         source_channel: str = "",
         astakos_client: Optional[AstakosReadOnlyClient] = None,
         now: Optional[datetime] = None,
+        _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Create a fact-bound follow-up verified strictly against Astakos DB as single source of truth."""
+        if _candidate_transaction is not None and (
+            _candidate_transaction is not self._conn or not self._conn.in_transaction
+            or not ctx.scheduled_review_only or actor != "m5_policy"
+        ):
+            raise RuntimeError("invalid_candidate_transaction")
         if not ctx.profile_id:
             return {"status": "rejected", "reason": "missing_profile_context"}
         if not ctx.owner_user_id:
@@ -920,6 +968,11 @@ class BridgeStore:
         except (ValueError, TypeError):
             return {"status": "rejected", "reason": "invalid_fact_valid_until"}
 
+        if _candidate_transaction is not None and (
+            not fact or fact.get("structured_sha256") != auth_struct_sha
+            or verified_primary.get("verification_state") != "user_confirmed"
+        ):
+            return {"status": "rejected", "reason": "candidate_source_changed"}
         if fact is not None:
             mismatch = self._verify_fact_optimistic_match(
                 fact,
@@ -1122,6 +1175,8 @@ class BridgeStore:
                 "dedup_key": eff_dedup,
             }
 
+        if _candidate_transaction is not None:
+            return _tx(_candidate_transaction)
         return self._write_tx("create_followup", _tx)
 
     def get_followup(
@@ -1168,7 +1223,9 @@ class BridgeStore:
         params: List[Any] = [ctx.profile_id, ctx.owner_user_id]
         if ctx.scheduled_review_only:
             where.append("delivery_channel = ? AND json_type(condition_json, '$.bridge_m4_review') = 'true'")
-            params.append(caller_ch)
+            where.append("(json_extract(condition_json, '$.bridge_m5_grant') IS NULL OR "
+                         "(? != '' AND json_extract(condition_json, '$.bridge_m5_grant') = ?))")
+            params.extend((caller_ch, ctx.candidate_grant, ctx.candidate_grant))
         if statuses:
             valid = [s for s in statuses if s in ALL_STATUSES]
             if not valid:
@@ -1224,7 +1281,9 @@ class BridgeStore:
         params: List[Any] = [ctx.profile_id, ctx.owner_user_id, *open_list]
         if ctx.scheduled_review_only:
             where.append("delivery_channel = ? AND json_type(condition_json, '$.bridge_m4_review') = 'true'")
-            params.append(caller_ch)
+            where.append("(json_extract(condition_json, '$.bridge_m5_grant') IS NULL OR "
+                         "(? != '' AND json_extract(condition_json, '$.bridge_m5_grant') = ?))")
+            params.extend((caller_ch, ctx.candidate_grant, ctx.candidate_grant))
         if after_id:
             where.append("id > ?")
             params.append(str(after_id))
@@ -1504,7 +1563,14 @@ class BridgeStore:
         record_event_if_same_status: bool = False,
         scheduled_review: Optional[bool] = None,
         now: Optional[datetime] = None,
+        _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
+        if _candidate_transaction is not None and (
+            _candidate_transaction is not self._conn or not self._conn.in_transaction
+            or actor != "m5_policy" or not ctx.scheduled_review_only
+            or new_status not in {"completed", "cancelled"}
+        ):
+            raise RuntimeError("invalid_candidate_transaction")
         if new_status not in ALL_STATUSES:
             return {"status": "rejected", "reason": "invalid_status"}
         if scheduled_review is not None and (type(scheduled_review) is not bool or ctx.scheduled_review_only):
@@ -1567,6 +1633,9 @@ class BridgeStore:
             enrollment_changed = scheduled_review is not None and (
                 condition.get("bridge_m4_review") is True
             ) != scheduled_review
+            if scheduled_review is not None and "bridge_m5_grant" in condition:
+                enrollment_changed = True
+                condition.pop("bridge_m5_grant")
             if enrollment_changed:
                 condition["bridge_m4_review"] = scheduled_review
                 condition["bridge_m4_enrollment"] = cur["state_version"] + 1
@@ -1625,6 +1694,8 @@ class BridgeStore:
                 "new_status": new_status,
             }
 
+        if _candidate_transaction is not None:
+            return _tx(_candidate_transaction)
         return self._write_tx("transition_status", _tx)
 
     def rebind_followup(

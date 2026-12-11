@@ -946,6 +946,33 @@ class M4CompanionTests(unittest.TestCase):
                     Path(payload["mod_file"]).resolve().is_relative_to(pkg_dst.resolve())
                 )
 
+            preloaded = shadow_probe.replace(
+                "sys.path.append(sys.argv[3]); ",
+                "import astakos_followup_bridge.hermes_cron; sys.path.append(sys.argv[3]); ",
+            )
+            for script_name in ("bridge-tick.py", "bridge-wake.py", "bridge-digest.py"):
+                args = [sys.executable, "-I", "-c", preloaded, str(scripts_dir / script_name),
+                        str(stale_root), str(plugin_dir)]
+                proc = subprocess.run(args, capture_output=True, text=True, env=clean_env, check=True)
+                loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+                self.assertTrue(Path(loaded["mod_file"]).resolve().is_relative_to(pkg_dst.resolve()))
+
+            cycle = pkg_dst / "cycle"
+            dangling = pkg_dst / "dangling.py"
+            for link, dest in ((cycle, cycle.name), (dangling, "missing.py")):
+                try:
+                    link.symlink_to(dest)
+                except OSError:
+                    continue
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-I", str(scripts_dir / "bridge-tick.py")],
+                        capture_output=True, text=True, env=clean_env, check=True,
+                    )
+                    self.assertEqual(json.loads(proc.stdout), {"bridge": "unavailable", "wakeAgent": False})
+                finally:
+                    link.unlink()
+
             # 2. Broken profile-local package raises ImportError instead of falling back to stale_root
             broken_home = root / "broken_home"
             broken_plugin = broken_home / "plugins" / "astakos-followup-bridge"
@@ -1198,28 +1225,29 @@ if {reconcile!r}:
     assert ok is True, 'expected True'
     assert sys.prefix != sys.base_prefix
     assert os.environ.get('HERMES_DISABLE_LAZY_INSTALLS') == '1'
-import agent.process_bootstrap as pb
-assert callable(pb.build_keepalive_http_client)
-import agent.auxiliary_client as ac
-with ac.aux_probe_mode():
-    client, _model = ac.get_text_auxiliary_client()
-    assert client is not None
+from unittest.mock import patch
+
+def guarded_activation(*args, **kwargs):
+    if sys.prefix == sys.base_prefix or os.environ.get("HERMES_DISABLE_LAZY_INSTALLS") != "1":
+        raise RuntimeError("synthetic unsafe bootstrap overlay")
+
+with (
+    patch("pm.environments.activate_dependencies", side_effect=guarded_activation) as activation,
+    patch("hermes_cli._early_recovery.recover_if_needed"),
+    patch("hermes_cli.venv_sync.prepare_launch", return_value=None),
+):
+    import agent.process_bootstrap as pb
+    assert callable(pb.build_keepalive_http_client)
+    activation.assert_called_once()
 print('PROBE_OK')
 """
                 return subprocess.run(
                     [argv[0], "-c", probe], env=env, capture_output=True, text=True, timeout=30,
                 )
 
-            # Without reconciliation, importing agent.process_bootstrap -> hermes_bootstrap exits with 1
-            # only when the host workspace uses the base-python overlay (no committed_venv on workspace).
-            from pm.environments import committed_venv
-            from hermes_cli._startup_fast import project_root_str
-            ws_root = Path(project_root_str())
-            uncommitted_overlay = (committed_venv(ws_root) is None)
-            if uncommitted_overlay:
-                without = run_probe(reconcile=False)
-                self.assertEqual(without.returncode, 1, without.stdout + without.stderr)
-                self.assertIn("no dependency environment is committed", without.stderr)
+            without = run_probe(reconcile=False)
+            self.assertNotEqual(without.returncode, 0, without.stdout + without.stderr)
+            self.assertIn("synthetic unsafe bootstrap overlay", without.stderr)
 
             with_fix = run_probe(reconcile=True)
             self.assertEqual(with_fix.returncode, 0, with_fix.stdout + with_fix.stderr)

@@ -815,7 +815,7 @@ class M31DeliveryHardeningTests(unittest.TestCase):
         upgraded = BridgeStore(v4_db, astakos_client=self.ro)
         self.addCleanup(upgraded.close)
         self.assertEqual(upgraded.get_schema_version(), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 5)
+        self.assertGreaterEqual(SCHEMA_VERSION, 5)
         self.assertEqual(upgraded.quick_check(), "ok")
         self.assertIsNotNone(upgraded.get_followup("fu_v4", ctx=self.bctx_tg))
 
