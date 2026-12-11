@@ -919,6 +919,68 @@ class M5CandidateTests(unittest.TestCase):
         [final_case] = [c for c in p.cases() if c["followup_id"] == final_row["id"]]
         self.assertEqual(final_case["classifier"], CLASSIFIER_VERSION)
 
+    def test_stale_expiration_defers_when_source_recovers_mid_transaction(self):
+        p = self.profile
+        p.enable()
+        fact = p.add("recover_race", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-13",
+        }})
+        p.tick()
+        [row] = p.rows()
+        p.advance(1)
+        p.update(fact, "recover_race", {
+            "followup_v1": {"category": "reply", "status": "pending", "start_at": "2026-12-15"},
+        })
+        expired_vu = (p.now - timedelta(minutes=1)).isoformat()
+        with p.memory._lock:
+            latest_id = p.memory._conn.execute(
+                "SELECT id FROM facts WHERE slot_key='recover_race' AND status='active'",
+            ).fetchone()["id"]
+            p.memory._conn.execute("UPDATE facts SET valid_until=? WHERE id=?", (expired_vu, latest_id))
+            p.memory._conn.commit()
+        with p.open() as (worker, store, _, _):
+            orig_fact = worker._fact
+            calls = []
+
+            def racing_fact(scope, target_id):
+                res = orig_fact(scope, target_id)
+                if target_id == latest_id:
+                    calls.append(1)
+                    if len(calls) >= 2 and res is not None:
+                        return {**res, "revision": res["revision"] + 1, "valid_until": None}
+                return res
+
+            with patch.object(worker, "_fact", side_effect=racing_fact):
+                with self.assertRaisesRegex(RuntimeError, "candidate_close_deferred"):
+                    worker.tick()
+            self.assertEqual(store.get_followup(row["id"], ctx=p.owner)["status"], "active")
+
+    def test_unconfirmed_update_clears_stale_event_policy_expiry_on_needs_recheck(self):
+        p = self.profile
+        p.enable()
+        first = p.add("unconfirmed_boundary", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
+        p.advance(1)
+        second = p.update(first, "unconfirmed_boundary", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-15",
+        }})
+        with p.memory._lock:
+            p.memory._conn.execute(
+                "UPDATE facts SET verification_state='assistant_inferred' WHERE id=?", (second,),
+            )
+            p.memory._conn.commit()
+        p.tick()
+        [held] = p.rows()
+        self.assertEqual(held["status"], "needs_recheck")
+        self.assertNotIn("event_policy_expiry", held["condition"])
+        with p.open() as (_, _, _, runner):
+            dec = runner.gate.evaluate_followup(held, ctx=p.owner, now=datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc))
+            self.assertEqual(dec.decision, "held_recheck")
+
     def test_custom_quiet_hours_align_candidate_and_gate_and_revoke_grant(self):
         p = self.profile
         self.assertEqual(p.enable()["status"], "enabled")

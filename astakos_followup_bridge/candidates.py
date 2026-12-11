@@ -485,6 +485,18 @@ class CandidateProcessor:
                             fact["status"] == "active" and vf_dt is not None and vf_dt > now.astimezone(timezone.utc)
                         )
                         target_status = "needs_recheck" if not_yet_valid else "expired"
+                        if target_status == "expired":
+                            latest = self._fact(scope, fact["id"])
+                            if (
+                                latest is None
+                                or int(latest["revision"]) != int(fact["revision"])
+                                or latest["status"] != fact["status"]
+                                or (
+                                    latest["status"] == "active"
+                                    and is_interval_current(latest["valid_from"], latest["valid_until"], now)
+                                )
+                            ):
+                                raise RuntimeError("candidate_close_deferred")
                         res = self.store.transition_status(
                             bound["id"],
                             target_status,
@@ -571,6 +583,21 @@ class CandidateProcessor:
             return ("enrolled" if enrolled else "accepted"), "bound_reconcile"
 
         if decision.status == "stale":
+            latest = self._fact(scope, fact["id"])
+            if (
+                latest is None
+                or int(latest["revision"]) != int(fact["revision"])
+                or latest["status"] != "active"
+                or not is_interval_current(latest["valid_from"], latest["valid_until"], now)
+                or classify(
+                    latest,
+                    self.config.automatic.recheck_hours,
+                    now,
+                    event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
+                    gate_policy=self.gate_policy,
+                ).status != "stale"
+            ):
+                raise RuntimeError("candidate_close_deferred")
             res = self.store.transition_status(
                 bound["id"],
                 "expired",
@@ -639,6 +666,7 @@ class CandidateProcessor:
                 clear_deadline=True,
                 event_type="CANDIDATE_HELD_RECHECK",
                 reason=decision.reason,
+                condition=updated_cond,
                 _candidate_transaction=conn,
                 now=now,
             )

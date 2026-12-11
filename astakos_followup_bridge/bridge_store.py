@@ -1562,6 +1562,7 @@ class BridgeStore:
         respect_active_lease: bool = False,
         record_event_if_same_status: bool = False,
         scheduled_review: Optional[bool] = None,
+        condition: Optional[Dict[str, Any]] = None,
         now: Optional[datetime] = None,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
@@ -1571,12 +1572,15 @@ class BridgeStore:
             or new_status not in {"completed", "cancelled", "expired", "needs_recheck"}
         ):
             raise RuntimeError("invalid_candidate_transaction")
+        if condition is not None and (_candidate_transaction is None or scheduled_review is not None):
+            raise RuntimeError("invalid_candidate_transaction")
         if new_status not in ALL_STATUSES:
             return {"status": "rejected", "reason": "invalid_status"}
         if scheduled_review is not None and (type(scheduled_review) is not bool or ctx.scheduled_review_only):
             return {"status": "rejected", "reason": "invalid_review_enrollment"}
         clean_reason = " ".join(str(reason or "").split())
         try:
+            cond_obj = _validated_json_obj(condition) if condition is not None else None
             detail_obj = _validated_json_obj(detail)
             norm_next_eval = (
                 normalize_utc_iso(next_eval_at_utc, tz_name="UTC") if next_eval_at_utc is not None else None
@@ -1586,7 +1590,11 @@ class BridgeStore:
             )
         except (ValueError, TypeError):
             return {"status": "rejected", "reason": "invalid_detail"}
-        if contains_secret(clean_reason) or payload_contains_secret(detail_obj):
+        if (
+            contains_secret(clean_reason)
+            or payload_contains_secret(detail_obj)
+            or (cond_obj is not None and payload_contains_secret(cond_obj))
+        ):
             return {"status": "rejected", "reason": "secret_detected"}
 
         now_iso = utc_now(now)
@@ -1629,17 +1637,20 @@ class BridgeStore:
             schedule_changed = (
                 eff_next_eval != cur["next_eval_at_utc"] or eff_deadline != cur["deadline_utc"]
             )
-            condition = json.loads(cur["condition_json"]) if scheduled_review is not None else {}
+            enroll_cond = json.loads(cur["condition_json"]) if scheduled_review is not None else {}
             enrollment_changed = scheduled_review is not None and (
-                condition.get("bridge_m4_review") is True
+                enroll_cond.get("bridge_m4_review") is True
             ) != scheduled_review
-            if scheduled_review is not None and "bridge_m5_grant" in condition:
+            if scheduled_review is not None and "bridge_m5_grant" in enroll_cond:
                 enrollment_changed = True
-                condition.pop("bridge_m5_grant")
+                enroll_cond.pop("bridge_m5_grant")
             if enrollment_changed:
-                condition["bridge_m4_review"] = scheduled_review
-                condition["bridge_m4_enrollment"] = cur["state_version"] + 1
-            if old_status == new_status and not (schedule_changed or record_event_if_same_status or enrollment_changed):
+                enroll_cond["bridge_m4_review"] = scheduled_review
+                enroll_cond["bridge_m4_enrollment"] = cur["state_version"] + 1
+            condition_changed = cond_obj is not None and cond_obj != json.loads(cur["condition_json"])
+            if old_status == new_status and not (
+                schedule_changed or record_event_if_same_status or enrollment_changed or condition_changed
+            ):
                 return {"status": "unchanged", "id": followup_id, "followup_status": old_status}
 
             clear_lease = new_status in TERMINAL_STATUSES
@@ -1668,7 +1679,9 @@ class BridgeStore:
                     lease_until,
                     next_gen,
                     now_iso,
-                    json.dumps(condition, ensure_ascii=False) if enrollment_changed else cur["condition_json"],
+                    json.dumps(cond_obj, ensure_ascii=False)
+                    if cond_obj is not None
+                    else (json.dumps(enroll_cond, ensure_ascii=False) if enrollment_changed else cur["condition_json"]),
                     followup_id,
                 ),
             )
