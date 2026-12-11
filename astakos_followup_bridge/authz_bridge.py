@@ -13,6 +13,7 @@ import threading
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .structured_rules import canonical_structured_sha256
+from .candidate_rules import project_structure, source_veto
 
 APPLICABLE_CHANNELS = frozenset({"telegram", "whatsapp", "desktop", "discord", "slack", "signal"})
 OWNER_LINK_TRANSPORTS = frozenset({"local", "desktop", "telegram", "whatsapp"})
@@ -192,6 +193,7 @@ class BridgeAccessContext:
     is_multiplexed: bool = False
     scheduled_review_only: bool = False
     scheduled_fact_ids: frozenset[str] = frozenset()
+    candidate_grant: str = ""
     review_dependency_ids: frozenset[str] = frozenset()
 
 
@@ -353,6 +355,9 @@ def can_access_followup(
         condition = followup.get("condition")
         if not isinstance(condition, Mapping):
             condition = _parse_json_dict(followup.get("condition_json"))
+        grant = condition.get("bridge_m5_grant")
+        if grant is not None and (not ctx.candidate_grant or grant != ctx.candidate_grant):
+            return False, "candidate_grant_revoked"
         if (
             (condition.get("bridge_m4_review") is not True
              and followup.get("id") not in ctx.review_dependency_ids)
@@ -515,6 +520,7 @@ class AstakosReadOnlyClient:
             self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
             self._conn.create_function("expiry_is_current", 2, _expiry_is_current, deterministic=True)
             self._conn.create_function("interval_is_current", 3, _interval_is_current, deterministic=True)
+            self._conn.create_function("candidate_source_veto", 1, source_veto, deterministic=True)
         try:
             self.verify_schema_version()
         except Exception:
@@ -689,6 +695,74 @@ class AstakosReadOnlyClient:
         fact["content_sha256"] = _fact_sha256(str(fact.pop("content", "") or ""))
         return fact
 
+    def candidate_changes(self, scope: "CandidateReadScope", after: int, *, limit: int = 50):
+        """Read a head/anchor/page snapshot. Log text, slots and sessions never leave SQLite."""
+        def stamp(row):
+            return hashlib.sha256(json.dumps(list(row), separators=(",", ":")).encode()).hexdigest() if row else ""
+
+        with self._lock:
+            self._ensure_open()
+            self._conn.execute("BEGIN")
+            try:
+                profile = scope.ctx.profile_id
+                projection = "SELECT id, action, target_id, ts FROM curator_log WHERE profile_id = ?"
+                head = self._conn.execute(projection + " ORDER BY id DESC LIMIT 1", (profile,)).fetchone()
+                anchor = self._conn.execute(projection + " AND id = ?", (profile, after)).fetchone()
+                sequence = self.get_mutation_seq()
+                clause, params = sql_astakos_retrieval_filter(
+                    scope.ctx, delivery_channel=scope.ctx.verified_channel,
+                )
+                extra = "" if scope.include_unscoped else " AND f.applicable_channel = ?"
+                extra_params = () if scope.include_unscoped else (scope.ctx.verified_channel,)
+                rows = self._conn.execute(
+                    f"""SELECT l.id, l.action, l.target_id, l.ts, f.id AS allowed_target
+                        FROM curator_log l LEFT JOIN facts f ON f.id = l.target_id
+                            AND f.owner_user_id = ? AND {clause}{extra}
+                        WHERE l.profile_id = ? AND l.id > ? ORDER BY l.id LIMIT ?""",
+                    (scope.ctx.owner_user_id, *params, *extra_params, profile, after, min(50, max(1, limit))),
+                ).fetchall()
+                return (
+                    (int(head["id"]) if head else 0, sequence, stamp(head)), stamp(anchor),
+                    [(int(row["id"]), row["action"], row["allowed_target"], stamp(row[:4])) for row in rows],
+                )
+            finally:
+                self._conn.execute("ROLLBACK")
+
+    def get_candidate_fact(self, scope: "CandidateReadScope", fact_id: str):
+        """Read structured evidence only for an explicit event, tracked binding or lineage edge."""
+        if fact_id not in scope.fact_ids:
+            return None
+        ctx = scope.ctx
+        clause, args = sql_astakos_retrieval_filter(ctx, delivery_channel=ctx.verified_channel)
+        channel_sql = "" if scope.include_unscoped else " AND f.applicable_channel = ?"
+        channel_args = () if scope.include_unscoped else (ctx.verified_channel,)
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                f"""
+                SELECT f.id, f.revision, f.status, f.verification_state, f.applicable_channel, f.observed_at, f.valid_from,
+                       f.valid_until, f.superseded_by, f.superseded_by_ids_json, f.merged_from_json,
+                       candidate_source_veto(substr(f.content,1,1201)) AS source_veto,
+                       CASE WHEN length(f.structured_value_json) <= 8192 THEN f.structured_value_json END AS sv,
+                       CASE WHEN length(f.state_markers_json) <= 1024 THEN f.state_markers_json END AS markers
+                FROM facts f WHERE f.id = ? AND f.owner_user_id = ? AND {clause}{channel_sql}
+                """,
+                (fact_id, ctx.owner_user_id, *args, *channel_args),
+            ).fetchone()
+        if row is None:
+            return None
+        fact = dict(row)
+        try:
+            raw = _parse_json_dict(fact.pop("sv"))
+            fact["structured_sha256"] = canonical_structured_sha256(raw)
+            fact["structured"] = project_structure(raw)
+            fact["markers"] = _parse_json_list(fact["markers"])
+        except (ValueError, RecursionError):
+            return None
+        fact["children"] = _parse_json_list(fact.pop("superseded_by_ids_json")) or [fact["superseded_by"]]
+        fact["parents"] = _parse_json_list(fact.pop("merged_from_json"))
+        return fact
+
     def read_curator_log_since(
         self,
         last_id: int,
@@ -771,3 +845,19 @@ class AstakosReadOnlyClient:
                     }
                 )
             return CuratorLogPage(entries=authorized, next_cursor_id=max_seen_id, has_more=has_more)
+
+
+@dataclass(frozen=True)
+class CandidateReadScope:
+    """A bounded grant for an authenticated detection policy and specific fact IDs."""
+
+    ctx: BridgeAccessContext
+    grant: str
+    include_unscoped: bool
+    fact_ids: frozenset[str] = frozenset()
+
+    def __post_init__(self):
+        if (not self.ctx.profile_id or not self.ctx.owner_user_id
+                or self.ctx.verified_channel != "telegram" or not self.ctx.scheduled_review_only
+                or self.ctx.candidate_grant != self.grant or not self.grant):
+            raise PermissionError("invalid_candidate_scope")

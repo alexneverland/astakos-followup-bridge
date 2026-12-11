@@ -1,0 +1,443 @@
+"""Owner-granted M5 candidate processing and transactional materialization."""
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+import json
+from uuid import uuid4
+
+from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_current
+from .bridge_store import OPEN_STATUSES, utc_now
+from .candidate_rules import CATEGORIES, CLASSIFIER_VERSION, SAFE_ID, canonical, classify, fingerprint
+
+LEVELS = {"detect": 1, "create": 2, "enroll": 3}
+CHANGE_ACTIONS = {"ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET", "ARCHIVE", "ARCHIVE_EXPIRED_SLOT"}
+PAGE_SIZE = 50
+SWEEP_SIZE = 25
+
+
+@dataclass(frozen=True)
+class AutomaticPolicy:
+    ceiling: int = 0
+    include_unscoped: bool = False
+    recheck_hours: dict[str, int] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, read):
+        switches = [read(key, False) for key in (
+            "automatic_detection", "automatic_creation", "automatic_enrollment", "automatic_include_unscoped",
+        )]
+        if any(type(value) is not bool for value in switches):
+            raise ValueError("invalid_automatic_policy")
+        detect, create, enroll, unscoped = switches
+        hours = read("automatic_recheck_hours", {})
+        if (
+            create and not detect or enroll and not create or not isinstance(hours, dict)
+            or any(key not in CATEGORIES or type(value) is not int or not 1 <= value <= 720
+                   for key, value in hours.items())
+        ):
+            raise ValueError("invalid_automatic_policy")
+        return cls(int(detect) + int(create) + int(enroll), unscoped, dict(hours))
+
+
+def scope_key(config):
+    return fingerprint([config.profile_id, config.owner, config.channel])
+
+
+def _consent_key(config):
+    return "m5_policy:" + scope_key(config)
+
+
+def _signature(config):
+    policy = config.automatic
+    return fingerprint([config.recipient, policy.ceiling, policy.include_unscoped, policy.recheck_hours])
+
+
+def _read_state(conn, key):
+    row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+    return json.loads(row["v"]) if row else {}
+
+
+def _write_state(conn, key, state):
+    conn.execute(
+        "INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        (key, canonical(state)),
+    )
+
+
+def current_grant(config, store):
+    if config.channel != "telegram" or not config.automatic.ceiling:
+        return ""
+    state = json.loads(store.get_kv(_consent_key(config)) or "{}")
+    return _state_grant(config, state)
+
+
+def _state_grant(config, state):
+    if (
+        config.channel != "telegram" or state.get("restore_hold") or state.get("signature") != _signature(config)
+        or not 0 < state.get("level", 0) <= config.automatic.ceiling
+    ):
+        return ""
+    return fingerprint([scope_key(config), state["signature"], state["epoch"]])
+
+
+def _tracked_id(raw):
+    return raw if isinstance(raw, str) and SAFE_ID.fullmatch(raw) else ""
+
+
+class CandidateProcessor:
+    def __init__(self, config, ctx, store, memory, *, clock=None, policy_loader=None):
+        self.config = config
+        self.ctx = ctx
+        self.store = store
+        self.memory = memory
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.policy_loader = policy_loader
+        self.scope_id = scope_key(config)
+        self.key = _consent_key(config)
+
+    def _active_context(self, grant):
+        return replace(self.ctx, scheduled_review_only=True, candidate_grant=grant)
+
+    def _require_interactive_owner(self):
+        # The slash command supplies the trusted direct-session context.
+        if (self.ctx.scheduled_review_only or self.ctx.verified_channel != "telegram"
+                or self.config.channel != "telegram" or self.ctx.profile_id != self.config.profile_id
+                or self.ctx.owner_user_id != self.config.owner or not self.ctx.gateway_session_key):
+            raise PermissionError("interactive_owner_required")
+        self.config.links()
+
+    def set_policy(self, level):
+        self._require_interactive_owner()
+        if type(level) is not int or not 0 <= level <= self.config.automatic.ceiling:
+            return {"status": "blocked_by_profile_settings"}
+
+        def write(conn):
+            self.config.links()
+            state = _read_state(conn, self.key)
+            if (state.get("level") == level and not state.get("restore_hold")
+                    and state.get("signature") == _signature(self.config)):
+                return {"status": "unchanged", "level": level}
+            epoch = state.get("epoch", 0) + 1
+            state = {"epoch": epoch, "level": level, "signature": _signature(self.config)}
+            if level:
+                grant = _state_grant(self.config, state)
+                scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
+                head, _, _ = self.memory.candidate_changes(scope, 0, limit=1)
+                state.update(cursor=head[0], sequence=head[1], anchor=head[2], sweep="")
+            _write_state(conn, self.key, state)
+            return {"status": "enabled" if level else "disabled", "level": level, "epoch": epoch}
+
+        return self.store._write_tx("candidate_policy", write)
+
+    def proposals(self):
+        self._require_interactive_owner()
+        with self.store._lock:
+            rows = self.store._conn.execute(
+                """SELECT id,source_fact_id,category,reason FROM candidate_cases
+                   WHERE scope=? AND decision='proposed' ORDER BY updated_at DESC,id LIMIT 20""",
+                (self.scope_id,),
+            ).fetchall()
+        found = []
+        now = self.clock()
+        for row in rows:
+            # A proposal may show its source only while that same source is currently owner-readable.
+            fact = self.memory.get_authorized_fact(
+                row["source_fact_id"], self.ctx, delivery_channel=self.ctx.verified_channel, now=now,
+            )
+            if fact is not None and fact["owner_user_id"] == self.ctx.owner_user_id:
+                found.append(dict(row))
+        return {"proposals": found}
+
+    def dismiss(self, candidate_id):
+        self._require_interactive_owner()
+        if not _tracked_id(candidate_id):
+            return {"status": "not_found"}
+
+        def write(conn):
+            case = conn.execute(
+                "SELECT * FROM candidate_cases WHERE scope=? AND id=? AND decision='proposed'",
+                (self.scope_id, candidate_id),
+            ).fetchone()
+            if case is None:
+                return {"status": "not_found"}
+            self._save_state(conn, case, "suppressed", "owner_dismissed", self.clock(), clear=True)
+            return {"status": "dismissed"}
+
+        return self.store._write_tx("candidate_dismiss", write)
+
+    def diagnostics(self):
+        state = json.loads(self.store.get_kv(self.key) or "{}")
+        with self.store._lock:
+            rows = self.store._conn.execute(
+                "SELECT decision, reason, COUNT(*) AS n FROM candidate_cases WHERE scope=? GROUP BY decision, reason",
+                (self.scope_id,),
+            ).fetchall()
+        counts = {}
+        reasons = {}
+        for row in rows:
+            counts[row["decision"]] = counts.get(row["decision"], 0) + row["n"]
+            if row["decision"] == "rejected":
+                reasons[row["reason"]] = reasons.get(row["reason"], 0) + row["n"]
+        return {
+            "status": "restore_hold" if state.get("restore_hold") else
+                      "enabled" if _state_grant(self.config, state) else "disabled",
+            "ceiling": self.config.automatic.ceiling,
+            "level": state.get("level", 0) if _state_grant(self.config, state) else 0,
+            "detected": sum(counts.values()), "decisions": counts, "rejections": reasons,
+            "last_page_size": state.get("last_page_size", 0),
+            "processing_failures": state.get("processing_failures", 0),
+        }
+
+    def record_failure(self):
+        def write(conn):
+            state = _read_state(conn, self.key)
+            state["processing_failures"] = state.get("processing_failures", 0) + 1
+            _write_state(conn, self.key, state)
+
+        self.store._write_tx("candidate_failure", write)
+
+    def tick(self):
+        if not current_grant(self.config, self.store):
+            return 0
+        now = self.clock()
+
+        def write(conn):
+            state = _read_state(conn, self.key)
+            grant = _state_grant(self.config, state)
+            if not grant:
+                return 0
+            self.config.links()
+            scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
+            head, anchor, page = self.memory.candidate_changes(scope, state["cursor"], limit=PAGE_SIZE)
+            if (head[0] < state["cursor"] or head[1] < state["sequence"] or anchor != state["anchor"]):
+                state["restore_hold"] = True
+                _write_state(conn, self.key, state)
+                return 0
+
+            for _, action, fact_id, _ in page:
+                if action in CHANGE_ACTIONS and _tracked_id(fact_id):
+                    self._consume(conn, scope, state, action, fact_id, now)
+            if head[1] != state["sequence"] or state.get("sweep_pending"):
+                self._sweep(conn, scope, state, now)
+            self.config.links()
+            if self.policy_loader and _signature(self.policy_loader()) != state["signature"]:
+                raise PermissionError("candidate_policy_changed")
+            if page:
+                state["cursor"], _, _, state["anchor"] = page[-1]
+            state["sequence"] = head[1]
+            state["last_page_size"] = len(page)
+            if page or _read_state(conn, self.key) != state:
+                _write_state(conn, self.key, state)
+            return len(page)
+
+        return self.store._write_tx("candidate_tick", write)
+
+    def _case(self, conn, fact_id):
+        return conn.execute(
+            """SELECT c.* FROM candidate_cases c JOIN candidate_fact_links l ON l.candidate_id=c.id
+               WHERE l.scope=? AND l.fact_id=?""", (self.scope_id, fact_id),
+        ).fetchone()
+
+    def _fact(self, scope, fact_id):
+        return self.memory.get_candidate_fact(replace(scope, fact_ids=frozenset({fact_id})), fact_id)
+
+    def _save_state(self, conn, case, status, reason, now, *, clear=False):
+        if case["decision"] == status and case["reason"] == reason:
+            return
+        changed = conn.execute(
+            """UPDATE candidate_cases SET decision=?, reason=?, updated_at=?, state_version=state_version+1,
+               category=CASE WHEN ? THEN '' ELSE category END,
+               trigger_kind=CASE WHEN ? THEN '' ELSE trigger_kind END,
+               next_eval_at=CASE WHEN ? THEN NULL ELSE next_eval_at END,
+               deadline=CASE WHEN ? THEN NULL ELSE deadline END,
+               semantic=CASE WHEN ? THEN '' ELSE semantic END,
+               schedule_policy=CASE WHEN ? THEN '' ELSE schedule_policy END
+               WHERE id=? AND state_version=?""",
+            (status, reason, utc_now(now), clear, clear, clear, clear, clear, clear,
+             case["id"], case["state_version"]),
+        )
+        if changed.rowcount != 1:
+            raise RuntimeError("candidate_case_fenced")
+
+    def _link(self, conn, case_id, fact_id):
+        conn.execute(
+            "INSERT OR IGNORE INTO candidate_fact_links(scope, fact_id, candidate_id) VALUES (?, ?, ?)",
+            (self.scope_id, fact_id, case_id),
+        )
+
+    def _close(self, conn, scope, followup, action, now):
+        result = self.store.transition_status(
+            followup["id"], action,
+            ctx=replace(scope.ctx, review_dependency_ids=frozenset({followup["id"]})),
+            actor="m5_policy", respect_active_lease=True,
+            expected_state_version=followup["state_version"], event_type="CANDIDATE_CONFIRMED_END",
+            _candidate_transaction=conn, now=now,
+        )
+        if result.get("status") != "transitioned":
+            # Leaving the cursor unchanged allows an active lease or transient fence to clear.
+            raise RuntimeError("candidate_close_deferred")
+
+    def _consume(self, conn, scope, state, action, fact_id, now):
+        existing = self._case(conn, fact_id)
+        fact = self._fact(scope, fact_id)
+        if fact is None or fact["status"] in {"forgotten", "archived"}:
+            if existing and existing["source_fact_id"] == fact_id:
+                self._save_state(conn, existing, "revoked", "source_unavailable", now, clear=True)
+            return
+        if fact["status"] == "superseded":
+            children = {_tracked_id(value) for value in fact["children"]} - {""}
+            if len(children) > 1:
+                if existing and existing["source_fact_id"] == fact_id:
+                    if existing["decision"] not in {"suppressed", "revoked"}:
+                        self._save_state(conn, existing, "proposed", "ambiguous_lineage", now)
+                    for child in sorted(children)[:PAGE_SIZE]:
+                        child_fact = self._fact(scope, child)
+                        if child_fact is not None:
+                            self._link(conn, existing["id"], child)
+                return
+            return  # The committed UPDATE/MERGE event supplies a new target.
+        if fact["status"] != "active" or not is_interval_current(fact["valid_from"], fact["valid_until"], now):
+            if existing and existing["source_fact_id"] == fact_id:
+                self._save_state(conn, existing, "stale", "outside_fact_validity", now, clear=True)
+            return
+        self._consider(conn, scope, state, existing, fact, now)
+
+    def _consider(self, conn, scope, state, existing, fact, now):
+        fact_id = fact["id"]
+        decision = classify(fact, self.config.automatic.recheck_hours, now)
+        parents = {}
+        for raw in fact["parents"][:PAGE_SIZE]:
+            parent_id = _tracked_id(raw)
+            case = self._case(conn, parent_id) if parent_id else None
+            if case is None:
+                continue
+            parent = self._fact(scope, parent_id)
+            if parent and fact_id in parent["children"] and parent["status"] == "superseded":
+                parents[case["id"]] = case
+        if len(parents) > 1 or len(fact["parents"]) > PAGE_SIZE:
+            for parent in parents.values():
+                if parent["decision"] != "suppressed":
+                    self._save_state(conn, parent, "proposed", "ambiguous_lineage", now)
+            if parents:
+                self._link(conn, sorted(parents)[0], fact_id)
+            return
+
+        case = existing if existing is not None else next(iter(parents.values()), None)
+        if case is None and decision.episode:
+            case = conn.execute(
+                "SELECT * FROM candidate_cases WHERE scope=? AND case_key=?", (self.scope_id, decision.episode),
+            ).fetchone()
+        if case is not None:
+            self._link(conn, case["id"], fact_id)
+            if case["decision"] in {"suppressed", "revoked"} or case["reason"] == "ambiguous_lineage":
+                return
+            if case["source_fact_id"] == fact_id and case["source_revision"] >= fact["revision"]:
+                return
+            if case["source_fact_id"] != fact_id and case["id"] not in parents:
+                return  # Same explicit episode with an independent fact is a dedup hit.
+            if case["policy_epoch"] != state["epoch"]:
+                return  # A newer policy does not silently re-enroll an existing case.
+
+        bound = None
+        if case is not None and case["followup_id"]:
+            bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+        if bound is None and decision.status in {"eligible", "resolved"}:
+            bound = conn.execute(
+                """SELECT * FROM followups WHERE profile_id=? AND owner_user_id=? AND delivery_channel=?
+                   AND (root_fact_id=? OR bound_fact_id=?) ORDER BY created_at_utc DESC LIMIT 1""",
+                (scope.ctx.profile_id, scope.ctx.owner_user_id, scope.ctx.verified_channel, fact_id, fact_id),
+            ).fetchone()
+
+        status, reason = decision.status, decision.reason
+        followup_id = bound["id"] if bound is not None else None
+        managed = bool(bound and json.loads(bound["condition_json"]).get("bridge_m5_grant") == scope.grant)
+        if bound is not None and bound["status"] == "cancelled":
+            status, reason = "suppressed", "owner_cancelled"
+        elif bound is not None and bound["status"] not in OPEN_STATUSES:
+            status, reason = "suppressed", "followup_terminal"
+        elif decision.status == "resolved":
+            if managed and bound["status"] not in {"uncertain_sent", "needs_rebind_review"} and can_access_followup(
+                replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]})), dict(bound),
+            )[0]:
+                close = "completed" if decision.reason == "confirmed_completion" else "cancelled"
+                self._close(conn, scope, bound, close, now)
+            status = "suppressed"
+        elif bound is not None:
+            if managed and decision.status == "eligible":
+                status, reason = "enrolled", "bound_reconcile"
+            elif not managed:
+                status, reason = "accepted", "existing_followup"
+        elif decision.status == "eligible":
+            if state["level"] < LEVELS["create"]:
+                status, reason = "proposed", "detection_only"
+            else:
+                status, reason, followup_id = self._create(conn, scope, state, fact, decision, now)
+
+        case_id = case["id"] if case is not None else uuid4().hex
+        ts = utc_now(now)
+        conn.execute(
+            """INSERT INTO candidate_cases
+               (id,scope,case_key,source_fact_id,source_revision,semantic,category,trigger_kind,decision,reason,
+                classifier,schedule_policy,next_eval_at,deadline,policy_epoch,followup_id,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET source_fact_id=excluded.source_fact_id,
+               source_revision=excluded.source_revision, semantic=excluded.semantic, category=excluded.category,
+               trigger_kind=excluded.trigger_kind, decision=excluded.decision, reason=excluded.reason,
+               schedule_policy=excluded.schedule_policy, next_eval_at=excluded.next_eval_at, deadline=excluded.deadline,
+               followup_id=excluded.followup_id, updated_at=excluded.updated_at, state_version=state_version+1""",
+            (case_id, self.scope_id, case["case_key"] if case is not None else decision.episode or fingerprint([fact_id]),
+             fact_id, fact["revision"], decision.semantic, decision.category, decision.trigger, status, reason,
+             CLASSIFIER_VERSION, decision.schedule_policy, decision.next_at, decision.deadline, state["epoch"],
+             followup_id, ts, ts),
+        )
+        self._link(conn, case_id, fact_id)
+
+    def _create(self, conn, scope, state, fact, decision, now):
+        enrolled = state["level"] == LEVELS["enroll"]
+        condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
+        if enrolled:
+            condition["bridge_m4_review"] = True
+        if decision.binding:
+            condition["binding"] = decision.binding
+        title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
+        ctx = replace(scope.ctx, scheduled_fact_ids=frozenset({fact["id"]}))
+        result = self.store.create_followup(
+            ctx=ctx, fact={"id": fact["id"], "revision": fact["revision"], "owner_user_id": ctx.owner_user_id,
+                           "applicable_channel": fact["applicable_channel"],
+                           "structured_sha256": fact["structured_sha256"]},
+            title=title, trigger_kind=decision.trigger, next_eval_at=decision.next_at, deadline=decision.deadline,
+            delivery_channel=ctx.verified_channel, condition=condition, max_sends=1, actor="m5_policy",
+            dedup_key=fingerprint(["m5", self.scope_id, decision.episode or fact["id"]]),
+            _candidate_transaction=conn, now=now,
+        )
+        if result["status"] == "created":
+            return ("enrolled" if enrolled else "accepted"), decision.reason, result["id"]
+        if result.get("reason") == "duplicate_open_followup":
+            return "accepted", "existing_followup", result.get("existing_id")
+        return "stale", "binding_rejected", None
+
+    def _sweep(self, conn, scope, state, now):
+        rows = conn.execute(
+            """SELECT * FROM candidate_cases WHERE scope=? AND id>? AND decision NOT IN ('revoked','suppressed')
+               ORDER BY id LIMIT ?""", (self.scope_id, state.get("sweep", ""), SWEEP_SIZE),
+        ).fetchall()
+        for case in rows:
+            fact = self._fact(scope, case["source_fact_id"])
+            if fact is None or fact["status"] in {"forgotten", "archived"}:
+                self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+                continue
+            if case["followup_id"]:
+                bound = conn.execute("SELECT status FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+                if bound and bound["status"] == "cancelled":
+                    self._save_state(conn, case, "suppressed", "owner_cancelled", now)
+        state["sweep_pending"] = len(rows) == SWEEP_SIZE
+        state["sweep"] = rows[-1]["id"] if state["sweep_pending"] else ""
+
+
+def reviewable_candidate_ids(config, store):
+    with store._lock:
+        rows = store._conn.execute(
+            "SELECT followup_id FROM candidate_cases WHERE scope=? AND decision='enrolled'",
+            (scope_key(config),),
+        ).fetchall()
+    return {row["followup_id"] for row in rows}
