@@ -9,3 +9,5 @@ provides_tools:
   - bridge_update
   - bridge_resolve
   - bridge_cancel
+python_dependencies:
+  - "tzdata>=2024.1; sys_platform == 'win32'"
