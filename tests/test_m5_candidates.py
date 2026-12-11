@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from astakos_followup_bridge import BridgeStore
+from astakos_followup_bridge.candidate_rules import classify, project_structure
 from astakos_followup_bridge.candidates import CandidateProcessor, current_grant, reviewable_candidate_ids, scope_key
 from astakos_followup_bridge.companion import Companion
 from astakos_followup_bridge.hermes_cron import execute
@@ -33,6 +34,53 @@ SETTINGS = {
 KEY = "agent:main:telegram:dm:555000111"
 NOW = datetime(2026, 12, 11, 8, tzinfo=timezone.utc)
 DUE = {"delivery": {"status": "in_transit", "check_at": "2026-12-11T08:03:00+00:00"}}
+
+
+class DateOnlySchedulingTests(unittest.TestCase):
+    def decision(self, event, now, *, cutoff="20:00", valid_until=None, zone="Europe/Athens",
+                 observed="2026-03-26T12:00:00+02:00"):
+        fact = {
+            "structured": project_structure({"timezone": zone, "followup_v1": {
+                "category": "reply", "status": "pending", "start_at": event,
+            }}),
+            "markers": [], "verification_state": "user_confirmed",
+            "observed_at": observed, "valid_until": valid_until,
+        }
+        return classify(fact, {"reply": 48}, datetime.fromisoformat(now), event_recheck_cutoff=cutoff)
+
+    def test_earlier_of_category_delay_and_cutoff(self):
+        now = "2026-03-26T12:00:00+02:00"
+        capped = self.decision("2026-03-27", now, cutoff="19:30")
+        self.assertEqual(capped.next_at, "2026-03-26T17:30:00+00:00")
+        self.assertEqual(capped.schedule_policy, "event_policy_recheck")
+        self.assertIsNone(capped.deadline)
+        self.assertIsNone(capped.binding)
+        self.assertEqual(self.decision("2026-03-30", now).next_at, "2026-03-28T10:00:00+00:00")
+
+    def test_passed_cutoff_uses_remaining_window_or_keeps_proposal(self):
+        event = "2026-03-27"
+        self.assertEqual(self.decision(event, "2026-03-26T21:15:00+02:00").next_at,
+                         "2026-03-26T19:15:00+00:00")
+        self.assertEqual(self.decision(event, "2026-03-26T23:15:00+02:00").reason, "no_pre_event_window")
+        self.assertIsNone(self.decision(event, "2026-03-27T08:15:00+02:00").next_at)
+        self.assertEqual(self.decision(event, "2026-03-26T03:12:34+02:00", cutoff="00:30",
+                                       observed="2026-03-25T18:00:00+02:00").next_at,
+                         "2026-03-26T06:00:00+00:00")
+
+    def test_dst_validity_and_clarification(self):
+        # The previous evening is on summer time, even though the fact was observed in winter time.
+        self.assertEqual(self.decision("2026-03-30", "2026-03-29T11:00:00+03:00",
+                                       cutoff="10:00").next_at, "2026-03-29T08:00:00+00:00")
+        self.assertEqual(self.decision("2026-03-30", "2026-03-29T09:00:00+03:00",
+                                       cutoff="10:00", observed="2026-03-28T15:00:00+02:00").next_at,
+                         "2026-03-29T07:00:00+00:00")
+        now = "2026-03-26T21:15:00+02:00"
+        self.assertEqual(self.decision("2026-03-27", now, valid_until="2026-03-26T21:00:00+02:00").status, "stale")
+        self.assertEqual(self.decision("2026-03-25", now).status, "stale")
+        for date_or_day, zone in (("Friday", "Europe/Athens"), ("2026-02-30", "Europe/Athens"),
+                                  ("2026-03-27", "unknown")):
+            with self.subTest(value=date_or_day, zone=zone):
+                self.assertEqual(self.decision(date_or_day, now, zone=zone).reason, "clarify_time")
 
 
 class SyntheticProfile:
@@ -105,6 +153,21 @@ class M5CandidateTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.profile = SyntheticProfile(root.name)
         self.addCleanup(self.profile.memory.close)
+
+    def test_date_only_pending_fact_persists_configured_recheck_without_deadline(self):
+        p = self.profile
+        p.config = Companion.load(p.home, {**SETTINGS, "automatic_event_recheck_cutoff": "19:30"}.get)
+        p.enable()
+        p.add("dated_reply", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["next_eval_at_utc"], "2026-12-11T17:30:00+00:00")
+        self.assertIsNone(row["deadline_utc"])
+        self.assertNotIn("binding", row["condition"])
+        [case] = p.cases()
+        self.assertEqual(case["schedule_policy"], "event_policy_recheck")
 
     def test_explicit_opt_in_starts_at_head_and_enrolls_without_model_or_transport(self):
         p = self.profile
