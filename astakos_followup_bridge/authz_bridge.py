@@ -190,6 +190,9 @@ class BridgeAccessContext:
     origin_channel: str = ""
     gateway_session_key: str = ""
     is_multiplexed: bool = False
+    scheduled_review_only: bool = False
+    scheduled_fact_ids: frozenset[str] = frozenset()
+    review_dependency_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -345,6 +348,17 @@ def can_access_followup(
         return False, "cross_profile_denied"
     if str(followup.get("owner_user_id") or "") != ctx.owner_user_id:
         return False, "foreign_owner_denied"
+
+    if ctx.scheduled_review_only:
+        condition = followup.get("condition")
+        if not isinstance(condition, Mapping):
+            condition = _parse_json_dict(followup.get("condition_json"))
+        if (
+            (condition.get("bridge_m4_review") is not True
+             and followup.get("id") not in ctx.review_dependency_ids)
+            or followup.get("delivery_channel") != caller_ch
+        ):
+            return False, "review_binding_required"
 
     vis = str(followup.get("visibility") or "")
     if vis not in BRIDGE_VISIBILITIES:
@@ -592,6 +606,8 @@ class AstakosReadOnlyClient:
             self._ensure_open()
             if not fact_id or not ctx.profile_id or not ctx.owner_user_id or _norm_channel(ctx.verified_channel) is None:
                 return None
+            if ctx.scheduled_review_only and fact_id not in ctx.scheduled_fact_ids:
+                return None
             now_dt = now or datetime.now(timezone.utc)
             if now_dt.tzinfo is None:
                 now_dt = now_dt.replace(tzinfo=timezone.utc)
@@ -642,6 +658,8 @@ class AstakosReadOnlyClient:
         with self._lock:
             self._ensure_open()
             if not fact_id or not ctx.profile_id or not ctx.owner_user_id or _norm_channel(ctx.verified_channel) is None:
+                return None
+            if ctx.scheduled_review_only and fact_id not in ctx.scheduled_fact_ids:
                 return None
             clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
             try:
@@ -720,7 +738,7 @@ class AstakosReadOnlyClient:
                 if row_id > max_seen_id:
                     max_seen_id = row_id
                 target_id = str(r["target_id"] or "").strip()
-                if not target_id:
+                if not target_id or (ctx.scheduled_review_only and target_id not in ctx.scheduled_fact_ids):
                     continue
                 try:
                     fact_row = self._conn.execute(

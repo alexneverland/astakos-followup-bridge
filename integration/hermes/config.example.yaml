@@ -1,0 +1,15 @@
+# Merge these keys into the selected Hermes profile after approval.
+# Keep existing plugins.enabled entries and existing plugin settings.
+plugins:
+  enabled:
+    - astakos-followup-bridge
+  entries:
+    astakos-followup-bridge:
+      settings:
+        owner_id: "<ASTAKOS_CANONICAL_OWNER_ID>"
+        channel: telegram
+        recipient: "<LINKED_DIRECT_CHAT_ID>"
+        language: el
+        shadow_mode: true
+        live_delivery_enabled: false
+        cron_enabled: false

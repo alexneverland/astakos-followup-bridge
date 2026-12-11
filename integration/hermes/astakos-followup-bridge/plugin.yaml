@@ -1,0 +1,11 @@
+name: astakos-followup-bridge
+version: "0.1.0.dev1"
+description: "Owner-authorized Astakos follow-ups in shadow mode."
+provides_commands:
+  - bridge
+provides_tools:
+  - bridge_create
+  - bridge_view
+  - bridge_update
+  - bridge_resolve
+  - bridge_cancel

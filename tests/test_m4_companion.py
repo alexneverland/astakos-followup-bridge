@@ -1,0 +1,534 @@
+"""M4 integration coverage. All paths, facts, providers and transports are isolated."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from astakos_followup_bridge import BridgeAccessContext
+from astakos_followup_bridge.companion import Companion, PLUGIN_ID, SetupNeeded
+from astakos_followup_bridge.hermes_cron import execute, provision, script_main
+from astakos_followup_bridge.hermes_plugin import JOB_NAME, TOOLS, register, run_tool, run_command
+from astakos_followup_bridge.review import ReviewQueue, canonical
+from tests.test_delivery_m3 import (
+    AstakosAccessContext, AstakosStore, _MockTransport, _SyntheticEmbedder,
+    _create_synthetic_autonomous_db,
+)
+
+SETTINGS = {"owner_id": "owner_1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True}
+KEY = "agent:main:telegram:dm:555000111"
+
+
+class M4CompanionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+        path = self.home / "astakos_memory"
+        path.mkdir()
+        (path / "owner-links.json").write_text(json.dumps({
+            "telegram": {"555000111": "owner_1", "999000222": "owner_2"},
+        }), encoding="utf-8")
+        self.config = Companion.load(self.home, SETTINGS.get)
+        self.owner = self.config.interactive_context("telegram", "dm", "555000111", KEY, "555000111")
+        self.memory_scope = AstakosAccessContext(
+            profile_id=self.config.profile_id, user_id="owner_1",
+            origin_channel="telegram", verified_channel="telegram",
+        )
+        self.memory = AstakosStore(path / "astakos_memory.db", _SyntheticEmbedder(), profile_id=self.config.profile_id)
+        self.addCleanup(self.memory.close)
+
+    def advance(self, minutes):
+        self.now += timedelta(minutes=minutes)
+
+    def create(self, slot="package", enroll=True, applicable_channel=None, dependency=None):
+        fact = self.memory.add_fact(
+            f"Private source transcript for {slot}", ctx=self.memory_scope, slot_key=slot,
+            entity="SSD", attribute="status", visibility="user_private",
+            applicable_channel=applicable_channel, now=self.now - timedelta(hours=1),
+        )
+        with self.config.open() as (store, reconciler, runner):
+            row = store.create_followup(
+                ctx=self.owner, fact_id=fact["id"], next_eval_at=self.now.isoformat(),
+                delivery_channel="telegram", title="Παραλαβή SSD από courier", trigger_kind="waiting_external",
+                dependency_followup_id=dependency, now=self.now,
+            )
+            self.assertEqual(row["status"], "created", row)
+            if enroll:
+                result = run_command(f"enroll {row['id']}", self.config, self.owner, store, reconciler, runner)
+                self.assertEqual(result["status"], "transitioned", result)
+        return fact["id"], row["id"]
+
+    @contextmanager
+    def queue(self):
+        with self.config.open() as (store, reconciler, runner):
+            runner.transport = _MockTransport()
+            yield ReviewQueue(self.config, self.config.cron_context(), store, reconciler, runner, lambda: self.now)
+
+    def test_interactive_tools_create_view_update_resolve_and_cancel(self):
+        from astakos_followup_bridge.hermes_plugin import validate_args
+
+        for slot, close, expected in (("ready", "resolve", "completed"), ("retired", "cancel", "cancelled")):
+            fact = self.memory.add_fact(
+                "Synthetic delivery", ctx=self.memory_scope, slot_key=slot,
+                visibility="user_private", now=self.now - timedelta(hours=1),
+            )
+            with self.config.open() as (store, _, runner):
+                def tool(operation, args):
+                    validate_args(operation, args)
+                    return run_tool(operation, args, self.config, self.owner, store, runner)
+
+                created = tool("create", {
+                    "fact_id": fact["id"], "title": "Synthetic delivery", "trigger_kind": "waiting_external",
+                    "next_eval_at": self.now.isoformat(),
+                })
+                self.assertEqual(created.get("status"), "created", created)
+                fid = created["id"]
+                self.assertEqual(tool("view", {"id": fid})["followup"]["title"], "Synthetic delivery")
+                self.assertIsNot(store.get_followup(fid, ctx=self.owner)["condition"].get("bridge_m4_review"), True)
+                update = tool("update", {"id": fid, "deadline": "2026-12-11T12:00:00+02:00"})
+                self.assertEqual(update["status"], "transitioned")
+                self.assertEqual(store.get_followup(fid, ctx=self.owner)["deadline_utc"], "2026-12-11T10:00:00+00:00")
+                self.assertEqual(tool("update", {"id": fid, "clear_deadline": True})["status"], "transitioned")
+                self.assertIsNone(store.get_followup(fid, ctx=self.owner)["deadline_utc"])
+                self.assertEqual(tool(close, {"id": fid})["new_status"], expected)
+
+    def test_model_resolution_proposal_is_typed_and_advisory(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            decision = canonical({fid: {"action": "propose_resolution", "proposal": "confirm_outcome"}})
+            self.assertEqual(queue.review(queue.wake(), lambda _: decision), "reviewed")
+            self.assertEqual(queue.digest()["proposals"], {fid: "confirm_outcome"})
+            self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["status"], "active")
+
+    def test_idle_and_missing_enrollment_are_stable_across_ticks(self):
+        self.create(enroll=False)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "quiet")
+            self.advance(10)
+            self.assertEqual(queue.wake(), "quiet")
+            self.assertEqual(queue.digest()["authorized_followups"], [])
+
+    def test_scheduler_fact_reader_denies_unbound_facts_for_same_owner(self):
+        enrolled, _ = self.create(slot="enrolled")
+        unbound, _ = self.create(slot="unenrolled", enroll=False)
+        with self.queue() as queue:
+            client = queue.runner.astakos_client
+            self.assertIsNone(client.get_authorized_fact(enrolled, queue.ctx, delivery_channel="telegram", now=self.now))
+            scope = queue.scoped_context(queue.rows())
+            self.assertIsNotNone(client.get_authorized_fact(enrolled, scope, delivery_channel="telegram", now=self.now))
+            self.assertIsNone(client.get_authorized_fact(unbound, scope, delivery_channel="telegram", now=self.now))
+            self.assertIsNone(client.get_fact_lineage_snapshot(unbound, scope, delivery_channel="telegram"))
+            log = client.read_curator_log_since(0, ctx=scope)
+            self.assertNotIn(unbound, [entry["target_id"] for entry in log.entries])
+
+    def test_cron_reconciles_verified_lineage_and_reschedules_athens_meeting(self):
+        changes = {
+            "ctx": self.memory_scope, "slot_key": "client.review", "entity": "ClientReview",
+            "attribute": "schedule", "memory_type": "event",
+        }
+        original = self.memory.add_fact(
+            "Meeting at 10:00", visibility="user_private",
+            structured_value={"event": {"start_at": "2026-12-11T10:00:00+02:00"}},
+            now=min(self.now, datetime.now(timezone.utc)) - timedelta(days=1), **changes,
+        )
+        with self.config.open() as (store, reconciler, runner):
+            row = store.create_followup(
+                ctx=self.owner, fact_id=original["id"], next_eval_at="2026-12-11T09:30:00+02:00",
+                delivery_channel="telegram", title="Client review", trigger_kind="scheduled_recheck",
+                condition={"binding": {"field_path": "event.start_at", "value_type": "datetime",
+                                       "rule": "reschedule_event", "timezone": "UTC", "reminder_offset_minutes": -30}},
+                now=self.now - timedelta(hours=1),
+            )
+            fid = row["id"]
+            self.assertEqual(run_command(
+                f"enroll {fid}", self.config, self.owner, store, reconciler, runner,
+            )["status"], "transitioned")
+        replacement = self.memory.update_fact(
+            "Meeting moved to 11:30", replaces_id=original["id"], reschedule=True,
+            replace_structured_value=True,
+            structured_value={"event": {"start_at": "2026-12-11T11:30:00+02:00"}},
+            valid_until="2026-12-11T11:30:00+02:00",
+            now=self.now - timedelta(minutes=5), **changes,
+        )
+        self.assertEqual(replacement["status"], "updated", replacement)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "quiet")
+            resolved = queue.store.get_followup(fid, ctx=self.owner)
+            self.assertEqual(resolved["bound_fact_id"], replacement["id"])
+            self.assertEqual(resolved["next_eval_at_utc"], "2026-12-11T09:00:00+00:00")
+            self.advance(60)
+            self.assertEqual(queue.wake(), f"review ids {fid} generation 1")
+
+    def test_shadow_acknowledgment_survives_restart_without_delivery_state(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            signal = queue.wake()
+            self.assertEqual(signal, f"review ids {fid} generation 1")
+            self.assertEqual(queue.wake(), signal)
+
+            def model(payload):
+                self.assertNotIn("Private source transcript", payload)
+                self.assertNotIn("555000111", payload)
+                self.assertEqual(json.loads(payload)["followups"][0]["id"], fid)
+                return canonical({fid: {"action": "send"}})
+
+            self.assertEqual(queue.review(signal, model), "reviewed")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.assertEqual(queue.store.get_delivery_attempts(fid, ctx=self.owner), [])
+            self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["sends_count"], 0)
+            self.assertIsNone(queue.store.get_last_send_ts(self.owner.profile_id, "owner_1"))
+        with self.queue() as queue:
+            model = Mock(side_effect=AssertionError("duplicate model evaluation"))
+            self.assertEqual(queue.review(signal, model), "idle")
+            self.assertEqual(queue.wake(), "quiet")
+            self.assertEqual(queue.digest()["outcomes"], {fid: "would_send"})
+            model.assert_not_called()
+
+    def test_timeout_retry_and_malformed_backoff_with_durable_generation(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            self.assertEqual(queue.review(queue.wake(), Mock(side_effect=TimeoutError("private"))), "provider_timeout")
+        self.advance(4)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "held recheck")
+            self.advance(1)
+            retry = queue.wake()
+            self.assertEqual(retry, f"retry ids {fid} generation 2")
+            self.assertEqual(queue.wake(), retry)
+            self.assertEqual(queue.review(retry, lambda _: '{"unexpected":{}}'), "malformed")
+        self.advance(14)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "held recheck")
+            self.advance(1)
+            self.assertEqual(queue.wake(), f"retry ids {fid} generation 3")
+
+    def test_model_process_crash_and_expired_completion(self):
+        class ProcessCrash(BaseException):
+            pass
+
+        _, fid = self.create()
+        with self.queue() as queue:
+            initial = queue.wake()
+            with self.assertRaises(ProcessCrash):
+                queue.review(initial, Mock(side_effect=ProcessCrash))
+        self.advance(1)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), initial)
+            self.assertEqual(queue.review(initial, Mock()), "idle")
+        self.advance(1)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "held recheck")
+        self.advance(3)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), f"retry ids {fid} generation 2")
+
+    def test_two_process_handles_can_only_claim_one_generation(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            signal = queue.wake()
+        calls = Mock(return_value=canonical({fid: {"action": "skip"}}))
+
+        def worker():
+            with self.queue() as queue:
+                return queue.review(signal, calls)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: worker(), range(2)))
+        self.assertEqual(outcomes.count("reviewed"), 1)
+        self.assertEqual(calls.call_count, 1)
+
+    def test_rejects_bad_snooze_duplicate_ids_and_model_supplied_text(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            for index, response in enumerate((
+                f'{{"{fid}":{{"action":"snooze","minutes":true}}}}',
+                f'{{"{fid}":{{"action":"send"}},"{fid}":{{"action":"send"}}}}',
+                canonical({fid: {"action": "send", "message": "invented"}}),
+            )):
+                with self.subTest(response=index):
+                    signal = queue.wake()
+                    self.assertEqual(queue.review(signal, lambda _: response), "malformed")
+                    self.advance((5, 15, 60)[index])
+
+    def test_tool_failure_before_model_keeps_pending_retry(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            signal = queue.wake()
+            model = Mock()
+            with patch.object(queue, "digest", side_effect=RuntimeError("private")):
+                self.assertEqual(queue.review(signal, model), "tool_failure")
+            model.assert_not_called()
+        self.advance(5)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), f"retry ids {fid} generation 2")
+
+    def test_shadow_handles_legacy_uncertainty_without_counting_a_send(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            store = queue.store
+            reservation = store.acquire_owner_delivery_reservation(
+                ctx=self.owner, worker_id="old-worker", delivery_channel="telegram", followup_ids=[fid],
+                lease_seconds=60, cooldown_seconds=0, now=self.now,
+            )
+            dispatched = store.mark_owner_reservation_dispatched(
+                ctx=self.owner, worker_id="old-worker", reservation_token=reservation["reservation_token"],
+                reservation_gen=reservation["reservation_gen"], now=self.now,
+            )
+            self.assertEqual(dispatched["status"], "dispatched", dispatched)
+            changed = store.transition_status(fid, "uncertain_sent", ctx=self.owner, actor="tester", now=self.now)
+            self.assertEqual(changed["status"], "transitioned", changed)
+            self.advance(5)
+            self.assertEqual(queue.wake(), "held uncertain")
+            result = run_command(
+                f"uncertain {fid} close", self.config, self.owner, store, queue.reconciler, queue.runner,
+            )
+            self.assertEqual(result["new_status"], "completed")
+            self.assertEqual(store.get_followup(fid, ctx=self.owner)["sends_count"], 0)
+            self.assertIsNone(store.get_last_send_ts(self.owner.profile_id, "owner_1"))
+            self.assertEqual(store.get_delivery_receipt_evidence(fid, ctx=self.owner), [])
+
+    def test_snooze_reopens_after_requested_interval_without_changing_send_state(self):
+        _, fid = self.create()
+        with self.queue() as queue:
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({
+                fid: {"action": "snooze", "minutes": 15},
+            })), "reviewed")
+            self.advance(14)
+            self.assertEqual(queue.wake(), "held recheck")
+            self.advance(1)
+            self.assertEqual(queue.wake(), f"review ids {fid} generation 2")
+            self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["sends_count"], 0)
+
+    def test_forget_during_model_step_rejects_stale_preview(self):
+        fact, fid = self.create()
+        with self.queue() as queue:
+            def model(_data):
+                result = self.memory.forget_fact(fact, ctx=self.memory_scope, now=self.now)
+                self.assertIsNotNone(result)
+                return canonical({fid: {"action": "send"}})
+
+            self.assertEqual(queue.review(queue.wake(), model), "stale")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.assertEqual(queue.store.get_delivery_attempts(fid, ctx=self.owner), [])
+            self.assertEqual(queue.wake(), "quiet")
+            self.assertIsNone(queue.digest()["rendered_preview"])
+
+    def test_autonomous_cooldown_and_only_boolean_overlap_in_model(self):
+        _, fid = self.create()
+        auto = self.home / "plugin-data" / "hermes-autonomous"
+        auto.mkdir()
+        path = auto / "followups.db"
+        _create_synthetic_autonomous_db(path, last_send=self.now.timestamp(),
+                                        active_subjects=["Παραλαβή SSD από courier"])
+        original = path.read_bytes()
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "held cooling")
+            self.advance(90)
+            model = Mock(return_value=canonical({fid: {"action": "skip"}}))
+            self.assertEqual(queue.review(queue.wake(), model), "reviewed")
+            sent = json.loads(model.call_args.args[0])
+            self.assertTrue(sent["followups"][0]["topic_overlap"])
+            self.assertNotIn("autonomous_snapshot", sent)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_bound_dependency_is_allowed_as_evidence_without_its_own_review(self):
+        _, dependency = self.create(slot="dependency", enroll=False)
+        _, fid = self.create(slot="dependent", dependency=dependency)
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "held dependency")
+            queue.store.transition_status(dependency, "completed", ctx=self.owner, actor="tester", now=self.now)
+            self.assertEqual(queue.wake(), f"review ids {fid} generation 1")
+
+    def test_batch_does_not_starve_fourth_followup_after_prior_ack(self):
+        ids = {self.create(slot=f"package{i}")[1] for i in range(4)}
+        with self.queue() as queue:
+            def model(data):
+                current = {row["id"] for row in json.loads(data)["followups"]}
+                self.assertTrue(current <= ids)
+                ids.difference_update(current)
+                return canonical({fid: {"action": "skip"} for fid in current})
+            self.assertEqual(queue.review(queue.wake(), model), "reviewed")
+            self.assertGreater(len(ids), 0)
+            self.assertEqual(queue.review(queue.wake(), model), "reviewed")
+            self.assertEqual(ids, set())
+            self.assertEqual(queue.wake(), "quiet")
+
+    def test_scope_and_console_tools_fail_closed(self):
+        for args in (
+            ("telegram", "group", "555000111", KEY, "555000111"),
+            ("telegram", "dm", "999000222", KEY, "999000222"),
+            ("telegram", "dm", "555000111", KEY, "-100123"),
+            ("telegram", "dm", "555000111", "agent:main:telegram:dm:999000222", "555000111"),
+            ("whatsapp", "dm", "555000111", KEY, "555000111"),
+        ):
+            with self.subTest(args=args), self.assertRaises(PermissionError):
+                self.config.interactive_context(*args)
+        with self.assertRaises(SetupNeeded):
+            Companion.load(self.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        _, fid = self.create()
+        with self.config.open() as (store, _, runner):
+            foreign = BridgeAccessContext(self.owner.profile_id, "owner_2", "telegram")
+            wrong_profile = BridgeAccessContext("different_profile", "owner_1", "telegram")
+            for access in (foreign, wrong_profile):
+                self.assertEqual(run_tool("view", {"id": fid}, self.config, access, store, runner),
+                                 {"status": "not_found"})
+
+    def test_registration_is_lazy_and_unload_invalidates_handlers(self):
+        values = {
+            "PLATFORM": "telegram", "CHAT_TYPE": "dm", "USER_ID": "555000111",
+            "CHAT_ID": "555000111", "ACTOR_ID": "555000111", "KEY": KEY,
+        }
+        ctx = Mock()
+        ctx.get_config = SETTINGS.get
+        gateway = ModuleType("gateway.session_context")
+        gateway.bound_session_env = lambda key: values.get(key.removeprefix("HERMES_").removeprefix("SESSION_"), "")
+        constants = ModuleType("hermes_constants")
+        constants.get_hermes_home = lambda: self.home
+        parent = ModuleType("gateway")
+        with patch.dict(sys.modules, {"gateway": parent, "gateway.session_context": gateway,
+                                      "hermes_constants": constants}):
+            register(ctx)
+            self.assertFalse((self.home / "plugin-data").exists())
+            calls = {call.args[0]: call for call in ctx.register_tool.call_args_list}
+            self.assertEqual(set(calls), {f"bridge_{name}" for name in TOOLS})
+            args = calls["bridge_view"].args
+            self.assertFalse(args[2]["parameters"]["additionalProperties"])
+            view = args[3]
+            self.assertEqual(json.loads(view({"owner_id": "spoofed"})), {"status": "invalid_arguments"})
+            self.assertEqual(json.loads(view({})), {"followups": []})
+            with patch.dict(values, {"CRON_SESSION": "job"}):
+                self.assertEqual(json.loads(view({})), {"status": "unauthorized"})
+            command = ctx.register_command.call_args.args[1]
+            self.assertEqual(json.loads(command("")), {"status": "unauthorized"})
+            source = SimpleNamespace(platform=SimpleNamespace(value="telegram"), chat_type="dm",
+                                     user_id="555000111", chat_id="555000111")
+            self.assertEqual(json.loads(command("diagnostics", source=source, session_key=KEY))["db_check"], "ok")
+            ctx.on_unload.call_args.args[0]()
+            self.assertEqual(json.loads(view({})), {"status": "inactive"})
+
+    def test_script_tick_reports_silent_even_on_error_and_never_uses_model_when_idle(self):
+        model = Mock()
+        with patch("astakos_followup_bridge.hermes_cron.runtime_config", return_value=self.config):
+            self.assertEqual(execute("tick", self.home, model=model), {"wakeAgent": False})
+            model.assert_not_called()
+        stdout = StringIO()
+        with (
+            patch("astakos_followup_bridge.hermes_cron.execute", side_effect=RuntimeError("private")),
+            patch("astakos_followup_bridge.hermes_cron.logging.disable"),
+            redirect_stdout(stdout),
+        ):
+            script_main("tick", str(self.home / "scripts" / "bridge-tick.py"))
+        self.assertEqual(json.loads(stdout.getvalue()), {"bridge": "unavailable", "wakeAgent": False})
+
+
+@unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires the actual Hermes interpreter")
+class HermesRuntimeTests(unittest.TestCase):
+    def test_discovery_registry_command_and_paused_job_on_real_hermes(self):
+        from cron.jobs import list_jobs
+        from cron.monitor import hash_monitor_output
+        from gateway.config import Platform
+        from gateway.session import SessionSource, build_session_key
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+        from hermes_cli.plugins import PluginManager
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        from tools.registry import registry
+        import yaml
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            token = set_hermes_home_override(home)
+            self.addCleanup(reset_hermes_home_override, token)
+            artifacts = Path(__file__).resolve().parents[1] / "integration" / "hermes"
+            shutil.copytree(artifacts / PLUGIN_ID, home / "plugins" / PLUGIN_ID)
+            shutil.copytree(artifacts / "scripts", home / "scripts")
+            (home / "config.yaml").write_text(yaml.safe_dump({
+                "plugins": {"enabled": [PLUGIN_ID], "entries": {PLUGIN_ID: {"settings": SETTINGS}}},
+            }), encoding="utf-8")
+            (home / "astakos_memory").mkdir()
+            (home / "astakos_memory" / "owner-links.json").write_text(
+                canonical({"telegram": {"555000111": "owner_1"}}), encoding="utf-8",
+            )
+            profile = Companion.load(home, SETTINGS.get)
+            memory = AstakosStore(home / "astakos_memory" / "astakos_memory.db", _SyntheticEmbedder(),
+                                  profile_id=profile.profile_id)
+            memory.close()
+            manager = PluginManager(scope_key=profile.profile_id, owner_home=home)
+            manager.discover_and_load()
+            self.assertEqual([item["name"] for item in manager.list_plugins() if item["name"] == PLUGIN_ID],
+                             [PLUGIN_ID])
+            self.assertFalse((home / "plugin-data" / PLUGIN_ID / "bridge.db").exists())
+            source = SessionSource(
+                platform=Platform.TELEGRAM, chat_type="dm", user_id="555000111", chat_id="555000111",
+            )
+            key = build_session_key(source)
+            self.assertEqual(key, KEY)
+            tokens = set_session_vars(
+                platform="telegram", chat_type="dm", chat_id="555000111", user_id="555000111", session_key=key,
+            )
+            try:
+                result = registry.dispatch("bridge_view", {}, scope=manager.scope_key)
+            finally:
+                clear_session_vars(tokens)
+            self.assertEqual(json.loads(result), {"followups": []})
+            command = manager._plugin_commands["bridge"]["handler"]
+            self.assertEqual(json.loads(invoke_plugin_command(
+                command, "status", source=source, session_key=key,
+            ))["mode"], "shadow")
+            signal = execute("wake", home)
+            self.assertEqual(hash_monitor_output(signal), hash_monitor_output(execute("wake", home)))
+            job_id = provision(home)
+            with self.assertRaises(SetupNeeded):
+                provision(home)
+            [job] = [row for row in list_jobs(include_disabled=True) if row["id"] == job_id]
+            self.assertEqual(job["name"], JOB_NAME)
+            self.assertFalse(job["enabled"])
+            self.assertTrue(job["no_agent"])
+            self.assertEqual((job["deliver"], job["failure_deliver"]), ("local", "local"))
+
+            # Stage source on the isolated script path in lieu of installing into the live venv.
+            source_package = artifacts.parents[1] / "astakos_followup_bridge"
+            shutil.copytree(source_package, home / "scripts" / source_package.name)
+            from cron.scheduler import SILENT_MARKER, _run_no_agent_job
+            from cron.scheduler_script import _run_job_script
+            with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+                ran, output = _run_job_script(job["script"])
+                self.assertTrue(ran, output)
+                self.assertEqual(json.loads(output), {"bridge": "shadow", "wakeAgent": False})
+                ok, _, final, error = _run_no_agent_job(job, job_id, JOB_NAME, None)
+            self.assertTrue(ok, error)
+            self.assertEqual(final, SILENT_MARKER)
+
+    def test_native_model_facade_passes_no_tools_or_route_overrides(self):
+        from astakos_followup_bridge.hermes_cron import hermes_model
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            token = set_hermes_home_override(home)
+            try:
+                response = SimpleNamespace(
+                    model="synthetic", choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))],
+                )
+                with (
+                    patch("hermes_cli.env_loader.load_hermes_dotenv") as load_env,
+                    patch("agent.auxiliary_client.call_llm", return_value=response) as llm,
+                ):
+                    self.assertEqual(hermes_model(home, '{"followups":[]}'), "{}")
+                self.assertEqual(load_env.call_args.kwargs["hermes_home"], home)
+                self.assertIsNone(llm.call_args.kwargs["provider"])
+                self.assertIsNone(llm.call_args.kwargs["model"])
+                self.assertNotIn("tools", llm.call_args.kwargs)
+            finally:
+                reset_hermes_home_override(token)

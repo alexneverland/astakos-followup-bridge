@@ -1,0 +1,1 @@
+from astakos_followup_bridge.hermes_plugin import register

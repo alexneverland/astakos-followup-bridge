@@ -895,6 +895,7 @@ class DeliveryRunner:
         now: Optional[Union[datetime, Callable[[], datetime]]] = None,
         language: Optional[str] = None,
         target_override: Optional[str] = None,
+        candidate_ids: Optional[frozenset[str]] = None,
     ) -> ShadowRunReport:
         """Compute complete gate, pre-send verification, target, and rendered text without side effects."""
         now_dt = self._now(now)
@@ -919,6 +920,8 @@ class DeliveryRunner:
             )
 
         open_rows = self._list_all_open_followups(ctx)
+        if candidate_ids is not None:
+            open_rows = [row for row in open_rows if row["id"] in candidate_ids]
         batch_dec: BatchGateDecision = self.gate.evaluate_batch(open_rows, ctx=ctx, now=now_dt)
         by_id = {str(r["id"]): r for r in open_rows}
 

@@ -2,7 +2,13 @@
 
 Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.4`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
 
-## Current Status: Milestone M3.1 (Delivery Hardening)
+## Current status
+
+M4 contributes a Hermes companion in shadow mode. It is staged in the repository for review. Owner-authorized follow-ups can be enrolled from `/bridge`. A separate Hermes cron job reconciles the binding, verifies the M3 delivery gates, and asks the configured Hermes model to review only eligible items. The shadow digest shows the deterministic preview and review outcome.
+
+See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), and [installation and rollback guide](docs/M4_ROLLOUT.md).
+
+### M1–M3.1 foundation
 
 Implemented through M3.1:
 - `astakos_followup_bridge/bridge_store.py`: SQLite WAL durable store (**schema v5**), atomic v1→v2→v3→v4→v5 migrations & rollback, Windows-safe monotonic `lease_generation` fencing, crash-recovery quarantine to `uncertain_sent`, atomic owner-level delivery reservations (`owner_delivery_reservations`) enforcing shared cross-channel cooldown and concurrency protection, CAS `state_version` + active-lease guards, `delivery_attempts.target_recipient` binding, safe pre-dispatch claim abort (`abort_pre_dispatch_attempt()` / `get_claimed_delivery_attempts()`), append-only immutable `delivery_receipt_evidence` (`record_late_delivery_evidence()`), explicit `resolve_uncertain_delivery()`, durable restore-divergence tracking, Bridge cooldown/mute persistence, keyset pagination, and immutable event history.
@@ -34,8 +40,4 @@ After M2.1 (Structured Binding + Rescheduling):
 - **Named IANA timezones on Windows require `tzdata`**: if a Python runtime lacks `tzdata` (e.g. bare system Python on Windows), explicit offsets or `UTC` work natively while named zones like `Europe/Athens` require installing `tzdata`.
 - **No external exactly-once delivery guarantee & residual pre-RPC race window**: `hermes send --json` invokes external messaging APIs (`telegram`, etc.). Even though `DeliveryRunner` re-runs the full post-claim dispatch barrier (`_verify_ready_for_dispatch()`) after `claim_delivery_attempt()` and `mark_owner_reservation_dispatched()` immediately before invoking transport—aborting proven pre-dispatch mutations safely via `abort_pre_dispatch_attempt()`—SQLite WAL reads across separate DBs and external network RPCs cannot form an atomic distributed transaction, leaving a narrow unavoidable race window between the last live read and the external RPC. Network resets/timeouts after transmission may also deliver a message without a synchronous receipt; the Bridge marks such attempts `uncertain_sent`, refuses automatic resend, and preserves late-arriving receipts in immutable `delivery_receipt_evidence`.
 - **Autonomous `kv.last_send` read is non-atomic across DBs**: reading Autonomous `followups.db` `?mode=ro` enforces best-effort cooldown avoidance without cross-process locking; simultaneous live sending requires shared lock coordination during M4 rollout (`docs/M4_INTEGRATION_CONTRACT.md`).
-- **Hermes plugin integration remains deferred to M4–M5**: live delivery is disabled by default (`live_delivery_enabled=False`) and cron/plugin registration begins in M4.
-
-Not yet implemented (planned for M4–M5):
-- M4: Hermes `register(ctx)` plugin tools, `bridge-wake.py`, `bridge-digest.py`, `/bridge` slash command, and cron integration.
-- M5: Opt-in auto-candidate detector.
+- **M4 shadow rollout**. Historical dispatched reservations halt review pending authorized recovery. Live delivery and M5 auto-candidate detection are outside this milestone.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import sqlite3
@@ -128,6 +128,8 @@ class Reconciler:
     def _cursor_key(ctx: BridgeAccessContext) -> str:
         ch = _norm_channel(ctx.verified_channel) or ""
         raw = f"{ctx.profile_id}|{ctx.owner_user_id}|{ch}"
+        if ctx.scheduled_review_only:
+            raw += "|scheduled_review"
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
         return f"curator_cursor:{digest}"
 
@@ -135,6 +137,8 @@ class Reconciler:
     def _mutation_seq_key(ctx: BridgeAccessContext) -> str:
         ch = _norm_channel(ctx.verified_channel) or ""
         raw = f"{ctx.profile_id}|{ctx.owner_user_id}|{ch}"
+        if ctx.scheduled_review_only:
+            raw += "|scheduled_review"
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
         return f"astakos_mutation_seq:{digest}"
 
@@ -171,9 +175,13 @@ class Reconciler:
                 continue
             visited.add(nid)
 
+            # Each node comes from a verified predecessor's explicit forward lineage.
+            child_ctx = ctx
+            if ctx.scheduled_review_only:
+                child_ctx = replace(ctx, scheduled_fact_ids=ctx.scheduled_fact_ids | {nid})
             child_snap = self.astakos_client.get_fact_lineage_snapshot(
                 nid,
-                ctx,
+                child_ctx,
                 delivery_channel=delivery_channel,
             )
             if child_snap is None:
@@ -216,7 +224,7 @@ class Reconciler:
                     continue
                 auth_fact = self.astakos_client.get_authorized_fact(
                     nid,
-                    ctx,
+                    child_ctx,
                     delivery_channel=delivery_channel,
                     now=now_dt,
                 )
@@ -525,6 +533,9 @@ class Reconciler:
             now_dt=now_dt,
         )
         candidates: Dict[str, Dict[str, Any]] = frontier["active_candidates"]
+        if ctx.scheduled_review_only:
+            visited = frozenset(candidates) | frozenset(fid for fid, _ in frontier["intermediate_nodes"])
+            ctx = replace(ctx, scheduled_fact_ids=ctx.scheduled_fact_ids | visited)
         inaccessible: List[str] = frontier["inaccessible_leaves"]
         ambiguous: bool = bool(frontier["ambiguous"])
         split_detected: bool = bool(frontier["split_detected"])
@@ -885,6 +896,11 @@ class Reconciler:
 
         now_iso = utc_now(now_dt)
         bound_fact_id = str(fu["bound_fact_id"])
+        if ctx.scheduled_review_only and any(
+            fu[key] and fu[key] not in ctx.scheduled_fact_ids
+            for key in ("bound_fact_id", "dependency_fact_id")
+        ):
+            return "deferred", None
         deliv_ch = str(fu["delivery_channel"])
         has_restore_hold = self.store.has_pending_restore_divergence(followup_id, ctx=ctx)
         snap = self.astakos_client.get_fact_lineage_snapshot(
@@ -1235,7 +1251,9 @@ class Reconciler:
 
         leases_reclaimed = 0
         if reclaim_leases:
-            leases_reclaimed = self.store.reclaim_expired_leases(now=now_dt)
+            leases_reclaimed = self.store.reclaim_expired_leases(
+                now=now_dt, defer_dispatched_reservations=ctx.scheduled_review_only,
+            )
 
         entries_scanned = 0
         log_by_fact: Dict[str, int] = {}
