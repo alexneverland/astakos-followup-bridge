@@ -12,6 +12,8 @@ import sqlite3
 import threading
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from .structured_rules import canonical_structured_sha256
+
 APPLICABLE_CHANNELS = frozenset({"telegram", "whatsapp", "desktop", "discord", "slack", "signal"})
 OWNER_LINK_TRANSPORTS = frozenset({"local", "desktop", "telegram", "whatsapp"})
 BRIDGE_VISIBILITIES = frozenset({"global", "user_private"})
@@ -440,6 +442,18 @@ def _interval_is_current(start: str, end: Optional[str], now_iso: str) -> bool:
         return False
 
 
+def is_interval_current(
+    valid_from: str,
+    valid_until: Optional[str],
+    now: Optional[datetime] = None,
+) -> bool:
+    """Public temporal validity check matching AstakosReadOnlyClient SQLite interval semantics."""
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    return _interval_is_current(str(valid_from or ""), valid_until, now_dt.astimezone(timezone.utc).isoformat())
+
+
 def _fact_sha256(content: str) -> str:
     return hashlib.sha256((content or "").encode("utf-8")).hexdigest()
 
@@ -452,6 +466,16 @@ def _parse_json_list(raw: Any) -> List[Any]:
         return val if isinstance(val, list) else []
     except Exception:
         return []
+
+
+def _parse_json_dict(raw: Any) -> Dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except Exception:
+        return {}
 
 
 class AstakosReadOnlyClient:
@@ -527,15 +551,33 @@ class AstakosReadOnlyClient:
     def get_mutation_seq(self) -> int:
         with self._lock:
             self._ensure_open()
-            row = self._conn.execute(
-                "SELECT value FROM schema_meta WHERE key = 'mutation_seq'"
-            ).fetchone()
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'mutation_seq'"
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise AstakosReadOnlyError(f"Failed reading Astakos mutation_seq: {exc}") from exc
             if row is None:
                 return 0
             try:
                 return int(row["value"])
             except (TypeError, ValueError):
                 return 0
+
+    def get_max_curator_log_id(self, profile_id: str) -> int:
+        """Read-only max curator_log ID for restore/regression detection without exposing content."""
+        with self._lock:
+            self._ensure_open()
+            if not profile_id:
+                return 0
+            try:
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM curator_log WHERE profile_id = ?",
+                    (profile_id,),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise AstakosReadOnlyError(f"Failed reading Astakos curator_log ceiling: {exc}") from exc
+            return int(row["max_id"]) if row is not None else 0
 
     def get_authorized_fact(
         self,
@@ -556,22 +598,25 @@ class AstakosReadOnlyClient:
             now_iso = now_dt.astimezone(timezone.utc).isoformat()
 
             clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
-            row = self._conn.execute(
-                f"""
-                SELECT id, profile_id, owner_user_id, visibility, scope, session_id,
-                       applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
-                       attribute, domain, structured_value_json, content, verification_state,
-                       confidence, importance, status, superseded_by, superseded_by_ids_json,
-                       merged_from_json, revision, observed_at, valid_from, valid_until,
-                       relation_type, state_markers_json, created_at, updated_at
-                FROM facts
-                WHERE id = ?
-                  AND status = 'active'
-                  AND interval_is_current(valid_from, valid_until, ?)
-                  AND {clause}
-                """,
-                (fact_id, now_iso, *params),
-            ).fetchone()
+            try:
+                row = self._conn.execute(
+                    f"""
+                    SELECT id, profile_id, owner_user_id, visibility, scope, session_id,
+                           applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                           attribute, domain, structured_value_json, content, verification_state,
+                           confidence, importance, status, superseded_by, superseded_by_ids_json,
+                           merged_from_json, revision, observed_at, valid_from, valid_until,
+                           relation_type, state_markers_json, created_at, updated_at
+                    FROM facts
+                    WHERE id = ?
+                      AND status = 'active'
+                      AND interval_is_current(valid_from, valid_until, ?)
+                      AND {clause}
+                    """,
+                    (fact_id, now_iso, *params),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise AstakosReadOnlyError(f"Failed reading Astakos fact: {exc}") from exc
         if row is None:
             return None
         fact = dict(row)
@@ -581,6 +626,8 @@ class AstakosReadOnlyClient:
         fact["superseded_by_ids"] = _parse_json_list(fact.get("superseded_by_ids_json"))
         fact["merged_from"] = _parse_json_list(fact.get("merged_from_json"))
         fact["state_markers"] = _parse_json_list(fact.get("state_markers_json"))
+        fact["structured_value"] = _parse_json_dict(fact.get("structured_value_json"))
+        fact["structured_sha256"] = canonical_structured_sha256(fact["structured_value"])
         fact["content_sha256"] = _fact_sha256(str(fact.get("content") or ""))
         return fact
 
@@ -597,16 +644,20 @@ class AstakosReadOnlyClient:
             if not fact_id or not ctx.profile_id or not ctx.owner_user_id or _norm_channel(ctx.verified_channel) is None:
                 return None
             clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
-            row = self._conn.execute(
-                f"""
-                SELECT id, profile_id, owner_user_id, visibility, scope, applicable_channel, memory_type,
-                       slot_key, entity, attribute, status, superseded_by, superseded_by_ids_json,
-                       merged_from_json, revision, valid_from, valid_until, content, updated_at
-                FROM facts
-                WHERE id = ? AND {clause}
-                """,
-                (fact_id, *params),
-            ).fetchone()
+            try:
+                row = self._conn.execute(
+                    f"""
+                    SELECT id, profile_id, owner_user_id, visibility, scope, applicable_channel, origin_channel,
+                           memory_type, slot_key, entity, attribute, structured_value_json, status, superseded_by,
+                           superseded_by_ids_json, merged_from_json, revision, valid_from, valid_until,
+                           content, updated_at
+                    FROM facts
+                    WHERE id = ? AND {clause}
+                    """,
+                    (fact_id, *params),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise AstakosReadOnlyError(f"Failed reading Astakos lineage snapshot: {exc}") from exc
         if row is None:
             return None
         fact = dict(row)
@@ -615,6 +666,8 @@ class AstakosReadOnlyClient:
             return None
         fact["superseded_by_ids"] = _parse_json_list(fact.pop("superseded_by_ids_json", "[]"))
         fact["merged_from"] = _parse_json_list(fact.pop("merged_from_json", "[]"))
+        fact["structured_value"] = _parse_json_dict(fact.pop("structured_value_json", "{}"))
+        fact["structured_sha256"] = canonical_structured_sha256(fact["structured_value"])
         fact["content_sha256"] = _fact_sha256(str(fact.pop("content", "") or ""))
         return fact
 
@@ -640,16 +693,19 @@ class AstakosReadOnlyClient:
         safe_limit = max(1, min(1000, int(limit)))
         with self._lock:
             self._ensure_open()
-            raw_rows = self._conn.execute(
-                """
-                SELECT id, ts, profile_id, action, target_id, source
-                FROM curator_log
-                WHERE profile_id = ? AND id > ?
-                ORDER BY id ASC
-                LIMIT ?
-                """,
-                (ctx.profile_id, cur_cursor, safe_limit + 1),
-            ).fetchall()
+            try:
+                raw_rows = self._conn.execute(
+                    """
+                    SELECT id, ts, profile_id, action, target_id, source
+                    FROM curator_log
+                    WHERE profile_id = ? AND id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (ctx.profile_id, cur_cursor, safe_limit + 1),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise AstakosReadOnlyError(f"Failed scanning Astakos curator_log: {exc}") from exc
 
             has_more = len(raw_rows) > safe_limit
             batch = raw_rows[:safe_limit]
@@ -666,14 +722,17 @@ class AstakosReadOnlyClient:
                 target_id = str(r["target_id"] or "").strip()
                 if not target_id:
                     continue
-                fact_row = self._conn.execute(
-                    f"""
-                    SELECT id, visibility, scope, slot_key, status, revision, applicable_channel
-                    FROM facts
-                    WHERE id = ? AND {clause}
-                    """,
-                    (target_id, *params),
-                ).fetchone()
+                try:
+                    fact_row = self._conn.execute(
+                        f"""
+                        SELECT id, visibility, scope, slot_key, status, revision, applicable_channel
+                        FROM facts
+                        WHERE id = ? AND {clause}
+                        """,
+                        (target_id, *params),
+                    ).fetchone()
+                except sqlite3.Error as exc:
+                    raise AstakosReadOnlyError(f"Failed verifying curator_log target fact: {exc}") from exc
                 if fact_row is None:
                     continue
                 vis = normalize_visibility(fact_row["visibility"], fact_row["scope"])

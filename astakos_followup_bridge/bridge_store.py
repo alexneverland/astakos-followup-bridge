@@ -27,8 +27,9 @@ from .authz_bridge import (
     normalize_visibility,
 )
 from .secrets import contains_secret, payload_contains_secret
+from .structured_rules import validate_condition_rules
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 OPEN_STATUSES = frozenset(
     {"proposed", "active", "blocked", "needs_recheck", "needs_rebind_review", "uncertain_sent"}
@@ -334,7 +335,7 @@ def _apply_migration_v1(conn: sqlite3.Connection, now_iso: str) -> None:
 def _apply_migration_v2(conn: sqlite3.Connection, now_iso: str) -> None:
     """Upgrade Bridge schema v1 -> v2 with lease fencing and delivery attempt worker ownership."""
     fu_cols = {
-        row["name"]
+        row[1]
         for row in conn.execute("PRAGMA table_info(followups)").fetchall()
     }
     if "lease_generation" not in fu_cols:
@@ -343,7 +344,7 @@ def _apply_migration_v2(conn: sqlite3.Connection, now_iso: str) -> None:
         )
 
     dlv_cols = {
-        row["name"]
+        row[1]
         for row in conn.execute("PRAGMA table_info(delivery_attempts)").fetchall()
     }
     if "worker_id" not in dlv_cols:
@@ -362,6 +363,39 @@ def _apply_migration_v2(conn: sqlite3.Connection, now_iso: str) -> None:
     conn.execute(
         """
         INSERT INTO cursor_meta(key, value, updated_at) VALUES ('schema_version', '2', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (now_iso,),
+    )
+
+
+def _apply_migration_v3(conn: sqlite3.Connection, now_iso: str) -> None:
+    """Upgrade Bridge schema v2 -> v3 with CAS state_version and structured binding metadata."""
+    fu_cols = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(followups)").fetchall()
+    }
+    if "bound_valid_from_utc" not in fu_cols:
+        conn.execute("ALTER TABLE followups ADD COLUMN bound_valid_from_utc TEXT")
+    if "bound_structured_sha256" not in fu_cols:
+        conn.execute(
+            "ALTER TABLE followups ADD COLUMN bound_structured_sha256 TEXT NOT NULL DEFAULT ''"
+        )
+    if "bound_entity" not in fu_cols:
+        conn.execute(
+            "ALTER TABLE followups ADD COLUMN bound_entity TEXT NOT NULL DEFAULT ''"
+        )
+    if "bound_attribute" not in fu_cols:
+        conn.execute(
+            "ALTER TABLE followups ADD COLUMN bound_attribute TEXT NOT NULL DEFAULT ''"
+        )
+    if "state_version" not in fu_cols:
+        conn.execute(
+            "ALTER TABLE followups ADD COLUMN state_version INTEGER NOT NULL DEFAULT 1"
+        )
+    conn.execute(
+        """
+        INSERT INTO cursor_meta(key, value, updated_at) VALUES ('schema_version', '3', ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
         """,
         (now_iso,),
@@ -504,6 +538,8 @@ class BridgeStore:
                 _apply_migration_v1(conn, now_iso)
             if current < 2:
                 _apply_migration_v2(conn, now_iso)
+            if current < 3:
+                _apply_migration_v3(conn, now_iso)
 
         self._write_tx("migrate_schema", _migrate)
 
@@ -720,6 +756,11 @@ class BridgeStore:
             next_eval_utc = normalize_utc_iso(next_eval_at, tz_name=clean_tz)
             deadline_utc = normalize_utc_iso(deadline, tz_name=clean_tz) if deadline is not None else None
             cond_obj = _validated_json_obj(condition)
+            cond_obj = validate_condition_rules(
+                cond_obj,
+                default_timezone=clean_tz,
+                tz_validator=validate_timezone,
+            )
         except (ValueError, TypeError):
             return {"status": "rejected", "reason": "invalid_schedule_or_condition"}
 
@@ -758,6 +799,14 @@ class BridgeStore:
             return {"status": "rejected", "reason": "invalid_fact_applicable_channel"}
         auth_slot_key = str(verified_primary.get("slot_key") or "").strip()
         auth_origin_ch = str(verified_primary.get("origin_channel") or "").strip().lower()
+        auth_struct_sha = str(verified_primary.get("structured_sha256") or "").strip()
+        auth_entity = str(verified_primary.get("entity") or "").strip()
+        auth_attribute = str(verified_primary.get("attribute") or "").strip()
+        raw_auth_vf = verified_primary.get("valid_from")
+        try:
+            auth_valid_from_utc = normalize_utc_iso(str(raw_auth_vf), tz_name="UTC") if raw_auth_vf else None
+        except (ValueError, TypeError):
+            return {"status": "rejected", "reason": "invalid_fact_valid_from"}
         raw_auth_vu = verified_primary.get("valid_until")
         try:
             auth_valid_until_utc = normalize_utc_iso(str(raw_auth_vu), tz_name="UTC") if raw_auth_vu else None
@@ -876,13 +925,14 @@ class BridgeStore:
                         id, dedup_key, profile_id, owner_user_id, visibility,
                         origin_channel, applicable_channel, delivery_channel,
                         root_fact_id, bound_fact_id, bound_revision, bound_slot_key,
-                        bound_content_sha256, bound_valid_until_utc,
+                        bound_content_sha256, bound_valid_from_utc, bound_valid_until_utc,
+                        bound_structured_sha256, bound_entity, bound_attribute, state_version,
                         title, trigger_kind, condition_json,
                         dependency_followup_id, dependency_fact_id,
                         timezone, next_eval_at_utc, deadline_utc,
                         status, close_reason, closed_from_channel,
                         sends_count, max_sends, created_at_utc, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, ?, ?)
                     """,
                     (
                         fid,
@@ -898,7 +948,11 @@ class BridgeStore:
                         fact_rev,
                         slot_key,
                         fact_sha,
+                        auth_valid_from_utc,
                         valid_until_utc,
+                        auth_struct_sha,
+                        auth_entity,
+                        auth_attribute,
                         clean_title,
                         trigger_kind,
                         json.dumps(cond_obj, ensure_ascii=False),
@@ -1035,6 +1089,51 @@ class BridgeStore:
                 out.append(d)
         return out
 
+    def list_open_followups_page(
+        self,
+        *,
+        ctx: BridgeAccessContext,
+        after_id: str = "",
+        limit: int = 100,
+        channel: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Deterministic keyset-paginated read of all authorized open follow-ups."""
+        self._ensure_open()
+        caller_ch = _norm_channel(ctx.verified_channel)
+        if not ctx.profile_id or not ctx.owner_user_id or caller_ch is None:
+            return []
+        req_ch: Optional[str] = None
+        if channel is not None:
+            req_ch = _norm_channel(channel)
+            if req_ch is None:
+                return []
+
+        open_list = sorted(OPEN_STATUSES)
+        ph = ",".join("?" for _ in open_list)
+        where = ["profile_id = ?", "owner_user_id = ?", f"status IN ({ph})"]
+        params: List[Any] = [ctx.profile_id, ctx.owner_user_id, *open_list]
+        if after_id:
+            where.append("id > ?")
+            params.append(str(after_id))
+        if req_ch is not None and req_ch != caller_ch:
+            where.append("applicable_channel IS NULL")
+        else:
+            where.append("(applicable_channel IS NULL OR applicable_channel = ?)")
+            params.append(caller_ch)
+
+        safe_limit = max(1, min(500, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM followups WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?",
+                (*params, safe_limit),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = self._row_to_dict(r)
+            if can_access_followup(ctx, d, channel=channel)[0]:
+                out.append(d)
+        return out
+
     def add_fact_link(
         self,
         followup_id: str,
@@ -1143,6 +1242,131 @@ class BridgeStore:
             out.append(d)
         return out
 
+    def has_pending_restore_divergence(
+        self,
+        followup_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
+    ) -> bool:
+        """Return True if an authorized open follow-up has an unresolved restore divergence hold."""
+        fu = self.get_followup(followup_id, ctx=ctx, channel=channel)
+        if fu is None or str(fu.get("status") or "") in TERMINAL_STATUSES:
+            return False
+        marker_events = (
+            "ASTAKOS_RESTORE_DETECTED",
+            "RESTORE_DIVERGENCE_RESOLVED",
+            "RESTORE_DIVERGENCE_RESOLVED_RESCHEDULED",
+            "RESTORE_DIVERGENCE_RESOLVED_NEEDS_RECHECK",
+            "RESTORE_DIVERGENCE_RESOLVED_FUTURE_VALID",
+            "RESTORE_DIVERGENCE_CANCELLED",
+            "REBIND_RESOLVED",
+            "REBIND_RESOLVED_RESCHEDULED",
+            "REBIND_RESOLVED_NEEDS_RECHECK",
+            "REBIND_RESOLVED_FUTURE_VALID",
+            "STRUCTURED_STATUS_COMPLETED",
+            "STRUCTURED_STATUS_CANCELLED",
+            "DEADLINE_EXPIRED",
+            "FACT_FORGOTTEN",
+            "COMPLETED",
+            "CANCELLED",
+            "EXPIRED",
+        )
+        placeholders = ",".join("?" for _ in marker_events)
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT event_type FROM followup_events
+                WHERE followup_id = ? AND event_type IN ({placeholders})
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (followup_id, *marker_events),
+            ).fetchone()
+        return row is not None and str(row["event_type"] or "") == "ASTAKOS_RESTORE_DETECTED"
+
+    def _check_cas_and_lease_tx(
+        self,
+        conn: sqlite3.Connection,
+        cur: Dict[str, Any],
+        now_iso: str,
+        *,
+        expected_bound_fact_id: Optional[str],
+        expected_bound_revision: Optional[int],
+        expected_status: Optional[str],
+        expected_state_version: Optional[int],
+        respect_active_lease: bool,
+        actor: str,
+        source_channel: str,
+    ) -> Optional[Dict[str, Any]]:
+        if expected_bound_fact_id is not None and str(cur["bound_fact_id"]) != str(expected_bound_fact_id):
+            return {
+                "status": "rejected",
+                "reason": "cas_conflict",
+                "field": "bound_fact_id",
+                "current_status": cur["status"],
+                "current_state_version": int(cur.get("state_version") or 1),
+            }
+        if expected_bound_revision is not None and int(cur["bound_revision"]) != int(expected_bound_revision):
+            return {
+                "status": "rejected",
+                "reason": "cas_conflict",
+                "field": "bound_revision",
+                "current_status": cur["status"],
+                "current_state_version": int(cur.get("state_version") or 1),
+            }
+        if expected_status is not None and str(cur["status"]) != str(expected_status):
+            return {
+                "status": "rejected",
+                "reason": "cas_conflict",
+                "field": "status",
+                "current_status": cur["status"],
+                "current_state_version": int(cur.get("state_version") or 1),
+            }
+        if expected_state_version is not None and int(cur.get("state_version") or 1) != int(expected_state_version):
+            return {
+                "status": "rejected",
+                "reason": "cas_conflict",
+                "field": "state_version",
+                "current_status": cur["status"],
+                "current_state_version": int(cur.get("state_version") or 1),
+            }
+
+        if respect_active_lease:
+            lease_active = bool(
+                cur.get("lease_owner")
+                and cur.get("lease_until_utc")
+                and str(cur["lease_until_utc"]) > now_iso
+            )
+            in_flight = conn.execute(
+                "SELECT attempt_id FROM delivery_attempts WHERE followup_id = ? AND status = 'claimed' LIMIT 1",
+                (cur["id"],),
+            ).fetchone()
+            if in_flight is not None:
+                if lease_active:
+                    return {
+                        "status": "rejected",
+                        "reason": "delivery_attempt_in_flight",
+                        "existing_attempt_id": in_flight["attempt_id"],
+                    }
+                quarantined = self._quarantine_orphaned_claimed_attempts_tx(
+                    conn,
+                    cur,
+                    now_iso,
+                    actor=actor,
+                    source_channel=source_channel,
+                )
+                if quarantined is not None:
+                    return {
+                        "status": "rejected",
+                        "reason": "orphaned_attempt_marked_uncertain",
+                        "attempt_id": quarantined["attempt_id"],
+                        "followup_status": quarantined["followup_status"],
+                    }
+            if lease_active:
+                return {"status": "rejected", "reason": "active_lease_held"}
+        return None
+
     def transition_status(
         self,
         followup_id: str,
@@ -1156,6 +1380,15 @@ class BridgeStore:
         detail: Optional[Dict[str, Any]] = None,
         curator_log_id: Optional[int] = None,
         channel: Optional[str] = None,
+        next_eval_at_utc: Optional[str] = None,
+        deadline_utc: Optional[str] = None,
+        clear_deadline: bool = False,
+        expected_bound_fact_id: Optional[str] = None,
+        expected_bound_revision: Optional[int] = None,
+        expected_status: Optional[str] = None,
+        expected_state_version: Optional[int] = None,
+        respect_active_lease: bool = False,
+        record_event_if_same_status: bool = False,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         if new_status not in ALL_STATUSES:
@@ -1163,7 +1396,13 @@ class BridgeStore:
         clean_reason = " ".join(str(reason or "").split())
         try:
             detail_obj = _validated_json_obj(detail)
-        except ValueError:
+            norm_next_eval = (
+                normalize_utc_iso(next_eval_at_utc, tz_name="UTC") if next_eval_at_utc is not None else None
+            )
+            norm_deadline = (
+                normalize_utc_iso(deadline_utc, tz_name="UTC") if deadline_utc is not None else None
+            )
+        except (ValueError, TypeError):
             return {"status": "rejected", "reason": "invalid_detail"}
         if contains_secret(clean_reason) or payload_contains_secret(detail_obj):
             return {"status": "rejected", "reason": "secret_detected"}
@@ -1180,13 +1419,36 @@ class BridgeStore:
             ok, auth_err = can_access_followup(ctx, cur, channel=channel)
             if not ok:
                 return {"status": "rejected", "reason": auth_err}
+            guard_err = self._check_cas_and_lease_tx(
+                conn,
+                cur,
+                now_iso,
+                expected_bound_fact_id=expected_bound_fact_id,
+                expected_bound_revision=expected_bound_revision,
+                expected_status=expected_status,
+                expected_state_version=expected_state_version,
+                respect_active_lease=respect_active_lease,
+                actor=actor,
+                source_channel=closed_ch,
+            )
+            if guard_err is not None:
+                return guard_err
             old_status = cur["status"]
-            if old_status == new_status:
-                return {"status": "unchanged", "id": followup_id, "followup_status": old_status}
             if old_status in TERMINAL_STATUSES:
                 return {"status": "rejected", "reason": f"terminal_status_immutable:{old_status}"}
-            if old_status == "uncertain_sent" and new_status not in (TERMINAL_STATUSES | {"needs_rebind_review"}):
+            if (
+                old_status == "uncertain_sent"
+                and new_status != "uncertain_sent"
+                and new_status not in (TERMINAL_STATUSES | {"needs_rebind_review"})
+            ):
                 return {"status": "rejected", "reason": "uncertain_sent_requires_manual_resolution"}
+            eff_next_eval = norm_next_eval if norm_next_eval is not None else cur["next_eval_at_utc"]
+            eff_deadline = None if clear_deadline else (norm_deadline if norm_deadline is not None else cur["deadline_utc"])
+            schedule_changed = (
+                eff_next_eval != cur["next_eval_at_utc"] or eff_deadline != cur["deadline_utc"]
+            )
+            if old_status == new_status and not schedule_changed and not record_event_if_same_status:
+                return {"status": "unchanged", "id": followup_id, "followup_status": old_status}
 
             clear_lease = new_status in TERMINAL_STATUSES
             lease_owner = None if clear_lease else cur["lease_owner"]
@@ -1199,13 +1461,17 @@ class BridgeStore:
                 """
                 UPDATE followups
                 SET status = ?, close_reason = ?, closed_from_channel = ?,
-                    lease_owner = ?, lease_until_utc = ?, lease_generation = ?, updated_at_utc = ?
+                    next_eval_at_utc = ?, deadline_utc = ?,
+                    lease_owner = ?, lease_until_utc = ?, lease_generation = ?,
+                    state_version = state_version + 1, updated_at_utc = ?
                 WHERE id = ?
                 """,
                 (
                     new_status,
                     eff_close_reason,
                     eff_closed_ch,
+                    eff_next_eval,
+                    eff_deadline,
                     lease_owner,
                     lease_until,
                     next_gen,
@@ -1236,6 +1502,279 @@ class BridgeStore:
             }
 
         return self._write_tx("transition_status", _tx)
+
+    def rebind_followup(
+        self,
+        followup_id: str,
+        new_fact_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        actor: str,
+        event_type: str = "REBOUND_UPDATE",
+        new_status: Optional[str] = "needs_recheck",
+        previous_link_role: str = "previous_version",
+        intermediate_fact_ids: Sequence[Tuple[str, int]] = (),
+        curator_log_id: Optional[int] = None,
+        reason: str = "",
+        detail: Optional[Dict[str, Any]] = None,
+        next_eval_at_utc: Optional[str] = None,
+        deadline_utc: Optional[str] = None,
+        clear_deadline: bool = False,
+        expected_bound_fact_id: Optional[str] = None,
+        expected_bound_revision: Optional[int] = None,
+        expected_status: Optional[str] = None,
+        expected_state_version: Optional[int] = None,
+        expected_target_revision: Optional[int] = None,
+        expected_target_sha256: Optional[str] = None,
+        expected_target_structured_sha256: Optional[str] = None,
+        respect_active_lease: bool = False,
+        astakos_client: Optional[AstakosReadOnlyClient] = None,
+        source_channel: str = "",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically rebind an open follow-up to a verified replacement Astakos fact with CAS protection."""
+        clean_new_id = str(new_fact_id or "").strip() if isinstance(new_fact_id, str) else ""
+        if not clean_new_id or contains_secret(clean_new_id):
+            return {"status": "rejected", "reason": "invalid_fact_id"}
+        if previous_link_role not in {"previous_version", "merged_source"}:
+            return {"status": "rejected", "reason": "invalid_link_role"}
+        if new_status is not None and new_status not in (ALL_STATUSES - {"uncertain_sent"}):
+            return {"status": "rejected", "reason": "invalid_status"}
+        clean_event = " ".join(str(event_type or "").split())[:80] or "REBOUND_UPDATE"
+        clean_reason = " ".join(str(reason or "").split())
+        if contains_secret(clean_event) or contains_secret(str(actor or "")) or contains_secret(clean_reason):
+            return {"status": "rejected", "reason": "secret_detected"}
+        try:
+            detail_obj = _validated_json_obj(detail)
+            norm_next_eval = (
+                normalize_utc_iso(next_eval_at_utc, tz_name="UTC") if next_eval_at_utc is not None else None
+            )
+            norm_deadline = (
+                normalize_utc_iso(deadline_utc, tz_name="UTC") if deadline_utc is not None else None
+            )
+        except (ValueError, TypeError):
+            return {"status": "rejected", "reason": "invalid_detail"}
+        if payload_contains_secret(detail_obj):
+            return {"status": "rejected", "reason": "secret_detected"}
+
+        verifier = self._resolve_astakos_client(astakos_client)
+        if verifier is None:
+            return {"status": "rejected", "reason": "astakos_verifier_required"}
+
+        now_iso = utc_now(now)
+        src_ch = (source_channel or ctx.verified_channel or "").strip().lower()
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM followups WHERE id = ?", (followup_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "not_found"}
+            fu = dict(row)
+            ok, auth_err = can_access_followup(ctx, fu)
+            if not ok:
+                return {"status": "rejected", "reason": auth_err}
+            guard_err = self._check_cas_and_lease_tx(
+                conn,
+                fu,
+                now_iso,
+                expected_bound_fact_id=expected_bound_fact_id,
+                expected_bound_revision=expected_bound_revision,
+                expected_status=expected_status,
+                expected_state_version=expected_state_version,
+                respect_active_lease=respect_active_lease,
+                actor=actor,
+                source_channel=src_ch,
+            )
+            if guard_err is not None:
+                return guard_err
+
+            old_status = str(fu["status"])
+            if old_status in TERMINAL_STATUSES:
+                return {"status": "rejected", "reason": f"terminal_status_immutable:{old_status}"}
+            if old_status == "uncertain_sent":
+                return {"status": "rejected", "reason": "followup_uncertain_immutable"}
+
+            target = verifier.get_authorized_fact(
+                clean_new_id,
+                ctx,
+                delivery_channel=fu["delivery_channel"],
+                now=now,
+            )
+            if target is None:
+                return {"status": "rejected", "reason": "target_fact_unauthorized"}
+            bind_ok, bind_err = can_bind_fact(ctx, target, delivery_channel=fu["delivery_channel"])
+            if not bind_ok:
+                return {"status": "rejected", "reason": bind_err}
+
+            auth_id = str(target.get("id") or "").strip()
+            auth_content = target.get("content")
+            if not auth_id or not isinstance(auth_content, str) or not auth_content.strip():
+                return {"status": "rejected", "reason": "missing_fact_content"}
+            auth_rev = target.get("revision")
+            if type(auth_rev) is not int or auth_rev < 1:
+                return {"status": "rejected", "reason": "invalid_fact_revision"}
+            auth_sha = content_sha256(auth_content)
+            if str(target.get("content_sha256") or "") != auth_sha:
+                return {"status": "rejected", "reason": "content_hash_mismatch"}
+            auth_struct_sha = str(target.get("structured_sha256") or "").strip()
+            if expected_target_revision is not None and auth_rev != int(expected_target_revision):
+                return {"status": "rejected", "reason": "target_fact_stale"}
+            if expected_target_sha256 is not None and auth_sha != str(expected_target_sha256):
+                return {"status": "rejected", "reason": "target_fact_stale"}
+            if expected_target_structured_sha256 is not None and auth_struct_sha != str(expected_target_structured_sha256):
+                return {"status": "rejected", "reason": "target_fact_stale"}
+
+            auth_vis = normalize_visibility(target.get("visibility"), target.get("scope"))
+            if auth_vis not in BRIDGE_VISIBILITIES:
+                return {"status": "rejected", "reason": "unknown_visibility"}
+            auth_app_ch, app_ch_ok = _norm_fact_channel(target.get("applicable_channel"))
+            if not app_ch_ok:
+                return {"status": "rejected", "reason": "invalid_fact_applicable_channel"}
+            auth_slot = str(target.get("slot_key") or "").strip()
+            auth_origin_ch = str(target.get("origin_channel") or "").strip().lower()
+            auth_entity = str(target.get("entity") or "").strip()
+            auth_attribute = str(target.get("attribute") or "").strip()
+            raw_vf = target.get("valid_from")
+            raw_vu = target.get("valid_until")
+            try:
+                auth_vf = normalize_utc_iso(str(raw_vf), tz_name="UTC") if raw_vf else None
+                auth_vu = normalize_utc_iso(str(raw_vu), tz_name="UTC") if raw_vu else None
+            except (ValueError, TypeError):
+                return {"status": "rejected", "reason": "invalid_fact_valid_until"}
+
+            if contains_secret(auth_content) or contains_secret(auth_slot):
+                return {"status": "rejected", "reason": "secret_detected"}
+
+            old_bound_id = str(fu["bound_fact_id"])
+            old_bound_rev = int(fu["bound_revision"])
+
+            # Re-verify every intermediate fact link against Astakos before writing
+            verified_mids: List[Tuple[str, int]] = []
+            for mid_id, _mid_rev in intermediate_fact_ids:
+                clean_mid = str(mid_id or "").strip()
+                if not clean_mid or clean_mid == auth_id or clean_mid == old_bound_id:
+                    continue
+                mid_snap = verifier.get_fact_lineage_snapshot(
+                    clean_mid,
+                    ctx,
+                    delivery_channel=fu["delivery_channel"],
+                )
+                if mid_snap is None:
+                    return {"status": "rejected", "reason": "unauthorized_intermediate_fact"}
+                link_ok, _ = can_link_fact(ctx, mid_snap, followup=fu, role="previous_version")
+                if not link_ok:
+                    return {"status": "rejected", "reason": "unauthorized_intermediate_fact"}
+                verified_mids.append((clean_mid, max(1, int(mid_snap.get("revision") or 1))))
+
+            eff_status = new_status if new_status is not None else old_status
+            eff_next_eval = norm_next_eval if norm_next_eval is not None else fu["next_eval_at_utc"]
+            eff_deadline = None if clear_deadline else (norm_deadline if norm_deadline is not None else fu["deadline_utc"])
+            eff_close_reason = clean_reason if eff_status in TERMINAL_STATUSES else fu["close_reason"]
+            eff_closed_ch = src_ch if eff_status in TERMINAL_STATUSES else fu["closed_from_channel"]
+
+            conn.execute(
+                """
+                UPDATE followups
+                SET bound_fact_id = ?, bound_revision = ?, bound_slot_key = ?,
+                    bound_content_sha256 = ?, bound_valid_from_utc = ?, bound_valid_until_utc = ?,
+                    bound_structured_sha256 = ?, bound_entity = ?, bound_attribute = ?,
+                    visibility = ?, applicable_channel = ?, origin_channel = ?,
+                    status = ?, close_reason = ?, closed_from_channel = ?,
+                    next_eval_at_utc = ?, deadline_utc = ?,
+                    lease_owner = NULL, lease_until_utc = NULL,
+                    lease_generation = lease_generation + 1,
+                    state_version = state_version + 1,
+                    updated_at_utc = ?
+                WHERE id = ?
+                """,
+                (
+                    auth_id,
+                    auth_rev,
+                    auth_slot,
+                    auth_sha,
+                    auth_vf,
+                    auth_vu,
+                    auth_struct_sha,
+                    auth_entity,
+                    auth_attribute,
+                    auth_vis,
+                    auth_app_ch,
+                    auth_origin_ch,
+                    eff_status,
+                    eff_close_reason,
+                    eff_closed_ch,
+                    eff_next_eval,
+                    eff_deadline,
+                    now_iso,
+                    followup_id,
+                ),
+            )
+
+            if old_bound_id != auth_id:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO followup_fact_links (followup_id, fact_id, role, fact_revision, linked_at_utc)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (followup_id, old_bound_id, previous_link_role, old_bound_rev, now_iso),
+                )
+            for clean_mid, verified_mid_rev in verified_mids:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO followup_fact_links (followup_id, fact_id, role, fact_revision, linked_at_utc)
+                    VALUES (?, ?, 'previous_version', ?, ?)
+                    """,
+                    (followup_id, clean_mid, verified_mid_rev, now_iso),
+                )
+            conn.execute(
+                "DELETE FROM followup_fact_links WHERE followup_id = ? AND role = 'primary' AND fact_id != ?",
+                (followup_id, auth_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO followup_fact_links (followup_id, fact_id, role, fact_revision, linked_at_utc)
+                VALUES (?, ?, 'primary', ?, ?)
+                ON CONFLICT(followup_id, fact_id, role) DO UPDATE SET
+                    fact_revision = excluded.fact_revision,
+                    linked_at_utc = excluded.linked_at_utc
+                """,
+                (followup_id, auth_id, auth_rev, now_iso),
+            )
+
+            ev_detail = {
+                **detail_obj,
+                "old_fact_id": old_bound_id,
+                "new_fact_id": auth_id,
+                "old_revision": old_bound_rev,
+                "new_revision": auth_rev,
+            }
+            if clean_reason:
+                ev_detail["reason"] = clean_reason
+            self._append_event(
+                conn,
+                followup_id=followup_id,
+                event_type=clean_event,
+                actor=actor,
+                source_channel=src_ch,
+                curator_log_id=curator_log_id,
+                old_status=old_status,
+                new_status=eff_status,
+                detail=ev_detail,
+                ts_utc=now_iso,
+            )
+            return {
+                "status": "rebound",
+                "id": followup_id,
+                "old_fact_id": old_bound_id,
+                "new_fact_id": auth_id,
+                "old_revision": old_bound_rev,
+                "new_revision": auth_rev,
+                "old_status": old_status,
+                "new_status": eff_status,
+                "next_eval_at_utc": eff_next_eval,
+                "deadline_utc": eff_deadline,
+            }
+
+        return self._write_tx("rebind_followup", _tx)
 
     def _quarantine_orphaned_claimed_attempts_tx(
         self,
@@ -1274,7 +1813,9 @@ class BridgeStore:
             """
             UPDATE followups
             SET status = ?, lease_owner = NULL, lease_until_utc = NULL,
-                lease_generation = lease_generation + 1, updated_at_utc = ?
+                lease_generation = lease_generation + 1,
+                state_version = state_version + 1,
+                updated_at_utc = ?
             WHERE id = ?
             """,
             (new_status, now_iso, fu["id"]),
@@ -1360,7 +1901,10 @@ class BridgeStore:
             cur = conn.execute(
                 """
                 UPDATE followups
-                SET lease_owner = ?, lease_until_utc = ?, lease_generation = lease_generation + 1, updated_at_utc = ?
+                SET lease_owner = ?, lease_until_utc = ?,
+                    lease_generation = lease_generation + 1,
+                    state_version = state_version + 1,
+                    updated_at_utc = ?
                 WHERE id = ?
                   AND status = 'active'
                   AND next_eval_at_utc <= ?
@@ -1471,7 +2015,10 @@ class BridgeStore:
                 cur = conn.execute(
                     """
                     UPDATE followups
-                    SET lease_owner = ?, lease_until_utc = ?, lease_generation = lease_generation + 1, updated_at_utc = ?
+                    SET lease_owner = ?, lease_until_utc = ?,
+                        lease_generation = lease_generation + 1,
+                        state_version = state_version + 1,
+                        updated_at_utc = ?
                     WHERE id = ?
                       AND status = 'active'
                       AND next_eval_at_utc <= ?
@@ -1551,7 +2098,9 @@ class BridgeStore:
                 """
                 UPDATE followups
                 SET lease_owner = NULL, lease_until_utc = NULL,
-                    lease_generation = lease_generation + 1, updated_at_utc = ?
+                    lease_generation = lease_generation + 1,
+                    state_version = state_version + 1,
+                    updated_at_utc = ?
                 WHERE id = ? AND lease_owner = ? AND lease_generation = ?
                 """,
                 (now_iso, followup_id, clean_worker, int(d.get("lease_generation") or 0)),
@@ -1588,7 +2137,9 @@ class BridgeStore:
                         """
                         UPDATE followups
                         SET lease_owner = NULL, lease_until_utc = NULL,
-                            lease_generation = lease_generation + 1, updated_at_utc = ?
+                            lease_generation = lease_generation + 1,
+                            state_version = state_version + 1,
+                            updated_at_utc = ?
                         WHERE id = ?
                         """,
                         (now_iso, fu["id"]),
@@ -1872,6 +2423,7 @@ class BridgeStore:
                         lease_owner = NULL,
                         lease_until_utc = NULL,
                         lease_generation = lease_generation + 1,
+                        state_version = state_version + 1,
                         updated_at_utc = ?
                     WHERE id = ?
                     """,
@@ -1890,7 +2442,9 @@ class BridgeStore:
                     """
                     UPDATE followups
                     SET status = ?, lease_owner = NULL, lease_until_utc = NULL,
-                        lease_generation = lease_generation + 1, updated_at_utc = ?
+                        lease_generation = lease_generation + 1,
+                        state_version = state_version + 1,
+                        updated_at_utc = ?
                     WHERE id = ?
                     """,
                     (new_fu_status, now_iso, fu["id"]),
@@ -1979,6 +2533,96 @@ class BridgeStore:
                 (clean_k, clean_v, now_iso),
             ),
         )
+
+    def advance_cursor_monotonic(
+        self,
+        key: str,
+        new_value: int,
+        *,
+        allow_reset: bool = False,
+        now: Optional[datetime] = None,
+    ) -> int:
+        """Atomically advance an integer cursor monotonically unless reset is authorized."""
+        clean_k = str(key or "").strip()
+        if not clean_k or contains_secret(clean_k):
+            raise ValueError("secret_or_invalid_cursor")
+        target_val = max(0, int(new_value))
+        now_iso = utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            row = conn.execute("SELECT value FROM cursor_meta WHERE key = ?", (clean_k,)).fetchone()
+            cur_val = 0
+            if row is not None:
+                try:
+                    cur_val = int(row["value"])
+                except (TypeError, ValueError):
+                    cur_val = 0
+            eff_val = target_val if allow_reset else max(cur_val, target_val)
+            if row is None or eff_val != cur_val:
+                conn.execute(
+                    """
+                    INSERT INTO cursor_meta(key, value, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (clean_k, str(eff_val), now_iso),
+                )
+            return eff_val
+
+        return int(self._write_tx("advance_cursor_monotonic", _tx))
+
+    def checkpoint_reconcile_cursors(
+        self,
+        *,
+        cursor_key: str,
+        cursor_value: int,
+        seq_key: str,
+        seq_value: int,
+        allow_reset: bool = False,
+        expected_cursor: Optional[int] = None,
+        expected_seq: Optional[int] = None,
+        now: Optional[datetime] = None,
+    ) -> Tuple[int, int]:
+        """Atomically checkpoint curator_log cursor and mutation_seq together in one tx with optional CAS."""
+        clean_ck = str(cursor_key or "").strip()
+        clean_sk = str(seq_key or "").strip()
+        if not clean_ck or not clean_sk or contains_secret(clean_ck) or contains_secret(clean_sk):
+            raise ValueError("secret_or_invalid_cursor")
+        c_target = max(0, int(cursor_value))
+        s_target = max(0, int(seq_value))
+        now_iso = utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Tuple[int, int]:
+            c_row = conn.execute("SELECT value FROM cursor_meta WHERE key = ?", (clean_ck,)).fetchone()
+            s_row = conn.execute("SELECT value FROM cursor_meta WHERE key = ?", (clean_sk,)).fetchone()
+            cur_c = int(c_row["value"]) if c_row is not None else 0
+            cur_s = int(s_row["value"]) if s_row is not None else None
+            if allow_reset:
+                if (expected_cursor is not None and cur_c != int(expected_cursor)) or (
+                    expected_seq is not None and cur_s != int(expected_seq)
+                ):
+                    return cur_c, (cur_s if cur_s is not None else 0)
+                eff_c = c_target
+                eff_s = s_target
+            else:
+                eff_c = max(cur_c, c_target)
+                eff_s = max(cur_s, s_target) if cur_s is not None else s_target
+            conn.execute(
+                """
+                INSERT INTO cursor_meta(key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (clean_ck, str(eff_c), now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO cursor_meta(key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (clean_sk, str(eff_s), now_iso),
+            )
+            return eff_c, eff_s
+
+        return tuple(self._write_tx("checkpoint_reconcile_cursors", _tx))  # type: ignore[return-value]
 
     def get_kv(self, k: str, default: Optional[str] = None) -> Optional[str]:
         self._ensure_open()

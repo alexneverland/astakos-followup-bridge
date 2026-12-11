@@ -16,10 +16,16 @@ from .authz_bridge import (
     can_bind_fact,
     can_link_fact,
     canonical_profile_id,
+    is_interval_current,
     load_owner_links,
     normalize_visibility,
     resolve_verified_channel,
     sql_astakos_retrieval_filter,
+)
+from .reconciler import (
+    ReconcileAction,
+    ReconcileReport,
+    Reconciler,
 )
 from .bridge_store import (
     ALL_STATUSES,
@@ -45,6 +51,13 @@ from .secrets import (
     payload_contains_secret,
     redact_secrets,
 )
+from .structured_rules import (
+    canonical_structured_sha256,
+    evaluate_binding_rule,
+    evaluate_dependency_rule,
+    extract_json_path,
+    validate_condition_rules,
+)
 
 __version__ = "0.1.0.dev1"
 
@@ -65,6 +78,9 @@ __all__ = [
     "OPEN_STATUSES",
     "OWNER_LINK_TRANSPORTS",
     "OwnerLinkPolicy",
+    "ReconcileAction",
+    "ReconcileReport",
+    "Reconciler",
     "SCHEMA_VERSION",
     "TERMINAL_STATUSES",
     "TRIGGER_KINDS",
@@ -74,12 +90,17 @@ __all__ = [
     "can_bind_fact",
     "can_link_fact",
     "canonical_profile_id",
+    "canonical_structured_sha256",
     "compute_dedup_key",
     "compute_delivery_idempotency_key",
     "contains_secret",
     "content_sha256",
     "detect_secret_kinds",
+    "evaluate_binding_rule",
+    "evaluate_dependency_rule",
+    "extract_json_path",
     "fold_greek",
+    "is_interval_current",
     "load_owner_links",
     "normalize_utc_iso",
     "normalize_visibility",
@@ -88,5 +109,6 @@ __all__ = [
     "resolve_verified_channel",
     "sql_astakos_retrieval_filter",
     "utc_now",
+    "validate_condition_rules",
     "validate_timezone",
 ]
