@@ -658,6 +658,397 @@ class M4CompanionTests(unittest.TestCase):
                 self.assertEqual(state2["items"][fid]["failures"], 2)
                 self.assertEqual(queue.runner.transport.calls, [])
 
+    def test_self_contained_plugin_and_scripts_resolve_profile_package_only(self) -> None:
+        import importlib.util
+        import json
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+
+        repo_root = Path(__file__).resolve().parent.parent
+        src_plugin = repo_root / "integration" / "hermes" / "astakos-followup-bridge"
+        src_pkg = repo_root / "astakos_followup_bridge"
+        src_scripts = repo_root / "integration" / "hermes" / "scripts"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "hermes_home"
+            plugin_dir = home / "plugins" / "astakos-followup-bridge"
+            scripts_dir = home / "scripts"
+            plugin_dir.parent.mkdir(parents=True, exist_ok=True)
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+
+            shutil.copytree(src_plugin, plugin_dir)
+            pkg_dst = plugin_dir / "astakos_followup_bridge"
+            pkg_dst.mkdir(parents=True, exist_ok=True)
+            for py_file in src_pkg.glob("*.py"):
+                shutil.copy2(py_file, pkg_dst / py_file.name)
+            for script_name in ("bridge-tick.py", "bridge-wake.py", "bridge-digest.py"):
+                shutil.copy2(src_scripts / script_name, scripts_dir / script_name)
+
+            # (a) Directory-plugin load resolves relative package under plugins/<id>/
+            import types
+
+            parent_pkg_name = "hermes_plugins"
+            mod_name = f"{parent_pkg_name}.astakos_followup_bridge"
+            saved_parent = sys.modules.get(parent_pkg_name)
+            saved_mods = {
+                k: sys.modules.pop(k)
+                for k in list(sys.modules)
+                if k == mod_name or k.startswith(f"{mod_name}.")
+            }
+            try:
+                if parent_pkg_name not in sys.modules:
+                    parent_pkg = types.ModuleType(parent_pkg_name)
+                    parent_pkg.__path__ = []
+                    sys.modules[parent_pkg_name] = parent_pkg
+                spec = importlib.util.spec_from_file_location(
+                    mod_name,
+                    plugin_dir / "__init__.py",
+                    submodule_search_locations=[str(plugin_dir)],
+                )
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                mod.__path__ = [str(plugin_dir)]
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                self.assertEqual(
+                    mod.register.__module__,
+                    f"{mod_name}.astakos_followup_bridge.hermes_plugin",
+                )
+                self.assertTrue(callable(mod.register))
+                loaded_pkg = sys.modules[f"{mod_name}.astakos_followup_bridge"]
+                self.assertTrue(
+                    Path(loaded_pkg.__file__).resolve().is_relative_to(pkg_dst.resolve())
+                )
+            finally:
+                for k in list(sys.modules):
+                    if k == mod_name or k.startswith(f"{mod_name}."):
+                        sys.modules.pop(k, None)
+                if saved_parent is None:
+                    sys.modules.pop(parent_pkg_name, None)
+                else:
+                    sys.modules[parent_pkg_name] = saved_parent
+                sys.modules.update(saved_mods)
+
+            # (b) Scripts resolve astakos_followup_bridge from plugins/<id>/ in python -I
+            clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+            probe_code = (
+                "import json, runpy, sys; "
+                "ns = runpy.run_path(sys.argv[1], run_name='probe'); "
+                "mod = sys.modules['astakos_followup_bridge']; "
+                "print(json.dumps({'mod_file': mod.__file__, 'sys_path_0': sys.path[0]}))"
+            )
+            for script_name in ("bridge-tick.py", "bridge-wake.py", "bridge-digest.py"):
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-c", probe_code, str(scripts_dir / script_name)],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    check=True,
+                )
+                payload = json.loads(proc.stdout.strip().splitlines()[-1])
+                self.assertEqual(Path(payload["sys_path_0"]).resolve(), plugin_dir.resolve())
+                self.assertTrue(
+                    Path(payload["mod_file"]).resolve().is_relative_to(pkg_dst.resolve())
+                )
+
+            # (c) Symlink/junction escaping home or plugin root is not admitted onto sys.path
+            outside = root / "outside_target"
+            outside_pkg = outside / "astakos_followup_bridge"
+            outside_pkg.mkdir(parents=True, exist_ok=True)
+            (outside_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (outside_pkg / "hermes_cron.py").write_text(
+                "def script_main(*args, **kwargs):\n    raise AssertionError('outside loaded')\n",
+                encoding="utf-8",
+            )
+
+            esc_home = root / "escaped_home"
+            (esc_home / "plugins").mkdir(parents=True, exist_ok=True)
+            (esc_home / "scripts").mkdir(parents=True, exist_ok=True)
+            esc_script = esc_home / "scripts" / "bridge-tick.py"
+            shutil.copy2(scripts_dir / "bridge-tick.py", esc_script)
+            esc_plugin = esc_home / "plugins" / "astakos-followup-bridge"
+            linked = False
+            try:
+                os.symlink(outside, esc_plugin, target_is_directory=True)
+                linked = True
+            except OSError:
+                if os.name == "nt":
+                    mk = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(esc_plugin), str(outside)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    linked = mk.returncode == 0
+
+            guard_code = (
+                "import pathlib, runpy, sys; "
+                "before = list(sys.path); "
+                "ns = None\n"
+                "try:\n"
+                "    ns = runpy.run_path(sys.argv[1], run_name='probe')\n"
+                "except ImportError:\n"
+                "    pass\n"
+                "print('\\n'.join(sys.path))\n"
+                "assert not any(pathlib.Path(p).resolve() == pathlib.Path(sys.argv[2]).resolve() "
+                "for p in sys.path if p), 'escaped target admitted to sys.path'\n"
+                "assert sys.path == before or str(pathlib.Path(sys.argv[2]).resolve()) not in sys.path"
+            )
+            if linked:
+                guard_proc = subprocess.run(
+                    [sys.executable, "-I", "-c", guard_code, str(esc_script), str(outside)],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                )
+                self.assertEqual(guard_proc.returncode, 0, msg=guard_proc.stderr)
+                mod_guard = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        "import runpy, sys, pathlib\n"
+                        "try:\n"
+                        "    runpy.run_path(sys.argv[1], run_name='probe')\n"
+                        "except ImportError:\n"
+                        "    pass\n"
+                        "mod = sys.modules.get('astakos_followup_bridge')\n"
+                        "assert mod is None or not pathlib.Path(mod.__file__).resolve().is_relative_to("
+                        "pathlib.Path(sys.argv[2]).resolve())",
+                        str(esc_script),
+                        str(outside),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                )
+                self.assertEqual(mod_guard.returncode, 0, msg=mod_guard.stderr)
+
+            # Also verify containment guard directly when package subdir itself escapes plugin root
+            sub_home = root / "sub_escaped_home"
+            sub_plugin = sub_home / "plugins" / "astakos-followup-bridge"
+            sub_plugin.mkdir(parents=True, exist_ok=True)
+            (sub_home / "scripts").mkdir(parents=True, exist_ok=True)
+            sub_script = sub_home / "scripts" / "bridge-tick.py"
+            shutil.copy2(scripts_dir / "bridge-tick.py", sub_script)
+            sub_pkg_link = sub_plugin / "astakos_followup_bridge"
+            sub_linked = False
+            try:
+                os.symlink(outside_pkg, sub_pkg_link, target_is_directory=True)
+                sub_linked = True
+            except OSError:
+                if os.name == "nt":
+                    mk2 = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(sub_pkg_link), str(outside_pkg)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    sub_linked = mk2.returncode == 0
+            if sub_linked:
+                sub_guard = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        "import runpy, sys, pathlib\n"
+                        "try:\n"
+                        "    runpy.run_path(sys.argv[1], run_name='probe')\n"
+                        "except ImportError:\n"
+                        "    pass\n"
+                        "assert str(pathlib.Path(sys.argv[2]).resolve()) not in "
+                        "[str(pathlib.Path(p).resolve()) for p in sys.path if p]\n"
+                        "mod = sys.modules.get('astakos_followup_bridge')\n"
+                        "assert mod is None or not pathlib.Path(mod.__file__).resolve().is_relative_to("
+                        "pathlib.Path(sys.argv[3]).resolve())",
+                        str(sub_script),
+                        str(sub_plugin),
+                        str(outside_pkg),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                )
+                self.assertEqual(sub_guard.returncode, 0, msg=sub_guard.stderr)
+
+    def test_self_contained_rejects_broken_or_escaped_profile_and_shadows_stale(self) -> None:
+        import importlib.util
+        import json
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        import types
+
+        repo_root = Path(__file__).resolve().parent.parent
+        src_plugin = repo_root / "integration" / "hermes" / "astakos-followup-bridge"
+        src_pkg = repo_root / "astakos_followup_bridge"
+        src_scripts = repo_root / "integration" / "hermes" / "scripts"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            stale_root = root / "stale_site_packages"
+            stale_pkg = stale_root / "astakos_followup_bridge"
+            stale_pkg.mkdir(parents=True, exist_ok=True)
+            (stale_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (stale_pkg / "hermes_plugin.py").write_text(
+                "def register(ctx):\n    return 'stale'\n",
+                encoding="utf-8",
+            )
+            (stale_pkg / "hermes_cron.py").write_text(
+                "def script_main(*args, **kwargs):\n    raise AssertionError('stale loaded')\n",
+                encoding="utf-8",
+            )
+
+            home = root / "hermes_home"
+            plugin_dir = home / "plugins" / "astakos-followup-bridge"
+            scripts_dir = home / "scripts"
+            shutil.copytree(src_plugin, plugin_dir)
+            pkg_dst = plugin_dir / "astakos_followup_bridge"
+            pkg_dst.mkdir(parents=True, exist_ok=True)
+            for py_file in src_pkg.glob("*.py"):
+                shutil.copy2(py_file, pkg_dst / py_file.name)
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            for script_name in ("bridge-tick.py", "bridge-wake.py", "bridge-digest.py"):
+                shutil.copy2(src_scripts / script_name, scripts_dir / script_name)
+
+            # 1. Cron scripts move profile plugin_dir to sys.path[0] even when already after stale_root
+            clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+            shadow_probe = (
+                "import json, runpy, sys; "
+                "sys.path.insert(0, sys.argv[2]); "
+                "sys.path.append(sys.argv[3]); "
+                "runpy.run_path(sys.argv[1], run_name='probe'); "
+                "mod = sys.modules['astakos_followup_bridge']; "
+                "print(json.dumps({'mod_file': mod.__file__, 'sys_path_0': sys.path[0], 'count': sys.path.count(sys.argv[3])}))"
+            )
+            for script_name in ("bridge-tick.py", "bridge-wake.py", "bridge-digest.py"):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        shadow_probe,
+                        str(scripts_dir / script_name),
+                        str(stale_root),
+                        str(plugin_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    check=True,
+                )
+                payload = json.loads(proc.stdout.strip().splitlines()[-1])
+                self.assertEqual(Path(payload["sys_path_0"]).resolve(), plugin_dir.resolve())
+                self.assertEqual(payload["count"], 1)
+                self.assertTrue(
+                    Path(payload["mod_file"]).resolve().is_relative_to(pkg_dst.resolve())
+                )
+
+            # 2. Broken profile-local package raises ImportError instead of falling back to stale_root
+            broken_home = root / "broken_home"
+            broken_plugin = broken_home / "plugins" / "astakos-followup-bridge"
+            shutil.copytree(src_plugin, broken_plugin)
+            broken_pkg = broken_plugin / "astakos_followup_bridge"
+            broken_pkg.mkdir(parents=True, exist_ok=True)
+            (broken_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (broken_pkg / "hermes_plugin.py").write_text(
+                "raise ImportError('missing_transitive_dep')\n",
+                encoding="utf-8",
+            )
+            broken_check = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import importlib.util, sys, types; "
+                    "sys.path.insert(0, sys.argv[2]); "
+                    "ns = types.ModuleType('hermes_plugins'); ns.__path__ = []; sys.modules['hermes_plugins'] = ns; "
+                    "spec = importlib.util.spec_from_file_location('hermes_plugins.astakos_followup_bridge', sys.argv[1], submodule_search_locations=[sys.argv[3]]); "
+                    "mod = importlib.util.module_from_spec(spec); mod.__path__ = [sys.argv[3]]; "
+                    "sys.modules['hermes_plugins.astakos_followup_bridge'] = mod; "
+                    "spec.loader.exec_module(mod)",
+                    str(broken_plugin / "__init__.py"),
+                    str(stale_root),
+                    str(broken_plugin),
+                ],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+            )
+            self.assertNotEqual(broken_check.returncode, 0)
+            self.assertIn("missing_transitive_dep", broken_check.stderr)
+
+            # 3. Escaping entry inside astakos_followup_bridge/ is rejected by both __init__.py and scripts
+            outside = root / "outside_mod_target"
+            outside.mkdir(parents=True, exist_ok=True)
+            outside_file = outside / "hermes_cron.py"
+            outside_file.write_text("def script_main(*a, **k): pass\n", encoding="utf-8")
+
+            esc_mod_home = root / "esc_mod_home"
+            esc_mod_plugin = esc_mod_home / "plugins" / "astakos-followup-bridge"
+            shutil.copytree(src_plugin, esc_mod_plugin)
+            esc_mod_pkg = esc_mod_plugin / "astakos_followup_bridge"
+            esc_mod_pkg.mkdir(parents=True, exist_ok=True)
+            for py_file in src_pkg.glob("*.py"):
+                shutil.copy2(py_file, esc_mod_pkg / py_file.name)
+            (esc_mod_home / "scripts").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_scripts / "bridge-tick.py", esc_mod_home / "scripts" / "bridge-tick.py")
+
+            linked_inner = False
+            nested_escape = esc_mod_pkg / "escaped_subdir"
+            try:
+                os.symlink(outside, nested_escape, target_is_directory=True)
+                linked_inner = True
+            except OSError:
+                if os.name == "nt":
+                    mk = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(nested_escape), str(outside)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    linked_inner = mk.returncode == 0
+            if linked_inner:
+                script_esc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        "import runpy, sys; sys.path.insert(0, sys.argv[2]); runpy.run_path(sys.argv[1], run_name='probe')",
+                        str(esc_mod_home / "scripts" / "bridge-tick.py"),
+                        str(stale_root),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                )
+                self.assertNotEqual(script_esc.returncode, 0)
+                self.assertIn("unsafe profile package path", script_esc.stderr)
+
+                plugin_esc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        "import importlib.util, sys, types; "
+                        "sys.path.insert(0, sys.argv[2]); "
+                        "ns = types.ModuleType('hermes_plugins'); ns.__path__ = []; sys.modules['hermes_plugins'] = ns; "
+                        "spec = importlib.util.spec_from_file_location('hermes_plugins.astakos_followup_bridge', sys.argv[1], submodule_search_locations=[sys.argv[3]]); "
+                        "mod = importlib.util.module_from_spec(spec); mod.__path__ = [sys.argv[3]]; "
+                        "sys.modules['hermes_plugins.astakos_followup_bridge'] = mod; "
+                        "spec.loader.exec_module(mod)",
+                        str(esc_mod_plugin / "__init__.py"),
+                        str(stale_root),
+                        str(esc_mod_plugin),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                )
+                self.assertNotEqual(plugin_esc.returncode, 0)
+                self.assertIn("unsafe profile package path", plugin_esc.stderr)
+
 
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires the actual Hermes interpreter")
 class HermesRuntimeTests(unittest.TestCase):
