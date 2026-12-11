@@ -503,9 +503,8 @@ class M4CompanionTests(unittest.TestCase):
                 patch.object(sys, "prefix", str(base_dir)),
                 patch.object(sys, "exec_prefix", str(base_dir)),
                 patch.object(sys, "path", [str(site_dir)]),
-                patch.dict(os.environ, {"VIRTUAL_ENV": str(venv_dir)}, clear=False),
+                patch.dict(os.environ, {"VIRTUAL_ENV": str(venv_dir), "HERMES_DISABLE_LAZY_INSTALLS": "0"}, clear=False),
             ):
-                os.environ.pop("HERMES_DISABLE_LAZY_INSTALLS", None)
                 self.assertTrue(_reconcile_windows_venv_overlay())
                 self.assertEqual(sys.prefix, str(venv_dir))
                 self.assertEqual(sys.exec_prefix, str(venv_dir))
@@ -535,27 +534,40 @@ class M4CompanionTests(unittest.TestCase):
                         self.assertEqual(sys.prefix, init_prefix)
 
     def test_hermes_model_host_init_system_exit_settles_durably_without_swallowing_cancel(self):
+        import builtins
+
         class ExplicitCancel(BaseException):
             pass
 
         class RelaunchedExit(SystemExit):
             relaunched = True
 
-        outcome_holder = {"exc": SystemExit(1)}
+        init_exc_holder = {"exc": None}
+        complete_exc_holder = {"exc": SystemExit(1)}
+        real_import = builtins.__import__
 
         class FakePluginLlm:
             def __init__(self, plugin_id):
                 self.plugin_id = plugin_id
 
             def complete(self, messages, **_kw):
-                raise outcome_holder["exc"]
+                raise complete_exc_holder["exc"]
+
+        def fake_load_dotenv(**_kw):
+            if init_exc_holder["exc"] is not None:
+                raise init_exc_holder["exc"]
+
+        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "agent.plugin_llm" and init_exc_holder.get("import_exc") is not None:
+                raise init_exc_holder["import_exc"]
+            return real_import(name, globals, locals, fromlist, level)
 
         agent_mod = ModuleType("agent")
         plugin_llm_mod = ModuleType("agent.plugin_llm")
         plugin_llm_mod.PluginLlm = FakePluginLlm
         cli_mod = ModuleType("hermes_cli")
         env_loader_mod = ModuleType("hermes_cli.env_loader")
-        env_loader_mod.load_hermes_dotenv = lambda **_kw: None
+        env_loader_mod.load_hermes_dotenv = fake_load_dotenv
 
         modules = {
             "agent": agent_mod,
@@ -564,13 +576,36 @@ class M4CompanionTests(unittest.TestCase):
             "hermes_cli.env_loader": env_loader_mod,
         }
         with patch.dict(sys.modules, modules):
-            for err in (SystemExit(1), SystemExit("secret-bearing message")):
-                outcome_holder["exc"] = err
+            # 1. Import-time SystemExit during host bootstrap must raise ProviderInitError without secret leakage
+            for imp_err in (SystemExit(1), SystemExit("secret-bearing import")):
+                init_exc_holder["import_exc"] = imp_err
+                with patch("builtins.__import__", side_effect=fake_import):
+                    with self.assertRaises(ProviderInitError) as ctx:
+                        hermes_model(self.home, "{}")
+                self.assertEqual(str(ctx.exception), "host_runtime_exit")
+                self.assertNotIn("secret-bearing", str(ctx.exception))
+            init_exc_holder["import_exc"] = None
+
+            # 2. Init-time SystemExit (during dotenv load) also converts to ProviderInitError
+            for init_err in (SystemExit(1), SystemExit("secret-bearing init")):
+                init_exc_holder["exc"] = init_err
                 with self.assertRaises(ProviderInitError) as ctx:
                     hermes_model(self.home, "{}")
                 self.assertEqual(str(ctx.exception), "host_runtime_exit")
                 self.assertNotIn("secret-bearing", str(ctx.exception))
+            init_exc_holder["exc"] = None
 
+            # 3. Complete-time SystemExit (including Windows high non-signal code 255) converts to RuntimeError("provider_runtime_exit")
+            with patch.object(sys, "platform", "win32"):
+                for comp_err in (SystemExit(1), SystemExit("secret-bearing complete"), SystemExit(255)):
+                    complete_exc_holder["exc"] = comp_err
+                    with self.assertRaises(RuntimeError) as ctx:
+                        hermes_model(self.home, "{}")
+                    self.assertNotIsInstance(ctx.exception, ProviderInitError)
+                    self.assertEqual(str(ctx.exception), "provider_runtime_exit")
+                    self.assertNotIn("secret-bearing", str(ctx.exception))
+
+            # 4. Passthrough signals/cancels preserve exact exception instance and exit code
             for passthrough in (
                 KeyboardInterrupt(),
                 GeneratorExit(),
@@ -578,18 +613,32 @@ class M4CompanionTests(unittest.TestCase):
                 SystemExit(0),
                 SystemExit(None),
                 SystemExit(130),
+                SystemExit(143),
                 RelaunchedExit(1),
             ):
-                with self.subTest(exc=type(passthrough).__name__):
-                    outcome_holder["exc"] = passthrough
-                    with self.assertRaises(type(passthrough)):
+                with self.subTest(exc=type(passthrough).__name__, code=getattr(passthrough, "code", None)):
+                    complete_exc_holder["exc"] = passthrough
+                    with self.assertRaises(type(passthrough)) as ctx:
                         hermes_model(self.home, "{}")
+                    self.assertIs(ctx.exception, passthrough)
+                    if isinstance(passthrough, SystemExit):
+                        self.assertEqual(ctx.exception.code, passthrough.code)
 
+            with patch.object(sys, "platform", "linux"):
+                sigkill_exit = SystemExit(137)
+                complete_exc_holder["exc"] = sigkill_exit
+                with self.assertRaises(SystemExit) as ctx:
+                    hermes_model(self.home, "{}")
+                self.assertIs(ctx.exception, sigkill_exit)
+                self.assertEqual(ctx.exception.code, 137)
+
+            # 5. Durable settlement in ReviewQueue.review() for both import-time init and complete-time exits
             _, fid = self.create()
             with self.queue() as queue:
-                outcome_holder["exc"] = SystemExit(1)
-                signal = queue.wake()
-                self.assertEqual(queue.review(signal, lambda data: hermes_model(self.home, data)), "provider_init_failure")
+                init_exc_holder["import_exc"] = SystemExit(1)
+                with patch("builtins.__import__", side_effect=fake_import):
+                    self.assertEqual(queue.review(queue.wake(), lambda data: hermes_model(self.home, data)), "provider_init_failure")
+                init_exc_holder["import_exc"] = None
                 _, state = queue.read()
                 self.assertIsNone(state["batch"])
                 item = state["items"][fid]
@@ -598,6 +647,15 @@ class M4CompanionTests(unittest.TestCase):
                 self.assertEqual(item["ready"], int(self.now.timestamp()) + 300)
                 self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["sends_count"], 0)
                 self.assertEqual(queue.store.get_delivery_attempts(fid, ctx=self.owner), [])
+                self.assertEqual(queue.runner.transport.calls, [])
+
+                self.advance(5)
+                complete_exc_holder["exc"] = SystemExit(1)
+                self.assertEqual(queue.review(queue.wake(), lambda data: hermes_model(self.home, data)), "provider_failure")
+                _, state2 = queue.read()
+                self.assertIsNone(state2["batch"])
+                self.assertEqual(state2["items"][fid]["outcome"], "provider_failure")
+                self.assertEqual(state2["items"][fid]["failures"], 2)
                 self.assertEqual(queue.runner.transport.calls, [])
 
 
