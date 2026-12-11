@@ -1,0 +1,35 @@
+# Python build & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local virtual environments & secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Local databases & caches (NEVER commit user data)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak
+cache/
+outputs/
+backups/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
