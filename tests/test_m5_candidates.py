@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from astakos_followup_bridge import BridgeStore
-from astakos_followup_bridge.candidates import CandidateProcessor, current_grant, scope_key
+from astakos_followup_bridge.candidates import CandidateProcessor, current_grant, reviewable_candidate_ids, scope_key
 from astakos_followup_bridge.companion import Companion
 from astakos_followup_bridge.hermes_cron import execute
 from astakos_followup_bridge.hermes_plugin import run_command
@@ -436,6 +436,180 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(store.get_schema_version(), 6)
             self.assertEqual(store.get_kv("m4_review:synthetic"), '{"generation":5}')
             self.assertEqual(store.quick_check(), "ok")
+
+    def test_restore_divergence_hold_prevents_automatic_candidate_closure(self):
+        p = self.profile
+        p.enable()
+        fact = p.add("held_restore")
+        p.tick()
+        [row] = p.rows()
+        with p.open() as (_, store, _, _):
+            held = store.transition_status(
+                row["id"], "needs_recheck",
+                ctx=p.owner, actor="reconciler", event_type="ASTAKOS_RESTORE_DETECTED",
+                reason="restore_detected", now=p.now,
+            )
+            self.assertEqual(held["status"], "transitioned")
+            self.assertTrue(store.has_pending_restore_divergence(row["id"], ctx=p.owner))
+        p.advance(1)
+        p.update(fact, "held_restore", {"category": "delivery", "status": "delivered"})
+        p.tick()
+        with p.open() as (_, store, _, _):
+            current = store.get_followup(row["id"], ctx=p.owner)
+            self.assertEqual(current["status"], "needs_recheck")
+            self.assertTrue(store.has_pending_restore_divergence(row["id"], ctx=p.owner))
+            self.assertEqual(reviewable_candidate_ids(p.config, store), set())
+        self.assertEqual(p.cases()[0]["decision"], "suppressed")
+        self.assertEqual(p.cases()[0]["reason"], "restore_hold")
+
+    def test_orphaned_claimed_attempt_quarantine_persists_across_deferred_close(self):
+        p = self.profile
+        p.enable()
+        due_time = (p.now - timedelta(minutes=5)).isoformat()
+        fact = p.add("orphan_close", {"delivery": {"status": "in_transit", "check_at": due_time}})
+        p.tick()
+        [row] = p.rows()
+        with p.open() as (_, store, _, _):
+            lease = store.claim_next_due(ctx=p.owner, worker_id="worker_a", lease_seconds=30, now=p.now)
+            self.assertEqual(lease["status"], "claimed", lease)
+            attempt = store.claim_delivery_attempt(
+                row["id"],
+                ctx=p.owner,
+                worker_id="worker_a",
+                idempotency_key=f"idem:{row['id']}:1",
+                bound_fact_id=fact,
+                bound_revision=1,
+                target_channel="telegram",
+                target_recipient="555000111",
+                lease_generation=lease["lease_generation"],
+                now=p.now,
+            )
+            self.assertEqual(attempt["status"], "claimed", attempt)
+        p.advance(2)
+        p.update(fact, "orphan_close", {"delivery": {"status": "delivered"}})
+        with self.assertRaisesRegex(RuntimeError, "candidate_close_deferred"):
+            p.tick()
+        with p.open() as (_, store, _, _):
+            after_err = store.get_followup(row["id"], ctx=p.owner)
+            self.assertEqual(after_err["status"], "uncertain_sent")
+            [att] = store.get_delivery_attempts(row["id"], ctx=p.owner)
+            self.assertEqual(att["status"], "uncertain")
+        # Next tick advances the cursor cleanly without overriding uncertain_sent.
+        self.assertGreater(p.tick(), 0)
+        with p.open() as (_, store, _, _):
+            after_next = store.get_followup(row["id"], ctx=p.owner)
+            self.assertEqual(after_next["status"], "uncertain_sent")
+            [att] = store.get_delivery_attempts(row["id"], ctx=p.owner)
+            self.assertEqual(att["status"], "uncertain")
+        self.assertEqual(p.cases()[0]["decision"], "suppressed")
+
+    def test_oversized_state_markers_fail_closed(self):
+        p = self.profile
+        p.enable()
+        fact = p.add("oversized_markers")
+        pad = ["note_" + ("x" * 120) for _ in range(10)]
+        markers = json.dumps([*pad, "hypothetical"])
+        self.assertGreater(len(markers), 1024)
+        with p.memory._lock:
+            p.memory._conn.execute("UPDATE facts SET state_markers_json = ? WHERE id = ?", (markers, fact))
+            p.memory._conn.commit()
+        p.tick()
+        [case] = p.cases()
+        self.assertEqual((case["decision"], case["reason"]), ("rejected", "source_veto"))
+        self.assertEqual(p.rows(), [])
+
+    def test_policy_change_persists_revocation_across_revert(self):
+        p = self.profile
+        self.assertEqual(p.enable()["status"], "enabled")
+        changed_settings = {**SETTINGS, "automatic_recheck_hours": {**SETTINGS["automatic_recheck_hours"], "delivery": 12}}
+        changed_cfg = Companion.load(p.home, changed_settings.get)
+        with p.open() as (_, store, _, _):
+            self.assertTrue(current_grant(p.config, store))
+            self.assertEqual(current_grant(changed_cfg, store), "")
+            self.assertEqual(current_grant(p.config, store), "")
+        p.add("after_revert")
+        self.assertEqual(p.tick(), 0)
+        self.assertEqual(p.cases(), [])
+
+    def test_multi_parent_merge_with_untracked_parent_requires_manual_review(self):
+        p = self.profile
+        merge_val = {"category": "reply", "status": "pending", "check_at": "2026-12-11T09:00:00+00:00"}
+        untracked = p.add("untracked_parent", merge_val, entity="shared_merge_entity")
+        p.enable()
+        tracked = p.add("tracked_parent", merge_val, entity="shared_merge_entity")
+        p.tick()
+        p.advance(1)
+        merged = p.memory.merge_facts(
+            [tracked, untracked],
+            "Synthetic merged reply pending for review.",
+            ctx=p.memory_scope,
+            slot_key="merged_untracked",
+            structured_value=merge_val,
+            now=p.now,
+        )
+        self.assertEqual(merged["status"], "merged", merged)
+        p.tick()
+        [case] = p.cases()
+        self.assertEqual((case["decision"], case["reason"]), ("proposed", "ambiguous_lineage"))
+        self.assertEqual(case["source_fact_id"], tracked)
+
+    def test_stale_completion_mid_close_defers_without_closing(self):
+        p = self.profile
+        p.enable()
+        fact = p.add("stale_close_race")
+        p.tick()
+        [row] = p.rows()
+        p.advance(1)
+        completed_id = p.update(fact, "stale_close_race", {"delivery": {"status": "delivered"}})
+        with p.open() as (worker, store, _, _):
+            orig_fact = worker._fact
+            calls = []
+
+            def racing_fact(scope, target_id):
+                res = orig_fact(scope, target_id)
+                if target_id == completed_id:
+                    calls.append(1)
+                    if len(calls) >= 2 and res is not None:
+                        return {**res, "revision": res["revision"] + 1}
+                return res
+
+            with patch.object(worker, "_fact", side_effect=racing_fact):
+                with self.assertRaisesRegex(RuntimeError, "candidate_close_deferred"):
+                    worker.tick()
+            self.assertEqual(store.get_followup(row["id"], ctx=p.owner)["status"], "active")
+
+    def test_mid_sweep_purge_restarts_sweep_for_earlier_candidates(self):
+        p = self.profile
+        p.enable()
+        fact_ids = [p.add(f"sweep_item_{i:02d}") for i in range(26)]
+        p.tick()
+        p.advance(1)
+        # Advance cursor & leave a partial sweep stopped at item #25.
+        p.add("extra_item")
+        p.tick()
+        p.advance(1)
+        first_fact = fact_ids[0]
+        p.memory.forget_fact(first_fact, ctx=p.memory_scope, now=p.now)
+        p.advance(60 * 24 * 31)
+        res = p.memory.purge_forgotten_facts(ctx=p.memory_scope, older_than_days=30, explicit_confirm=True, now=p.now)
+        self.assertEqual(res["purged_count"], 1, res)
+        p.tick()
+        first_case = next(c for c in p.cases() if c["source_fact_id"] == first_fact)
+        self.assertEqual((first_case["decision"], first_case["reason"]), ("revoked", "source_unavailable"))
+
+    def test_proposals_paginates_past_20_unreadable_recent_cases(self):
+        p = self.profile
+        p.enable()
+        older = p.add("older_proposal", {"deadline": {"status": "pending"}})
+        p.tick()
+        p.advance(2)
+        recent = [p.add(f"recent_prop_{i:02d}", {"deadline": {"status": "pending"}}) for i in range(22)]
+        p.tick()
+        for fid in recent:
+            p.memory.forget_fact(fid, ctx=p.memory_scope, now=p.now)
+        with p.open(interactive=True) as (_, store, rec, runner):
+            found = run_command("auto proposals", p.config, p.owner, store, rec, runner)["proposals"]
+        self.assertEqual([item["source_fact_id"] for item in found], [older])
 
 
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires actual Hermes")

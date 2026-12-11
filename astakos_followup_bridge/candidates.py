@@ -64,10 +64,47 @@ def _write_state(conn, key, state):
     )
 
 
+def _write_state_cas(conn, key, state, expected_raw):
+    updated = conn.execute(
+        "UPDATE kv SET v = ? WHERE k = ? AND v = ?",
+        (canonical(state), key, expected_raw),
+    )
+    if updated.rowcount != 1:
+        raise RuntimeError("candidate_cursor_cas_conflict")
+
+
+def _is_stale_grant(config, state):
+    return bool(
+        state.get("level", 0) > 0
+        and not state.get("restore_hold")
+        and (
+            config.channel != "telegram"
+            or state.get("signature") != _signature(config)
+            or not 0 < state.get("level", 0) <= config.automatic.ceiling
+        )
+    )
+
+
+def _revoke_stale_state_tx(conn, key, config):
+    raw_row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+    if not raw_row:
+        return {}
+    raw = raw_row["v"]
+    state = json.loads(raw)
+    if not _is_stale_grant(config, state):
+        return state
+    revoked = {"epoch": state.get("epoch", 0) + 1, "level": 0, "signature": ""}
+    _write_state_cas(conn, key, revoked, raw)
+    return revoked
+
+
 def current_grant(config, store):
+    key = _consent_key(config)
+    state = json.loads(store.get_kv(key) or "{}")
+    if _is_stale_grant(config, state):
+        state = store._write_tx("candidate_revoke_stale", lambda conn: _revoke_stale_state_tx(conn, key, config))
     if config.channel != "telegram" or not config.automatic.ceiling:
         return ""
-    state = json.loads(store.get_kv(_consent_key(config)) or "{}")
     return _state_grant(config, state)
 
 
@@ -82,6 +119,15 @@ def _state_grant(config, state):
 
 def _tracked_id(raw):
     return raw if isinstance(raw, str) and SAFE_ID.fullmatch(raw) else ""
+
+
+class _OrphanedAttemptDeferred(RuntimeError):
+    def __init__(self, followup_id: str, expected_status: str, state_version: int, grant: str):
+        super().__init__("candidate_close_deferred")
+        self.followup_id = followup_id
+        self.expected_status = expected_status
+        self.state_version = state_version
+        self.grant = grant
 
 
 class CandidateProcessor:
@@ -131,21 +177,46 @@ class CandidateProcessor:
 
     def proposals(self):
         self._require_interactive_owner()
-        with self.store._lock:
-            rows = self.store._conn.execute(
-                """SELECT id,source_fact_id,category,reason FROM candidate_cases
-                   WHERE scope=? AND decision='proposed' ORDER BY updated_at DESC,id LIMIT 20""",
-                (self.scope_id,),
-            ).fetchall()
         found = []
         now = self.clock()
-        for row in rows:
-            # A proposal may show its source only while that same source is currently owner-readable.
-            fact = self.memory.get_authorized_fact(
-                row["source_fact_id"], self.ctx, delivery_channel=self.ctx.verified_channel, now=now,
-            )
-            if fact is not None and fact["owner_user_id"] == self.ctx.owner_user_id:
-                found.append(dict(row))
+        cursor_ts = None
+        cursor_id = ""
+        while len(found) < 20:
+            with self.store._lock:
+                if cursor_ts is None:
+                    rows = self.store._conn.execute(
+                        """SELECT id,source_fact_id,category,reason,updated_at FROM candidate_cases
+                           WHERE scope=? AND decision='proposed' ORDER BY updated_at DESC, id ASC LIMIT 50""",
+                        (self.scope_id,),
+                    ).fetchall()
+                else:
+                    rows = self.store._conn.execute(
+                        """SELECT id,source_fact_id,category,reason,updated_at FROM candidate_cases
+                           WHERE scope=? AND decision='proposed'
+                             AND (updated_at < ? OR (updated_at = ? AND id > ?))
+                           ORDER BY updated_at DESC, id ASC LIMIT 50""",
+                        (self.scope_id, cursor_ts, cursor_ts, cursor_id),
+                    ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                # A proposal may show its source only while that same source is currently owner-readable.
+                fact = self.memory.get_authorized_fact(
+                    row["source_fact_id"], self.ctx, delivery_channel=self.ctx.verified_channel, now=now,
+                )
+                if fact is not None and fact["owner_user_id"] == self.ctx.owner_user_id:
+                    found.append({
+                        "id": row["id"],
+                        "source_fact_id": row["source_fact_id"],
+                        "category": row["category"],
+                        "reason": row["reason"],
+                    })
+                    if len(found) == 20:
+                        break
+            if len(rows) < 50:
+                break
+            cursor_ts = rows[-1]["updated_at"]
+            cursor_id = rows[-1]["id"]
         return {"proposals": found}
 
     def dismiss(self, candidate_id):
@@ -166,6 +237,7 @@ class CandidateProcessor:
         return self.store._write_tx("candidate_dismiss", write)
 
     def diagnostics(self):
+        current_grant(self.config, self.store)
         state = json.loads(self.store.get_kv(self.key) or "{}")
         with self.store._lock:
             rows = self.store._conn.execute(
@@ -202,35 +274,68 @@ class CandidateProcessor:
         now = self.clock()
 
         def write(conn):
-            state = _read_state(conn, self.key)
+            raw_row = conn.execute("SELECT v FROM kv WHERE k = ?", (self.key,)).fetchone()
+            if raw_row is None:
+                return 0
+            raw_before = raw_row["v"]
+            state = json.loads(raw_before)
+            if _is_stale_grant(self.config, state):
+                _revoke_stale_state_tx(conn, self.key, self.config)
+                return 0
             grant = _state_grant(self.config, state)
             if not grant:
                 return 0
+            orig_cursor = int(state["cursor"])
+            orig_seq = int(state["sequence"])
             self.config.links()
             scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
-            head, anchor, page = self.memory.candidate_changes(scope, state["cursor"], limit=PAGE_SIZE)
-            if (head[0] < state["cursor"] or head[1] < state["sequence"] or anchor != state["anchor"]):
+            head, anchor, page = self.memory.candidate_changes(scope, orig_cursor, limit=PAGE_SIZE)
+            if (head[0] < orig_cursor or head[1] < orig_seq or anchor != state["anchor"]):
                 state["restore_hold"] = True
-                _write_state(conn, self.key, state)
+                _write_state_cas(conn, self.key, state, raw_before)
                 return 0
 
             for _, action, fact_id, _ in page:
                 if action in CHANGE_ACTIONS and _tracked_id(fact_id):
                     self._consume(conn, scope, state, action, fact_id, now)
-            if head[1] != state["sequence"] or state.get("sweep_pending"):
+            if head[1] != orig_seq:
+                state["sweep"] = ""
+                state["sweep_pending"] = True
+            if head[1] != orig_seq or state.get("sweep_pending"):
                 self._sweep(conn, scope, state, now)
             self.config.links()
             if self.policy_loader and _signature(self.policy_loader()) != state["signature"]:
                 raise PermissionError("candidate_policy_changed")
             if page:
-                state["cursor"], _, _, state["anchor"] = page[-1]
-            state["sequence"] = head[1]
+                next_cursor = int(page[-1][0])
+                if next_cursor < orig_cursor:
+                    raise RuntimeError("candidate_cursor_regression")
+                state["cursor"] = next_cursor
+                state["anchor"] = page[-1][3]
+            if int(head[1]) < orig_seq:
+                raise RuntimeError("candidate_sequence_regression")
+            state["sequence"] = int(head[1])
             state["last_page_size"] = len(page)
-            if page or _read_state(conn, self.key) != state:
-                _write_state(conn, self.key, state)
+            if page or json.loads(raw_before) != state:
+                _write_state_cas(conn, self.key, state, raw_before)
             return len(page)
 
-        return self.store._write_tx("candidate_tick", write)
+        try:
+            return self.store._write_tx("candidate_tick", write)
+        except _OrphanedAttemptDeferred as exc:
+            # Candidate closure and cursor advancement rolled back; persist the orphan quarantine durably.
+            self.store.transition_status(
+                exc.followup_id,
+                exc.expected_status,
+                ctx=replace(self._active_context(exc.grant), review_dependency_ids=frozenset({exc.followup_id})),
+                actor="m5_policy",
+                respect_active_lease=True,
+                expected_status=exc.expected_status,
+                expected_state_version=exc.state_version,
+                event_type="CANDIDATE_ORPHAN_QUARANTINE",
+                now=now,
+            )
+            raise RuntimeError("candidate_close_deferred") from None
 
     def _case(self, conn, fact_id):
         return conn.execute(
@@ -265,17 +370,36 @@ class CandidateProcessor:
             (self.scope_id, fact_id, case_id),
         )
 
-    def _close(self, conn, scope, followup, action, now):
+    def _close(self, conn, scope, followup, action, fact_id, fact_revision, now):
+        fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({followup["id"]}))
+        if self.store.has_pending_restore_divergence(followup["id"], ctx=fu_ctx):
+            return False
+        latest = self._fact(scope, fact_id)
+        if (
+            latest is None
+            or int(latest["revision"]) != int(fact_revision)
+            or latest["status"] != "active"
+            or classify(latest, self.config.automatic.recheck_hours, now).status != "resolved"
+        ):
+            raise RuntimeError("candidate_close_deferred")
         result = self.store.transition_status(
             followup["id"], action,
-            ctx=replace(scope.ctx, review_dependency_ids=frozenset({followup["id"]})),
+            ctx=fu_ctx,
             actor="m5_policy", respect_active_lease=True,
             expected_state_version=followup["state_version"], event_type="CANDIDATE_CONFIRMED_END",
             _candidate_transaction=conn, now=now,
         )
+        if result.get("reason") == "orphaned_attempt_marked_uncertain":
+            raise _OrphanedAttemptDeferred(
+                followup["id"],
+                str(followup["status"]),
+                int(followup["state_version"]),
+                scope.grant,
+            )
         if result.get("status") != "transitioned":
             # Leaving the cursor unchanged allows an active lease or transient fence to clear.
             raise RuntimeError("candidate_close_deferred")
+        return True
 
     def _consume(self, conn, scope, state, action, fact_id, now):
         existing = self._case(conn, fact_id)
@@ -314,7 +438,7 @@ class CandidateProcessor:
             parent = self._fact(scope, parent_id)
             if parent and fact_id in parent["children"] and parent["status"] == "superseded":
                 parents[case["id"]] = case
-        if len(parents) > 1 or len(fact["parents"]) > PAGE_SIZE:
+        if len(parents) > 1 or len(fact["parents"]) > PAGE_SIZE or (len(fact["parents"]) > 1 and bool(parents)):
             for parent in parents.values():
                 if parent["decision"] != "suppressed":
                     self._save_state(conn, parent, "proposed", "ambiguous_lineage", now)
@@ -356,12 +480,22 @@ class CandidateProcessor:
         elif bound is not None and bound["status"] not in OPEN_STATUSES:
             status, reason = "suppressed", "followup_terminal"
         elif decision.status == "resolved":
-            if managed and bound["status"] not in {"uncertain_sent", "needs_rebind_review"} and can_access_followup(
-                replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]})), dict(bound),
-            )[0]:
-                close = "completed" if decision.reason == "confirmed_completion" else "cancelled"
-                self._close(conn, scope, bound, close, now)
-            status = "suppressed"
+            fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]})) if bound is not None else None
+            if (
+                managed
+                and bound["status"] not in {"uncertain_sent", "needs_rebind_review"}
+                and can_access_followup(fu_ctx, dict(bound))[0]
+            ):
+                if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
+                    status, reason = "suppressed", "restore_hold"
+                else:
+                    close = "completed" if decision.reason == "confirmed_completion" else "cancelled"
+                    if not self._close(conn, scope, bound, close, fact_id, fact["revision"], now):
+                        status, reason = "suppressed", "restore_hold"
+                    else:
+                        status = "suppressed"
+            else:
+                status = "suppressed"
         elif bound is not None:
             if managed and decision.status == "eligible":
                 status, reason = "enrolled", "bound_reconcile"

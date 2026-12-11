@@ -744,7 +744,8 @@ class AstakosReadOnlyClient:
                        f.valid_until, f.superseded_by, f.superseded_by_ids_json, f.merged_from_json,
                        candidate_source_veto(substr(f.content,1,1201)) AS source_veto,
                        CASE WHEN length(f.structured_value_json) <= 8192 THEN f.structured_value_json END AS sv,
-                       CASE WHEN length(f.state_markers_json) <= 1024 THEN f.state_markers_json END AS markers
+                       CASE WHEN length(f.state_markers_json) <= 1024 THEN f.state_markers_json END AS markers,
+                       CASE WHEN f.state_markers_json IS NOT NULL AND length(f.state_markers_json) > 1024 THEN 1 ELSE 0 END AS markers_oversized
                 FROM facts f WHERE f.id = ? AND f.owner_user_id = ? AND {clause}{channel_sql}
                 """,
                 (fact_id, ctx.owner_user_id, *args, *channel_args),
@@ -752,11 +753,14 @@ class AstakosReadOnlyClient:
         if row is None:
             return None
         fact = dict(row)
+        markers_oversized = bool(fact.pop("markers_oversized", 0))
+        if markers_oversized:
+            fact["source_veto"] = True
         try:
             raw = _parse_json_dict(fact.pop("sv"))
             fact["structured_sha256"] = canonical_structured_sha256(raw)
             fact["structured"] = project_structure(raw)
-            fact["markers"] = _parse_json_list(fact["markers"])
+            fact["markers"] = [] if markers_oversized else _parse_json_list(fact["markers"])
         except (ValueError, RecursionError):
             return None
         fact["children"] = _parse_json_list(fact.pop("superseded_by_ids_json")) or [fact["superseded_by"]]
