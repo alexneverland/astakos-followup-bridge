@@ -1,21 +1,25 @@
-# Astakos Follow-up Bridge
+# Astakos Follow-up Bridge (`v0.1.0.dev3`)
 
-Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.4`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
+Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.5`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
 
 ## Current status
 
-M4 contributes a Hermes companion in shadow mode. It is staged in the repository for review. Owner-authorized follow-ups can be enrolled from `/bridge`. A separate Hermes cron job reconciles the binding, verifies the M3 delivery gates, and asks the configured Hermes model to review only eligible items. The shadow digest shows the deterministic preview and review outcome.
+M4 + M5 (`0.1.0.dev3`) provide a self-contained Hermes companion plugin in shadow mode (`live_delivery_enabled: false`) designed to run alongside **Hermes Autonomous (`v0.7.2`)**. Owner-authorized follow-ups can be created via `/bridge` tools or automatically detected from committed Astakos `curator_log` changes with explicit owner consent (`/bridge auto enable detect|create|enroll`), without adding any extra LLM classification calls.
 
-See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), and [installation and rollback guide](docs/M4_ROLLOUT.md).
+See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), [installation and rollback guide](docs/M4_ROLLOUT.md), [M5 architecture](docs/M5_ARCHITECTURE.md), and [M5 benchmark](docs/M5_BENCHMARK.md).
 
-### M5 automatic follow-up intelligence
+### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev3`)
 
-M5 adds opt-in deterministic candidate detection from committed Astakos facts, on Bridge schema v6. Review [the M5 architecture, activation and rollback](docs/M5_ARCHITECTURE.md) before enabling the three automatic policy ceilings.
+- **Zero-LLM deterministic candidate detection (`candidate_rules.py`, `candidates.py`)**: Incrementally processes committed Astakos `curator_log` entries, supporting explicit category objects, `event.requires_preparation`, and `Astakos Memory v0.2.0-beta.5` optional `structured_value.followup_v1` envelopes across Greek, Greeklish, and English without extra LLM calls.
+- **Explicit opt-in & fail-closed authorization**: Detection, creation, and enrollment ceilings default to `false` and require a one-time grant from the linked Telegram DM (`/bridge auto enable detect|create|enroll`) bound to policy epoch and owner links; `/bridge auto off` or policy changes revoke immediately.
+- **Lineage, dedup & restore safety**: Atomic v5→v6 SQLite migration (`candidate_cases`, `candidate_fact_links`), durable cursor & mutation-sequence checks, lineage-aware updates, cancellation/dismissal tombstones, `FORGET`/purge handling, and restore divergence holds.
+- **Autonomous parallel coexistence & diagnostics**: Bridge and Hermes Autonomous continue running independently in parallel (`?mode=ro` cooldown inspection + overlap metrics; temporary cross-system duplicates are acceptable during comparative evaluation while Bridge's internal delivery safety guarantees remain mandatory).
+- **Compatibility benchmark caveat**: On the 51-case synthetic `m5_curator_benchmark.json` corpus (`29` pending), the frozen baseline recognized `23/29` (`19` enrolled, `4` proposed, `6` missed `b16`–`b21`, `0` false positives); replaying mocked `Astakos Memory v0.2.0-beta.5` `followup_v1` outputs matches `29/29` (`21` enrolled, `8` proposed, `0` false positives). Both metrics validate deterministic schema/adapter compatibility on synthetic fixtures — **not** live LLM recall on real turns.
 
 ### M1–M3.1 foundation
 
 Implemented through M3.1:
-- `astakos_followup_bridge/bridge_store.py`: SQLite WAL durable store (**schema v5**), atomic v1→v2→v3→v4→v5 migrations & rollback, Windows-safe monotonic `lease_generation` fencing, crash-recovery quarantine to `uncertain_sent`, atomic owner-level delivery reservations (`owner_delivery_reservations`) enforcing shared cross-channel cooldown and concurrency protection, CAS `state_version` + active-lease guards, `delivery_attempts.target_recipient` binding, safe pre-dispatch claim abort (`abort_pre_dispatch_attempt()` / `get_claimed_delivery_attempts()`), append-only immutable `delivery_receipt_evidence` (`record_late_delivery_evidence()`), explicit `resolve_uncertain_delivery()`, durable restore-divergence tracking, Bridge cooldown/mute persistence, keyset pagination, and immutable event history.
+- `astakos_followup_bridge/bridge_store.py`: SQLite WAL durable store (**schema v6**), atomic v1→v2→v3→v4→v5→v6 migrations & rollback, Windows-safe monotonic `lease_generation` fencing, crash-recovery quarantine to `uncertain_sent`, atomic owner-level delivery reservations (`owner_delivery_reservations`) enforcing shared cross-channel cooldown and concurrency protection, CAS `state_version` + active-lease guards, `delivery_attempts.target_recipient` binding, safe pre-dispatch claim abort (`abort_pre_dispatch_attempt()` / `get_claimed_delivery_attempts()`), append-only immutable `delivery_receipt_evidence` (`record_late_delivery_evidence()`), explicit `resolve_uncertain_delivery()`, durable restore-divergence tracking, Bridge cooldown/mute persistence, keyset pagination, candidate case/lineage storage (`candidate_cases`, `candidate_fact_links`), and immutable event history.
 - `astakos_followup_bridge/authz_bridge.py`: fail-closed owner/profile/channel authorization matching Astakos Memory boundaries, `owner-links.json` policy loader, and thread-safe strictly read-only `AstakosReadOnlyClient` (`schema_version == 3`) returning structured JSON fingerprints.
 - `astakos_followup_bridge/structured_rules.py`: deterministic, zero-LLM structured binding & dependency rule validator/evaluator (`datetime`, `date`, `number`, `status`).
 - `astakos_followup_bridge/reconciler.py`: deterministic `Reconciler` syncing Bridge follow-ups with Astakos `curator_log`, structured drift, semantic lineage continuity (`UPDATE`, transitive chains, `MERGE`, `SPLIT_UPDATE`), temporal validity, persistent backup restore protection, structured rescheduling inside `resolve_rebind_review()`, and lifecycle activation guards.

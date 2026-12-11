@@ -1,3 +1,4 @@
+# Astakos Follow-up Bridge v0.1.0.dev3 (compatible with Astakos Memory v0.2.0-beta.5)
 # Merge these keys into the selected Hermes profile after approval.
 # Keep existing plugins.enabled entries and existing plugin settings.
 plugins:

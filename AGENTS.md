@@ -2,7 +2,7 @@
 
 ## Architecture & Invariants
 1. **Strict Separation from Core Systems**:
-   - Never modify `astakos-memory` (`v0.2.0-beta.4`), `hermes-autonomous`, or active Hermes profiles/databases when developing this repository.
+   - Never modify `astakos-memory` (`v0.2.0-beta.5`), `hermes-autonomous`, or active Hermes profiles/databases when developing this repository.
    - `AstakosReadOnlyClient` opens Astakos SQLite strictly with `?mode=ro` and `PRAGMA query_only=ON`. Do not write to `astakos_memory.db`.
 2. **Zero-LLM Deterministic Reconciler**:
    - All M2/M2.1 logic in `reconciler.py` and `structured_rules.py` MUST remain purely deterministic and offline. Never extract dates/times from free-text `content`.
@@ -34,7 +34,7 @@
 
 - Keep opt-in ceilings off by default. A verified owner grant, source/channel scope and policy epoch must authorize auto creation and enrollment.
 - Restrict candidate discovery to committed hints and bounded, structured projections. Keep raw fact prose and Curator log reasons out of candidate state and diagnostics.
-- Persist candidate changes, automatic enrollment and cursor advancement atomically in Bridge SQLite. Use synthetic beta.4 curator replay and exercise the real Hermes integration with mocked inference.
+- Persist candidate changes, automatic enrollment and cursor advancement atomically in Bridge SQLite. Use synthetic `v0.2.0-beta.5` curator replay and exercise the real Hermes integration with mocked inference.
 - Preserve the Windows bootstrap workaround and delivery barriers. Live activation belongs to the separately approved pilot.
 
 ## Verification
