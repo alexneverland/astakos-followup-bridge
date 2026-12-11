@@ -16,9 +16,11 @@ from unittest.mock import Mock, patch
 
 from astakos_followup_bridge import BridgeAccessContext
 from astakos_followup_bridge.companion import Companion, PLUGIN_ID, SetupNeeded
-from astakos_followup_bridge.hermes_cron import execute, provision, script_main
+from astakos_followup_bridge.hermes_cron import (
+    _reconcile_windows_venv_overlay, execute, hermes_model, provision, script_main,
+)
 from astakos_followup_bridge.hermes_plugin import JOB_NAME, TOOLS, register, run_tool, run_command
-from astakos_followup_bridge.review import ReviewQueue, canonical
+from astakos_followup_bridge.review import ProviderInitError, ReviewQueue, canonical
 from tests.test_delivery_m3 import (
     AstakosAccessContext, AstakosStore, _MockTransport, _SyntheticEmbedder,
     _create_synthetic_autonomous_db,
@@ -482,6 +484,122 @@ class M4CompanionTests(unittest.TestCase):
             script_main("tick", str(self.home / "scripts" / "bridge-tick.py"))
         self.assertEqual(json.loads(stdout.getvalue()), {"bridge": "unavailable", "wakeAgent": False})
 
+    def test_windows_venv_overlay_reconciliation_validates_home_and_site_packages(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            base_dir = root / "base_python"
+            base_dir.mkdir()
+            other_base = root / "other_python"
+            other_base.mkdir()
+            venv_dir = root / "venv"
+            site_dir = venv_dir / "Lib" / "site-packages"
+            site_dir.mkdir(parents=True)
+            cfg_path = venv_dir / "pyvenv.cfg"
+            cfg_path.write_text(f"home = {base_dir}\nuv = 0.13.5\n", encoding="utf-8")
+
+            with (
+                patch.object(sys, "platform", "win32"),
+                patch.object(sys, "base_prefix", str(base_dir)),
+                patch.object(sys, "prefix", str(base_dir)),
+                patch.object(sys, "exec_prefix", str(base_dir)),
+                patch.object(sys, "path", [str(site_dir)]),
+                patch.dict(os.environ, {"VIRTUAL_ENV": str(venv_dir)}, clear=False),
+            ):
+                os.environ.pop("HERMES_DISABLE_LAZY_INSTALLS", None)
+                self.assertTrue(_reconcile_windows_venv_overlay())
+                self.assertEqual(sys.prefix, str(venv_dir))
+                self.assertEqual(sys.exec_prefix, str(venv_dir))
+                self.assertEqual(os.environ.get("HERMES_DISABLE_LAZY_INSTALLS"), "1")
+
+            # Fail-closed checks for non-matching preconditions
+            cases = [
+                ("linux", str(base_dir), str(venv_dir), f"home = {base_dir}\n", [str(site_dir)]),
+                ("win32", str(root / "already_venv"), str(venv_dir), f"home = {base_dir}\n", [str(site_dir)]),
+                ("win32", str(base_dir), "", f"home = {base_dir}\n", [str(site_dir)]),
+                ("win32", str(base_dir), "relative_venv", f"home = {base_dir}\n", [str(site_dir)]),
+                ("win32", str(base_dir), str(venv_dir), f"home = {other_base}\n", [str(site_dir)]),
+                ("win32", str(base_dir), str(venv_dir), f"home = {base_dir}\n", [str(root)]),
+            ]
+            for plat, init_prefix, v_env, cfg_txt, spath in cases:
+                with self.subTest(plat=plat, init_prefix=init_prefix, v_env=v_env):
+                    cfg_path.write_text(cfg_txt, encoding="utf-8")
+                    with (
+                        patch.object(sys, "platform", plat),
+                        patch.object(sys, "base_prefix", str(base_dir)),
+                        patch.object(sys, "prefix", init_prefix),
+                        patch.object(sys, "exec_prefix", init_prefix),
+                        patch.object(sys, "path", list(spath)),
+                        patch.dict(os.environ, {"VIRTUAL_ENV": v_env}, clear=False),
+                    ):
+                        self.assertFalse(_reconcile_windows_venv_overlay())
+                        self.assertEqual(sys.prefix, init_prefix)
+
+    def test_hermes_model_host_init_system_exit_settles_durably_without_swallowing_cancel(self):
+        class ExplicitCancel(BaseException):
+            pass
+
+        class RelaunchedExit(SystemExit):
+            relaunched = True
+
+        outcome_holder = {"exc": SystemExit(1)}
+
+        class FakePluginLlm:
+            def __init__(self, plugin_id):
+                self.plugin_id = plugin_id
+
+            def complete(self, messages, **_kw):
+                raise outcome_holder["exc"]
+
+        agent_mod = ModuleType("agent")
+        plugin_llm_mod = ModuleType("agent.plugin_llm")
+        plugin_llm_mod.PluginLlm = FakePluginLlm
+        cli_mod = ModuleType("hermes_cli")
+        env_loader_mod = ModuleType("hermes_cli.env_loader")
+        env_loader_mod.load_hermes_dotenv = lambda **_kw: None
+
+        modules = {
+            "agent": agent_mod,
+            "agent.plugin_llm": plugin_llm_mod,
+            "hermes_cli": cli_mod,
+            "hermes_cli.env_loader": env_loader_mod,
+        }
+        with patch.dict(sys.modules, modules):
+            for err in (SystemExit(1), SystemExit("secret-bearing message")):
+                outcome_holder["exc"] = err
+                with self.assertRaises(ProviderInitError) as ctx:
+                    hermes_model(self.home, "{}")
+                self.assertEqual(str(ctx.exception), "host_runtime_exit")
+                self.assertNotIn("secret-bearing", str(ctx.exception))
+
+            for passthrough in (
+                KeyboardInterrupt(),
+                GeneratorExit(),
+                ExplicitCancel("host_stop"),
+                SystemExit(0),
+                SystemExit(None),
+                SystemExit(130),
+                RelaunchedExit(1),
+            ):
+                with self.subTest(exc=type(passthrough).__name__):
+                    outcome_holder["exc"] = passthrough
+                    with self.assertRaises(type(passthrough)):
+                        hermes_model(self.home, "{}")
+
+            _, fid = self.create()
+            with self.queue() as queue:
+                outcome_holder["exc"] = SystemExit(1)
+                signal = queue.wake()
+                self.assertEqual(queue.review(signal, lambda data: hermes_model(self.home, data)), "provider_init_failure")
+                _, state = queue.read()
+                self.assertIsNone(state["batch"])
+                item = state["items"][fid]
+                self.assertEqual(item["outcome"], "provider_init_failure")
+                self.assertEqual(item["failures"], 1)
+                self.assertEqual(item["ready"], int(self.now.timestamp()) + 300)
+                self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["sends_count"], 0)
+                self.assertEqual(queue.store.get_delivery_attempts(fid, ctx=self.owner), [])
+                self.assertEqual(queue.runner.transport.calls, [])
+
 
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires the actual Hermes interpreter")
 class HermesRuntimeTests(unittest.TestCase):
@@ -583,3 +701,77 @@ class HermesRuntimeTests(unittest.TestCase):
                 self.assertNotIn("tools", llm.call_args.kwargs)
             finally:
                 reset_hermes_home_override(token)
+
+    def test_windows_cron_overlay_reconciles_before_hermes_bootstrap_import(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows cron overlay test")
+
+        import subprocess
+        from cron.scheduler_script import _script_argv
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from terminal_backends.local import build_subprocess_env
+
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            (home / "scripts").mkdir(parents=True)
+            dummy_script = home / "scripts" / "probe_bridge.py"
+            dummy_script.write_text("print('ok')\n", encoding="utf-8")
+
+            token = set_hermes_home_override(home)
+            try:
+                argv, env_overlay, err = _script_argv(dummy_script)
+            finally:
+                reset_hermes_home_override(token)
+            self.assertIsNone(err)
+            assert argv is not None
+
+            env = build_subprocess_env(strip_launch_profile=True)
+            env.update(env_overlay)
+            # Prepend working tree so the subprocess imports the repo's patched astakos_followup_bridge
+            env["PYTHONPATH"] = os.pathsep.join([str(repo_root), env.get("PYTHONPATH", "")])
+
+            site_packages = next(
+                (Path(item) for item in env_overlay.get("PYTHONPATH", "").split(os.pathsep)
+                 if Path(item).name == "site-packages"),
+                None,
+            )
+
+            def run_probe(reconcile: bool) -> subprocess.CompletedProcess[str]:
+                probe = f"""
+import os, site, sys
+sp = {str(site_packages)!r}
+if sp and sp != 'None':
+    site.addsitedir(sp)
+if {reconcile!r}:
+    from astakos_followup_bridge.hermes_cron import _reconcile_windows_venv_overlay
+    ok = _reconcile_windows_venv_overlay()
+    assert ok is True, 'expected True'
+    assert sys.prefix != sys.base_prefix
+    assert os.environ.get('HERMES_DISABLE_LAZY_INSTALLS') == '1'
+import agent.process_bootstrap as pb
+assert callable(pb.build_keepalive_http_client)
+import agent.auxiliary_client as ac
+with ac.aux_probe_mode():
+    client, _model = ac.get_text_auxiliary_client()
+    assert client is not None
+print('PROBE_OK')
+"""
+                return subprocess.run(
+                    [argv[0], "-c", probe], env=env, capture_output=True, text=True, timeout=30,
+                )
+
+            # Without reconciliation, importing agent.process_bootstrap -> hermes_bootstrap exits with 1
+            # only when the host workspace uses the base-python overlay (no committed_venv on workspace).
+            from pm.environments import committed_venv
+            from hermes_cli._startup_fast import project_root_str
+            ws_root = Path(project_root_str())
+            uncommitted_overlay = (committed_venv(ws_root) is None)
+            if uncommitted_overlay:
+                without = run_probe(reconcile=False)
+                self.assertEqual(without.returncode, 1, without.stdout + without.stderr)
+                self.assertIn("no dependency environment is committed", without.stderr)
+
+            with_fix = run_probe(reconcile=True)
+            self.assertEqual(with_fix.returncode, 0, with_fix.stdout + with_fix.stderr)
+            self.assertIn("PROBE_OK", with_fix.stdout)
