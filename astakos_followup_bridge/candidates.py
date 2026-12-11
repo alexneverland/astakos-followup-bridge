@@ -58,6 +58,9 @@ def _signature(config):
     fields = [config.recipient, policy.ceiling, policy.include_unscoped, policy.recheck_hours]
     if policy.event_recheck_cutoff != DEFAULT_EVENT_RECHECK_CUTOFF:
         fields.append(policy.event_recheck_cutoff)
+    gate = getattr(config, "gate_policy", None)
+    if gate is not None and (gate.timezone, gate.quiet_start_hour, gate.quiet_end_hour) != ("Europe/Athens", 23, 8):
+        fields.append({"gate": [gate.timezone, gate.quiet_start_hour, gate.quiet_end_hour]})
     return fingerprint(fields)
 
 
@@ -140,13 +143,14 @@ class _OrphanedAttemptDeferred(RuntimeError):
 
 
 class CandidateProcessor:
-    def __init__(self, config, ctx, store, memory, *, clock=None, policy_loader=None):
+    def __init__(self, config, ctx, store, memory, *, clock=None, policy_loader=None, gate_policy=None):
         self.config = config
         self.ctx = ctx
         self.store = store
         self.memory = memory
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.policy_loader = policy_loader
+        self.gate_policy = gate_policy if gate_policy is not None else getattr(config, "gate_policy", None)
         self.scope_id = scope_key(config)
         self.key = _consent_key(config)
 
@@ -307,6 +311,7 @@ class CandidateProcessor:
             for _, action, fact_id, _ in page:
                 if action in CHANGE_ACTIONS and _tracked_id(fact_id):
                     self._consume(conn, scope, state, action, fact_id, now)
+            self._reclassify_upgraded(conn, scope, state, now)
             if head[1] != orig_seq:
                 state["sweep"] = ""
                 state["sweep_pending"] = True
@@ -356,10 +361,10 @@ class CandidateProcessor:
         return self.memory.get_candidate_fact(replace(scope, fact_ids=frozenset({fact_id})), fact_id)
 
     def _save_state(self, conn, case, status, reason, now, *, clear=False):
-        if case["decision"] == status and case["reason"] == reason:
+        if case["decision"] == status and case["reason"] == reason and case["classifier"] == CLASSIFIER_VERSION:
             return
         changed = conn.execute(
-            """UPDATE candidate_cases SET decision=?, reason=?, updated_at=?, state_version=state_version+1,
+            """UPDATE candidate_cases SET decision=?, reason=?, classifier=?, updated_at=?, state_version=state_version+1,
                category=CASE WHEN ? THEN '' ELSE category END,
                trigger_kind=CASE WHEN ? THEN '' ELSE trigger_kind END,
                next_eval_at=CASE WHEN ? THEN NULL ELSE next_eval_at END,
@@ -367,7 +372,7 @@ class CandidateProcessor:
                semantic=CASE WHEN ? THEN '' ELSE semantic END,
                schedule_policy=CASE WHEN ? THEN '' ELSE schedule_policy END
                WHERE id=? AND state_version=?""",
-            (status, reason, utc_now(now), clear, clear, clear, clear, clear, clear,
+            (status, reason, CLASSIFIER_VERSION, utc_now(now), clear, clear, clear, clear, clear, clear,
              case["id"], case["state_version"]),
         )
         if changed.rowcount != 1:
@@ -388,7 +393,11 @@ class CandidateProcessor:
             latest is None
             or int(latest["revision"]) != int(fact_revision)
             or latest["status"] != "active"
-            or classify(latest, self.config.automatic.recheck_hours, now).status != "resolved"
+            or classify(
+                latest, self.config.automatic.recheck_hours, now,
+                event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
+                gate_policy=self.gate_policy,
+            ).status != "resolved"
         ):
             raise RuntimeError("candidate_close_deferred")
         result = self.store.transition_status(
@@ -410,6 +419,231 @@ class CandidateProcessor:
             raise RuntimeError("candidate_close_deferred")
         return True
 
+    def _resolve_parents(self, conn, scope, fact, now):
+        fact_id = fact["id"]
+        parents = {}
+        for raw in fact["parents"][:PAGE_SIZE]:
+            parent_id = _tracked_id(raw)
+            case = self._case(conn, parent_id) if parent_id else None
+            if case is None:
+                continue
+            parent = self._fact(scope, parent_id)
+            if parent and fact_id in parent["children"] and parent["status"] == "superseded":
+                parents[case["id"]] = case
+        if len(parents) > 1 or len(fact["parents"]) > PAGE_SIZE or (len(fact["parents"]) > 1 and bool(parents)):
+            for parent in parents.values():
+                if parent["decision"] != "suppressed":
+                    self._save_state(conn, parent, "proposed", "ambiguous_lineage", now)
+            if parents:
+                self._link(conn, sorted(parents)[0], fact_id)
+            return None, True
+        return parents, False
+
+    def _handle_tx_result(self, result, bound, scope):
+        if result.get("reason") == "orphaned_attempt_marked_uncertain":
+            raise _OrphanedAttemptDeferred(
+                bound["id"],
+                str(bound["status"]),
+                int(bound["state_version"]),
+                scope.grant,
+            )
+        if result.get("status") not in {"rebound", "transitioned", "unchanged"}:
+            raise RuntimeError("candidate_close_deferred")
+
+    def _expire_or_hold_invalid(self, conn, scope, state, case, fact, now):
+        if case is None:
+            return
+        self._link(conn, case["id"], fact["id"])
+        if (case["decision"] in {"suppressed", "revoked"} or case["reason"] == "ambiguous_lineage"
+                or case["policy_epoch"] != state["epoch"]):
+            return
+        if case["followup_id"]:
+            bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+            if bound is not None:
+                if bound["status"] == "cancelled":
+                    self._save_state(conn, case, "suppressed", "owner_cancelled", now, clear=True)
+                    return
+                if bound["status"] not in OPEN_STATUSES:
+                    self._save_state(conn, case, "suppressed", "followup_terminal", now, clear=True)
+                    return
+                managed = json.loads(bound["condition_json"]).get("bridge_m5_grant") == scope.grant
+                if managed:
+                    fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]}))
+                    if not can_access_followup(fu_ctx, dict(bound))[0]:
+                        return
+                    if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
+                        self._save_state(conn, case, "suppressed", "restore_hold", now, clear=True)
+                        return
+                    if bound["status"] not in {"uncertain_sent", "needs_rebind_review"}:
+                        vf = fact.get("valid_from")
+                        try:
+                            vf_dt = datetime.fromisoformat(vf).astimezone(timezone.utc) if vf else None
+                        except (ValueError, TypeError):
+                            vf_dt = None
+                        not_yet_valid = (
+                            fact["status"] == "active" and vf_dt is not None and vf_dt > now.astimezone(timezone.utc)
+                        )
+                        target_status = "needs_recheck" if not_yet_valid else "expired"
+                        res = self.store.transition_status(
+                            bound["id"],
+                            target_status,
+                            ctx=fu_ctx,
+                            actor="m5_policy",
+                            respect_active_lease=True,
+                            expected_bound_fact_id=bound["bound_fact_id"],
+                            expected_bound_revision=int(bound["bound_revision"]),
+                            expected_status=bound["status"],
+                            expected_state_version=int(bound["state_version"]),
+                            event_type="CANDIDATE_HELD_RECHECK" if not_yet_valid else "CANDIDATE_STALE_EXPIRED",
+                            reason="outside_fact_validity",
+                            _candidate_transaction=conn,
+                            now=now,
+                        )
+                        self._handle_tx_result(res, bound, scope)
+        self._save_state(conn, case, "stale", "outside_fact_validity", now, clear=True)
+
+    def _reconcile_bound(self, conn, scope, state, bound, fact, decision, now):
+        fu_ctx = replace(
+            scope.ctx,
+            review_dependency_ids=frozenset({bound["id"]}),
+            scheduled_fact_ids=frozenset({fact["id"]}),
+        )
+        if not can_access_followup(fu_ctx, dict(bound))[0]:
+            return None
+        if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
+            return "suppressed", "restore_hold"
+        if bound["status"] in {"uncertain_sent", "needs_rebind_review"}:
+            return ("proposed", "manual_review_required") if decision.status == "eligible" else (
+                decision.status, decision.reason
+            )
+
+        existing_cond = json.loads(bound["condition_json"])
+        updated_cond = dict(existing_cond)
+        if decision.category:
+            updated_cond["category"] = decision.category
+
+        if decision.status == "eligible":
+            if decision.binding:
+                updated_cond["binding"] = decision.binding
+            else:
+                updated_cond.pop("binding", None)
+            if decision.event_policy_expiry:
+                updated_cond["event_policy_expiry"] = decision.event_policy_expiry
+            else:
+                updated_cond.pop("event_policy_expiry", None)
+            target_status = bound["status"] if bound["status"] in {"proposed", "blocked"} else "active"
+            unchanged = (
+                bound["bound_fact_id"] == fact["id"]
+                and int(bound["bound_revision"]) == int(fact["revision"])
+                and bound["bound_structured_sha256"] == fact["structured_sha256"]
+                and bound["status"] == target_status
+                and bound["next_eval_at_utc"] == decision.next_at
+                and bound["deadline_utc"] == decision.deadline
+                and existing_cond == updated_cond
+            )
+            if not unchanged:
+                res = self.store.rebind_followup(
+                    bound["id"],
+                    fact["id"],
+                    ctx=fu_ctx,
+                    actor="m5_policy",
+                    event_type="CANDIDATE_RECONCILED",
+                    new_status=target_status,
+                    reason=decision.reason,
+                    next_eval_at_utc=decision.next_at,
+                    deadline_utc=decision.deadline,
+                    clear_deadline=(decision.deadline is None),
+                    condition=updated_cond,
+                    expected_bound_fact_id=bound["bound_fact_id"],
+                    expected_bound_revision=int(bound["bound_revision"]),
+                    expected_status=bound["status"],
+                    expected_state_version=int(bound["state_version"]),
+                    expected_target_revision=int(fact["revision"]),
+                    expected_target_structured_sha256=fact["structured_sha256"],
+                    respect_active_lease=True,
+                    astakos_client=self.memory,
+                    _candidate_transaction=conn,
+                    now=now,
+                )
+                self._handle_tx_result(res, bound, scope)
+            enrolled = updated_cond.get("bridge_m4_review") is True
+            return ("enrolled" if enrolled else "accepted"), "bound_reconcile"
+
+        if decision.status == "stale":
+            res = self.store.transition_status(
+                bound["id"],
+                "expired",
+                ctx=fu_ctx,
+                actor="m5_policy",
+                respect_active_lease=True,
+                expected_bound_fact_id=bound["bound_fact_id"],
+                expected_bound_revision=int(bound["bound_revision"]),
+                expected_status=bound["status"],
+                expected_state_version=int(bound["state_version"]),
+                event_type="CANDIDATE_STALE_EXPIRED",
+                reason=decision.reason,
+                _candidate_transaction=conn,
+                now=now,
+            )
+            self._handle_tx_result(res, bound, scope)
+            return "stale", decision.reason
+
+        updated_cond.pop("binding", None)
+        updated_cond.pop("event_policy_expiry", None)
+        if fact["verification_state"] == "user_confirmed" and is_interval_current(
+            fact["valid_from"], fact["valid_until"], now,
+        ):
+            rebound_needed = (
+                bound["bound_fact_id"] != fact["id"]
+                or int(bound["bound_revision"]) != int(fact["revision"])
+                or bound["bound_structured_sha256"] != fact["structured_sha256"]
+                or bound["status"] != "needs_recheck"
+                or bound["deadline_utc"] is not None
+                or existing_cond != updated_cond
+            )
+            if rebound_needed:
+                res = self.store.rebind_followup(
+                    bound["id"],
+                    fact["id"],
+                    ctx=fu_ctx,
+                    actor="m5_policy",
+                    event_type="CANDIDATE_HELD_RECHECK",
+                    new_status="needs_recheck",
+                    clear_deadline=True,
+                    reason=decision.reason,
+                    condition=updated_cond,
+                    expected_bound_fact_id=bound["bound_fact_id"],
+                    expected_bound_revision=int(bound["bound_revision"]),
+                    expected_status=bound["status"],
+                    expected_state_version=int(bound["state_version"]),
+                    expected_target_revision=int(fact["revision"]),
+                    expected_target_structured_sha256=fact["structured_sha256"],
+                    respect_active_lease=True,
+                    astakos_client=self.memory,
+                    _candidate_transaction=conn,
+                    now=now,
+                )
+                self._handle_tx_result(res, bound, scope)
+        else:
+            res = self.store.transition_status(
+                bound["id"],
+                "needs_recheck",
+                ctx=fu_ctx,
+                actor="m5_policy",
+                respect_active_lease=True,
+                expected_bound_fact_id=bound["bound_fact_id"],
+                expected_bound_revision=int(bound["bound_revision"]),
+                expected_status=bound["status"],
+                expected_state_version=int(bound["state_version"]),
+                clear_deadline=True,
+                event_type="CANDIDATE_HELD_RECHECK",
+                reason=decision.reason,
+                _candidate_transaction=conn,
+                now=now,
+            )
+            self._handle_tx_result(res, bound, scope)
+        return decision.status, decision.reason
+
     def _consume(self, conn, scope, state, action, fact_id, now):
         existing = self._case(conn, fact_id)
         fact = self._fact(scope, fact_id)
@@ -430,30 +664,26 @@ class CandidateProcessor:
                 return
             return  # The committed UPDATE/MERGE event supplies a new target.
         if fact["status"] != "active" or not is_interval_current(fact["valid_from"], fact["valid_until"], now):
-            if existing and existing["source_fact_id"] == fact_id:
-                self._save_state(conn, existing, "stale", "outside_fact_validity", now, clear=True)
+            case = existing
+            if case is None:
+                parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
+                if ambiguous:
+                    return
+                case = next(iter(parents.values()), None)
+            self._expire_or_hold_invalid(conn, scope, state, case, fact, now)
             return
         self._consider(conn, scope, state, existing, fact, now)
 
-    def _consider(self, conn, scope, state, existing, fact, now):
+    def _consider(self, conn, scope, state, existing, fact, now, *, allow_reclassify=False):
         fact_id = fact["id"]
         policy = self.config.automatic
-        decision = classify(fact, policy.recheck_hours, now, event_recheck_cutoff=policy.event_recheck_cutoff)
-        parents = {}
-        for raw in fact["parents"][:PAGE_SIZE]:
-            parent_id = _tracked_id(raw)
-            case = self._case(conn, parent_id) if parent_id else None
-            if case is None:
-                continue
-            parent = self._fact(scope, parent_id)
-            if parent and fact_id in parent["children"] and parent["status"] == "superseded":
-                parents[case["id"]] = case
-        if len(parents) > 1 or len(fact["parents"]) > PAGE_SIZE or (len(fact["parents"]) > 1 and bool(parents)):
-            for parent in parents.values():
-                if parent["decision"] != "suppressed":
-                    self._save_state(conn, parent, "proposed", "ambiguous_lineage", now)
-            if parents:
-                self._link(conn, sorted(parents)[0], fact_id)
+        decision = classify(
+            fact, policy.recheck_hours, now,
+            event_recheck_cutoff=policy.event_recheck_cutoff,
+            gate_policy=self.gate_policy,
+        )
+        parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
+        if ambiguous:
             return
 
         case = existing if existing is not None else next(iter(parents.values()), None)
@@ -461,11 +691,17 @@ class CandidateProcessor:
             case = conn.execute(
                 "SELECT * FROM candidate_cases WHERE scope=? AND case_key=?", (self.scope_id, decision.episode),
             ).fetchone()
+        upgrading = bool(
+            allow_reclassify
+            and case is not None
+            and case["classifier"] != CLASSIFIER_VERSION
+            and case["policy_epoch"] == state["epoch"]
+        )
         if case is not None:
             self._link(conn, case["id"], fact_id)
             if case["decision"] in {"suppressed", "revoked"} or case["reason"] == "ambiguous_lineage":
                 return
-            if case["source_fact_id"] == fact_id and case["source_revision"] >= fact["revision"]:
+            if not upgrading and case["source_fact_id"] == fact_id and case["source_revision"] >= fact["revision"]:
                 return
             if case["source_fact_id"] != fact_id and case["id"] not in parents:
                 return  # Same explicit episode with an independent fact is a dedup hit.
@@ -507,9 +743,11 @@ class CandidateProcessor:
             else:
                 status = "suppressed"
         elif bound is not None:
-            if managed and decision.status == "eligible":
-                status, reason = "enrolled", "bound_reconcile"
-            elif not managed:
+            if managed:
+                reconciled = self._reconcile_bound(conn, scope, state, bound, fact, decision, now)
+                if reconciled is not None:
+                    status, reason = reconciled
+            elif decision.status == "eligible":
                 status, reason = "accepted", "existing_followup"
         elif decision.status == "eligible":
             if state["level"] < LEVELS["create"]:
@@ -527,7 +765,8 @@ class CandidateProcessor:
                ON CONFLICT(id) DO UPDATE SET source_fact_id=excluded.source_fact_id,
                source_revision=excluded.source_revision, semantic=excluded.semantic, category=excluded.category,
                trigger_kind=excluded.trigger_kind, decision=excluded.decision, reason=excluded.reason,
-               schedule_policy=excluded.schedule_policy, next_eval_at=excluded.next_eval_at, deadline=excluded.deadline,
+               classifier=excluded.classifier, schedule_policy=excluded.schedule_policy,
+               next_eval_at=excluded.next_eval_at, deadline=excluded.deadline,
                followup_id=excluded.followup_id, updated_at=excluded.updated_at, state_version=state_version+1""",
             (case_id, self.scope_id, case["case_key"] if case is not None else decision.episode or fingerprint([fact_id]),
              fact_id, fact["revision"], decision.semantic, decision.category, decision.trigger, status, reason,
@@ -536,6 +775,24 @@ class CandidateProcessor:
         )
         self._link(conn, case_id, fact_id)
 
+    def _reclassify_upgraded(self, conn, scope, state, now):
+        rows = conn.execute(
+            """SELECT * FROM candidate_cases
+               WHERE scope=? AND policy_epoch=? AND classifier!=? AND reason!='ambiguous_lineage'
+                 AND (decision='proposed' OR (decision IN ('accepted','enrolled') AND schedule_policy='event_policy_recheck'))
+               ORDER BY id LIMIT ?""",
+            (self.scope_id, state["epoch"], CLASSIFIER_VERSION, SWEEP_SIZE),
+        ).fetchall()
+        for case in rows:
+            fact = self._fact(scope, case["source_fact_id"])
+            if fact is None or fact["status"] in {"forgotten", "archived"}:
+                self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+                continue
+            if fact["status"] != "active" or not is_interval_current(fact["valid_from"], fact["valid_until"], now):
+                self._expire_or_hold_invalid(conn, scope, state, case, fact, now)
+                continue
+            self._consider(conn, scope, state, case, fact, now, allow_reclassify=True)
+
     def _create(self, conn, scope, state, fact, decision, now):
         enrolled = state["level"] == LEVELS["enroll"]
         condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
@@ -543,6 +800,8 @@ class CandidateProcessor:
             condition["bridge_m4_review"] = True
         if decision.binding:
             condition["binding"] = decision.binding
+        if decision.event_policy_expiry:
+            condition["event_policy_expiry"] = decision.event_policy_expiry
         title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
         ctx = replace(scope.ctx, scheduled_fact_ids=frozenset({fact["id"]}))
         result = self.store.create_followup(

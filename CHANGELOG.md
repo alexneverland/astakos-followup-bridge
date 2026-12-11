@@ -2,6 +2,12 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev5] — Event-aware recheck hardening (2026-12-11)
+
+- Reconcile managed M5 follow-up schedules, `needs_recheck` holds, and `expired` transitions atomically inside candidate transactions when source dates or validity change (preserving CAS, lease, and restore guards).
+- Enforce a deterministic policy-only `event_policy_expiry` boundary in `SendGate` and `PreSendVerifier` for date-only `start_at` events without asserting a user deadline.
+- Bound pre-cutoff quiet-hour searches by `automatic_event_recheck_cutoff` while preserving safe post-cutoff pre-event windows, safely resolve skipped local midnights, align classification with active `SendGatePolicy` quiet hours (revoking grants if quiet hours/timezone change), and upgrade tracked `deterministic_v1` proposals boundedly under `deterministic_v2`.
+
 ## [0.1.0.dev4] — Date-aware rechecks (2026-12-11)
 
 - Cap automatic rechecks for date-only `followup_v1.start_at` at a configurable prior-day cutoff. Respect the event zone, validity, and quiet hours. Keep a proposal when there is no eligible pre-event window.

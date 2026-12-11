@@ -1,4 +1,4 @@
-# Astakos Follow-up Bridge v0.1.0.dev3 (compatible with Astakos Memory v0.2.0-beta.5)
+# Astakos Follow-up Bridge v0.1.0.dev5 (compatible with Astakos Memory v0.2.0-beta.5 and v0.2.0-beta.6)
 # Merge these keys into the selected Hermes profile after approval.
 # Keep existing plugins.enabled entries and existing plugin settings.
 plugins:
@@ -25,3 +25,7 @@ plugins:
         automatic_recheck_hours: {}
         # Local time on the day before an event with a date but no known time.
         automatic_event_recheck_cutoff: "20:00"
+        # Optional SendGate quiet hours & timezone (defaults preserve existing grants):
+        # timezone: "Europe/Athens"
+        # quiet_start_hour: 23
+        # quiet_end_hour: 8

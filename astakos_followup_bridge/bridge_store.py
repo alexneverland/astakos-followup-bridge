@@ -1568,7 +1568,7 @@ class BridgeStore:
         if _candidate_transaction is not None and (
             _candidate_transaction is not self._conn or not self._conn.in_transaction
             or actor != "m5_policy" or not ctx.scheduled_review_only
-            or new_status not in {"completed", "cancelled"}
+            or new_status not in {"completed", "cancelled", "expired", "needs_recheck"}
         ):
             raise RuntimeError("invalid_candidate_transaction")
         if new_status not in ALL_STATUSES:
@@ -1725,9 +1725,16 @@ class BridgeStore:
         respect_active_lease: bool = False,
         astakos_client: Optional[AstakosReadOnlyClient] = None,
         source_channel: str = "",
+        condition: Optional[Dict[str, Any]] = None,
         now: Optional[datetime] = None,
+        _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Atomically rebind an open follow-up to a verified replacement Astakos fact with CAS protection."""
+        if _candidate_transaction is not None and (
+            _candidate_transaction is not self._conn or not self._conn.in_transaction
+            or actor != "m5_policy" or not ctx.scheduled_review_only
+        ):
+            raise RuntimeError("invalid_candidate_transaction")
         clean_new_id = str(new_fact_id or "").strip() if isinstance(new_fact_id, str) else ""
         if not clean_new_id or contains_secret(clean_new_id):
             return {"status": "rejected", "reason": "invalid_fact_id"}
@@ -1740,6 +1747,7 @@ class BridgeStore:
         if contains_secret(clean_event) or contains_secret(str(actor or "")) or contains_secret(clean_reason):
             return {"status": "rejected", "reason": "secret_detected"}
         try:
+            cond_obj = _validated_json_obj(condition) if condition is not None else None
             detail_obj = _validated_json_obj(detail)
             norm_next_eval = (
                 normalize_utc_iso(next_eval_at_utc, tz_name="UTC") if next_eval_at_utc is not None else None
@@ -1749,7 +1757,7 @@ class BridgeStore:
             )
         except (ValueError, TypeError):
             return {"status": "rejected", "reason": "invalid_detail"}
-        if payload_contains_secret(detail_obj):
+        if payload_contains_secret(detail_obj) or (cond_obj is not None and payload_contains_secret(cond_obj)):
             return {"status": "rejected", "reason": "secret_detected"}
 
         verifier = self._resolve_astakos_client(astakos_client)
@@ -1799,6 +1807,8 @@ class BridgeStore:
             bind_ok, bind_err = can_bind_fact(ctx, target, delivery_channel=fu["delivery_channel"])
             if not bind_ok:
                 return {"status": "rejected", "reason": bind_err}
+            if _candidate_transaction is not None and target.get("verification_state") != "user_confirmed":
+                return {"status": "rejected", "reason": "candidate_source_changed"}
 
             auth_id = str(target.get("id") or "").strip()
             auth_content = target.get("content")
@@ -1874,7 +1884,7 @@ class BridgeStore:
                     bound_structured_sha256 = ?, bound_entity = ?, bound_attribute = ?,
                     visibility = ?, applicable_channel = ?, origin_channel = ?,
                     status = ?, close_reason = ?, closed_from_channel = ?,
-                    next_eval_at_utc = ?, deadline_utc = ?,
+                    next_eval_at_utc = ?, deadline_utc = ?, condition_json = ?,
                     lease_owner = NULL, lease_until_utc = NULL,
                     lease_generation = lease_generation + 1,
                     state_version = state_version + 1,
@@ -1899,6 +1909,7 @@ class BridgeStore:
                     eff_closed_ch,
                     eff_next_eval,
                     eff_deadline,
+                    json.dumps(cond_obj, ensure_ascii=False) if cond_obj is not None else fu["condition_json"],
                     now_iso,
                     followup_id,
                 ),
@@ -1969,6 +1980,8 @@ class BridgeStore:
                 "deadline_utc": eff_deadline,
             }
 
+        if _candidate_transaction is not None:
+            return _tx(_candidate_transaction)
         return self._write_tx("rebind_followup", _tx)
 
     def _quarantine_orphaned_claimed_attempts_tx(
