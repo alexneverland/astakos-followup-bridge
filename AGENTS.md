@@ -23,11 +23,23 @@
    - Record delayed/fenced receipts exclusively in append-only `delivery_receipt_evidence` (`record_late_delivery_evidence()`) enforcing worker, generation, and recipient integrity without bypassing fencing; return explicit `late_evidence_failed` if persistence fails and redact secrets (`redact_secrets()`) before any DB write.
    - Keep `HermesCliTransport` strictly `shell=False` using `resolve_hermes_executable()` (`PATH` or trusted venv `Scripts/`). Keep `run_shadow()` zero-side-effect.
 
-## Verification Requirements
-Before considering any change ready, run on both Python installations:
+## M4 Hermes integration
+
+- M4 is shadow-only. Keep both cron delivery lanes local and the provisioned job paused. Use the existing Hermes scheduler and host inference facade.
+- Scheduled reviews require a verified owner link and explicit direct-command enrollment. Give the model the verified preview and minimal descriptors for the claimed generation. Review outcomes never call a transport.
+- Preserve the Bridge journal when a worker crashes. Fence model completion with a generation and lifecycle versions. Keep retry times internal and monitor stdout canonical.
+- Defer legacy owner dispatch recovery that would set a real cooldown. Preserve existing Astakos Memory and Hermes Autonomous data and settings during development and testing.
+
+## Verification
+
+Run the full unittest suite on system Python 3.14.10 and on the Python 3.14.9 venv of the **running** Hermes gateway. Discover the venv from the gateway process. Run the actual Hermes API cases under the Hermes interpreter with `BRIDGE_TEST_HERMES=1` and `HERMES_HOME` set to a disposable home before importing Hermes.
+
 ```powershell
-C:\Users\PC\AppData\Local\hermes\installs\d910ee0855e6a79c\environments\273f3583b5994832a900835ce06a5a4d\venv\Scripts\python.exe -u -m unittest discover -s tests -p "test_*.py" -v
-C:\Python314\python.exe -u -m unittest discover -s tests -p "test_*.py" -v
+& $SystemPython -B -m unittest discover -s tests -p "test_*.py" -v
+$env:BRIDGE_TEST_HERMES = "1"
+$env:HERMES_HOME = $DisposableTestProfile
+& $HermesPython -B -m unittest discover -s tests -p "test_*.py" -v
 git diff --check
 ```
-Keep changes local until explicit user approval for commits, pushes, releases, or Hermes installation.
+
+Use synthetic storage and mocked inference and transports. Keep the M4 changes local and uncommitted pending independent review. Installation requires separate approval.

@@ -1,65 +1,39 @@
-# Astakos Follow-up Bridge — M4 Integration Contract
+# M4 Hermes integration contract
 
-This document defines the M4 plugin and cron integration contract built on top of the verified M1–M3.1 foundation (`BridgeStore` schema v5, `Reconciler`, `SendGate`, `NotificationRenderer.render_bounded()`, `PreSendVerifier`, `owner_delivery_reservations`, and `DeliveryRunner`).
+M4 extends the verified M1–M3.1 core on SQLite schema v5. It registers a companion plugin and provides a paused job definition for a later approved rollout. The existing Astakos Memory provider and Hermes Autonomous job continue independently.
 
-**Status**: Design & interface contract ONLY. Do **not** register plugin hooks or install live cron jobs until M4 is approved.
+## Hermes runtime boundary
 
----
+- Hermes discovers the profile-owned manifest and calls `register(ctx)`. The plugin registers `bridge_create`, `bridge_view`, `bridge_update`, `bridge_resolve`, `bridge_cancel`, and `/bridge`. `ctx.on_unload` invalidates the handlers. Per-operation context managers close all connections.
+- Tool identity comes from bound Hermes turn variables. Slash commands receive the trusted gateway source and session key. Both surfaces require an exact profile, direct chat, actor and owner-link match. Only a direct slash command can enroll a binding. Running assignments, group chats, missing links, disabled cron and profile mismatches fail closed.
+- The installed catalog blueprint API cannot express `script`, `no_agent`, or `paused`. The Bridge supplies a paused job factory using the actual `cron.jobs.create_job` API. It runs one script-only job under Hermes, with both delivery lanes set to `local`.
+- On the verified Hermes runtime, the ordinary cron monitor persists its SHA-256 hash before building the agent, and the normal cron agent starts with memory enabled. The script-only mode is incompatible with `monitor_script`. The Bridge uses the same scheduler and owns its review signal and acknowledgement state, so no change in a Hermes monitor hash can drop an outstanding review.
+- `bridge-tick.py` calls the wake and digest functions in one process. It invokes Hermes's `PluginLlm.complete` facade only after claiming and validating a due batch. Hermes supplies normal model routing and authentication. The subprocess sends one scoped prompt with no tool definitions, no history and no provider overrides. It returns `wakeAgent: false`; failure output is local.
 
-## 1. Cron Monitor Entry Points (`bridge-wake.py` & `bridge-digest.py`)
+## Deterministic monitor signal and durable retry
 
-### `bridge-wake.py` (Deterministic, Zero-LLM, Runs Every Few Minutes)
-Hermes cron monitors stdout byte-equality (`SHA-256` hash of emitted bytes) and wakes the agent **only** when the output string changes. Therefore `bridge-wake.py` MUST emit canonical, stable, sorted, timestamp-free status lines:
+`bridge-wake.py` runs the deterministic reconciler for enrolled bindings, then uses `DeliveryRunner.run_shadow()`, which applies the M3 Send Gate, recipient checks, pre-send verification, and bounded rendering. Its canonical single-line signal has these forms.
 
-| Condition | Exact Emitted Line | Wakes Agent? |
-|---|---|---|
-| Nothing eligible, nothing held, retry bucket empty | `quiet` | No |
-| One or more follow-ups eligible & pre-send verified | `review ids <comma-separated sorted followup_ids>` | Only when sorted ID set changes |
-| Follow-ups due, none eligible, held by gate | `held <reason>` (`night` \| `cooling` \| `muted` \| `dependency` \| `recheck` \| `restore_divergence` \| `uncertain`) | Only when hold reason changes |
-| Retry bucket non-empty due to previous agent/execution failure | `retry ids <comma-separated sorted followup_ids>` | Only when sorted retry IDs change |
-| Reconcile scan found unreviewed splits (`needs_rebind_review`) or restore holds | `needs-review <count>` | Only when count changes |
-| Missing owner config (`owner-links.json` / `owner_id`) | `{"mode": "setup-needed"}` | Once until configured |
+| Signal | Condition |
+|---|---|
+| `quiet` | No due review or actionable hold |
+| `held night`, `held cooling`, `held muted`, `held dependency`, `held recheck`, `held uncertain` | Gate, setup-independent storage/reconcile, retry, or historical dispatch hold |
+| `needs-review <count>` | Scoped rebind, restore, or uncertain items require owner action |
+| `review ids <sorted comma-separated IDs> generation <n>` | Durable pending review generation |
+| `retry ids <sorted comma-separated IDs> generation <n>` | New generation when a failed item's retry matures |
+| `{"mode":"setup-needed"}` | Profile missing a valid owner, recipient, enablement, or route |
 
-Requirements:
-- `bridge-wake.py` MUST run `Reconciler.reconcile()` first (read-only against Astakos `?mode=ro`, CAS writes to Bridge SQLite) or inspect persisted state before evaluating `SendGate` + `PreSendVerifier(..., require_lease=False)`.
-- `bridge-wake.py` MUST NEVER call LLMs, NEVER perform external sends, and MUST NEVER include volatile wall-clock timestamps in stdout so the cron monitor hash remains stable across idle ticks.
+Generation advances only when work is durably materialized. Each selected item is bound to the review's lifecycle version and a semantic fingerprint. SQLite compare-and-set fences competing claims and checks candidate lifecycle versions at publication, model handoff and acknowledgement. Before and after inference the runner rechecks the authorized binding and M3 gates. Acknowledged items leave the candidate batch until their binding or evaluation window changes, or a requested snooze elapses.
 
-### `bridge-digest.py` (Agent Wake Context Payload)
-Invoked only when `bridge-wake.py` wakes the Hermes agent. Outputs structured JSON for the model containing:
-- `evaluated_at_utc`
-- `language` (`"el"` default, configurable)
-- `authorized_followups`: authorized due/held items with sanitized metadata (`id`, `title`, `trigger_kind`, `bound_fact_id`, `bound_revision`, `bound_slot_key`, `status`, `sends_count`, `max_sends`, `gate_decision`, `pre_send_status`, `retry_count`, `topic_overlap_hints`).
-- `rendered_preview`: deterministic M3 `NotificationRenderer` output (`<= 6` lines, `<= 1200` chars) ready as safe baseline wording.
-- `rebind_reviews` and `restore_divergences`: items requiring explicit user resolution (`resolve_rebind_review` / `resolve_restore_divergence`).
-- `autonomous_snapshot`: read-only status (`ok` | `absent` | `read_error`), `last_send_ts`, `active_subjects` (so the M4 review turn avoids duplicate prompts).
-- **Zero raw secrets** and zero unauthorized facts (`session`, foreign owner, mismatched channel).
+A review has a 120-second claim lease. Failed calls and abandoned claims remain retryable after 5, 15, and then 60 minutes from the failed attempt's start, capped at 60 minutes while the item remains eligible. Retry checks also honor quiet hours, cooldown and privacy. A malformed response, tool exception, or incomplete process yields a fixed reason code. Temporary DB/reconciliation failure holds work for a later tick.
 
----
+`bridge-digest.py` exposes a bounded local preview, authorized item metadata, gate holds, manual decisions, Autonomous cooldown status, overlap IDs, and counts. Only the positively verified preview and minimal selected item descriptors reach Hermes inference. The Bridge never supplies raw fact content, Autonomous subjects, owner/recipient identifiers or provider credentials to the model. The provider can return only validated per-item decisions. A model-proposed send or close is recorded as a shadow outcome, and model-generated prose is excluded in M4.
 
-## 2. Retry Bucket, Agent Execution Failure & Durable Recovery
+## Shadow safety
 
-- If the M4 Hermes agent wake fails (LLM provider timeout, crash, malformed JSON response, tool failure before delivery), M4 MUST NOT drop due follow-ups or lose wake state.
-- M4 persists failed-review wake metadata durably in `cursor_meta` / `kv` (e.g., `wake_retry_bucket:<profile>:<owner>` JSON recording `{followup_ids, retry_count, next_retry_utc, last_error_code}`) with exponential backoff (`5m`, `15m`, `60m`, capped) while respecting `SendGate` quiet hours and cooldown.
-- On Bridge restart:
-  1. `BridgeStore.reclaim_expired_leases()` quarantines any expired `'claimed'` delivery attempts into `'uncertain'` / `'uncertain_sent'` (`lease_generation + 1`) AND quarantines expired `'dispatched'` `owner_delivery_reservations` (activating shared cooldown) while safely releasing expired `'reserved'` pre-dispatch locks — preventing duplicate resends after mid-send crashes.
-  2. `has_pending_restore_divergence()` preserves `ASTAKOS_RESTORE_DETECTED` holds durably from `followup_events`.
-  3. Any interrupted agent review turn remains in the durable retry bucket until handled cleanly or closed.
+- M4 refuses configuration that disables shadow or enables live delivery. `DeliveryRunner.run_shadow()` performs verification and rendering. The M3 persistent send pipeline stays available for separately approved future integration.
+- M4 produces no transport call, receipt, send count, or delivery cooldown. Expired item leases are reclaimed with M3 fencing and claimed attempts become uncertain. Historical dispatched owner reservations are preserved and hold the shadow scheduler. Manual shadow closure of an uncertain item records an owner event without recording a receipt.
+- Owner-linked review and its bounded digest stay within the profile, enrolled bindings, and their explicit dependencies. Astakos Memory and Autonomous are read-only to the Bridge. Session-private binding, cross-channel disclosure and arbitrary cron fetches are excluded.
+- Autonomous's separate `last_send` read is an advisory cooldown observation. Future live rollout requires a separately approved single live sender or shared atomic coordination.
 
----
-
-## 3. Review, Delivery Decision & Future Hermes Model Synthesis (M4)
-
-- **LLM role in M4**:
-  - The Hermes model may decide **whether** to send a follow-up (`send` vs `snooze` vs `skip` vs `mark_resolved` vs `suggest_close`), refine phrasing into natural conversational Greek while preserving entity names/IDs/factual uncertainty, and handle user replies.
-  - Even when M4 LLM synthesis rewrites the message body, M3/M3.1's `DeliveryRunner` (including both pre-claim and post-claim `_verify_ready_for_dispatch()` barriers, `abort_pre_dispatch_attempt()`, `owner_delivery_reservations`, `PreSendVerifier`, `SendGate`, `RecipientAuthorizer`, secret scanner, line/char guard, and `hermes send --json` transport) remains the **mandatory execution barrier**: the LLM cannot bypass quiet hours, cooldown, muted categories, channel restrictions, `uncertain_sent`, or changed Astakos facts. Note that an unavoidable narrow race window still exists between the final post-claim SQLite read and the external transport RPC.
-
----
-
-## 4. Coexistence Rollout Requirement with `hermes-autonomous v0.7.2`
-
-Before enabling live Bridge delivery alongside active `hermes-autonomous` cron job (`1f112b00c858`):
-1. M3's read-only `AutonomousCoexistenceReader` reduces cooldown collisions by reading `kv.last_send`, but **does not provide cross-DB mutual exclusion** if both Autonomous and Bridge decide to send in the exact same second.
-2. **Mandatory M4 rollout sequence**:
-   - **Stage A (Shadow / Observe)**: Bridge runs in mandatory `shadow_mode=True` (`run_shadow()`); Autonomous continues normal delivery (`last_send` respected by Bridge).
-   - **Stage B (Cutover / Single Live Sender)**: Disable Autonomous live sending or protect both behind a shared OS/file/SQLite send mutex (`send.lock` / shared lockfile path configured in M4) BEFORE setting `live_delivery_enabled=True` on Bridge.
-   - Until a shared external lock coordinates both senders, do not run both with simultaneous live Telegram delivery.
+See [installation and rollback](M4_ROLLOUT.md) for staging procedures and the [configuration example](../integration/hermes/config.example.yaml).

@@ -1166,6 +1166,9 @@ class BridgeStore:
 
         where = ["profile_id = ?", "owner_user_id = ?"]
         params: List[Any] = [ctx.profile_id, ctx.owner_user_id]
+        if ctx.scheduled_review_only:
+            where.append("delivery_channel = ? AND json_type(condition_json, '$.bridge_m4_review') = 'true'")
+            params.append(caller_ch)
         if statuses:
             valid = [s for s in statuses if s in ALL_STATUSES]
             if not valid:
@@ -1219,6 +1222,9 @@ class BridgeStore:
         ph = ",".join("?" for _ in open_list)
         where = ["profile_id = ?", "owner_user_id = ?", f"status IN ({ph})"]
         params: List[Any] = [ctx.profile_id, ctx.owner_user_id, *open_list]
+        if ctx.scheduled_review_only:
+            where.append("delivery_channel = ? AND json_type(condition_json, '$.bridge_m4_review') = 'true'")
+            params.append(caller_ch)
         if after_id:
             where.append("id > ?")
             params.append(str(after_id))
@@ -1496,10 +1502,13 @@ class BridgeStore:
         expected_state_version: Optional[int] = None,
         respect_active_lease: bool = False,
         record_event_if_same_status: bool = False,
+        scheduled_review: Optional[bool] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         if new_status not in ALL_STATUSES:
             return {"status": "rejected", "reason": "invalid_status"}
+        if scheduled_review is not None and (type(scheduled_review) is not bool or ctx.scheduled_review_only):
+            return {"status": "rejected", "reason": "invalid_review_enrollment"}
         clean_reason = " ".join(str(reason or "").split())
         try:
             detail_obj = _validated_json_obj(detail)
@@ -1554,7 +1563,14 @@ class BridgeStore:
             schedule_changed = (
                 eff_next_eval != cur["next_eval_at_utc"] or eff_deadline != cur["deadline_utc"]
             )
-            if old_status == new_status and not schedule_changed and not record_event_if_same_status:
+            condition = json.loads(cur["condition_json"]) if scheduled_review is not None else {}
+            enrollment_changed = scheduled_review is not None and (
+                condition.get("bridge_m4_review") is True
+            ) != scheduled_review
+            if enrollment_changed:
+                condition["bridge_m4_review"] = scheduled_review
+                condition["bridge_m4_enrollment"] = cur["state_version"] + 1
+            if old_status == new_status and not (schedule_changed or record_event_if_same_status or enrollment_changed):
                 return {"status": "unchanged", "id": followup_id, "followup_status": old_status}
 
             clear_lease = new_status in TERMINAL_STATUSES
@@ -1570,7 +1586,7 @@ class BridgeStore:
                 SET status = ?, close_reason = ?, closed_from_channel = ?,
                     next_eval_at_utc = ?, deadline_utc = ?,
                     lease_owner = ?, lease_until_utc = ?, lease_generation = ?,
-                    state_version = state_version + 1, updated_at_utc = ?
+                    state_version = state_version + 1, updated_at_utc = ?, condition_json = ?
                 WHERE id = ?
                 """,
                 (
@@ -1583,6 +1599,7 @@ class BridgeStore:
                     lease_until,
                     next_gen,
                     now_iso,
+                    json.dumps(condition, ensure_ascii=False) if enrollment_changed else cur["condition_json"],
                     followup_id,
                 ),
             )
@@ -2218,7 +2235,9 @@ class BridgeStore:
 
         return self._write_tx("release_lease", _tx)
 
-    def reclaim_expired_leases(self, *, now: Optional[datetime] = None) -> int:
+    def reclaim_expired_leases(
+        self, *, now: Optional[datetime] = None, defer_dispatched_reservations: bool = False,
+    ) -> int:
         now_dt = now or datetime.now(timezone.utc)
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
@@ -2280,6 +2299,8 @@ class BridgeStore:
                 (now_iso,),
             ).fetchall()
             for rrow in expired_res:
+                if defer_dispatched_reservations and rrow["status"] == "dispatched":
+                    continue
                 new_st = "quarantined" if str(rrow["status"]) == "dispatched" else "released"
                 conn.execute(
                     """
@@ -2947,6 +2968,30 @@ class BridgeStore:
                 (clean_k, clean_v),
             ),
         )
+
+    def compare_and_set_kv(
+        self, key: str, expected: Optional[str], value: str, *,
+        expected_followup_versions: Optional[Mapping[str, int]] = None,
+    ) -> bool:
+        """Atomically publish a Bridge state checkpoint if its stored value still matches."""
+        if not key or contains_secret(key) or contains_secret(value):
+            raise ValueError("secret_or_invalid_kv")
+
+        def write(conn: sqlite3.Connection) -> bool:
+            row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+            if (row["v"] if row is not None else None) != expected:
+                return False
+            for fid, version in (expected_followup_versions or {}).items():
+                fu = conn.execute("SELECT state_version FROM followups WHERE id = ?", (fid,)).fetchone()
+                if fu is None or fu["state_version"] != version:
+                    return False
+            conn.execute(
+                "INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (key, value),
+            )
+            return True
+
+        return self._write_tx("compare_and_set_kv", write)
 
     @staticmethod
     def _last_send_key(profile_id: str, owner_user_id: str) -> str:

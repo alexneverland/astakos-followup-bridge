@@ -2,6 +2,14 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## Milestone M4 — Hermes companion preview
+
+- Added owner-bound plugin tools and `/bridge` commands, including explicit scheduled enrollment and manual rebind, restore and uncertain close.
+- Added a paused Hermes script-only job definition, deterministic wake signal, local digest and host-model shadow review with fenced generations and capped backoff.
+- Added profile-specific configuration and storage without a schema migration. Actual sends remain disabled by the M4 companion.
+- Added isolated Hermes compatibility tests and shadow installation and rollback instructions.
+- PR #1 P1: reload owner-link authorization before inference accounting and immediately before model handoff, retaining post-inference validation. Revocation fails closed; the external inference boundary is not atomic with the local policy file.
+
 ## Milestone M3 & M3.1 — Send Gate, Delivery Hardening & Post-Claim Dispatch Barrier
 - **Schema v5 (`bridge_store.py`)**:
   - Added `owner_delivery_reservations` (`acquire_owner_delivery_reservation()`, `mark_owner_reservation_dispatched()`, `finish_owner_delivery_reservation()`) providing atomic per-profile/owner mutex, shared cross-channel cooldown enforcement inside `BEGIN IMMEDIATE`, crash-recovery quarantine on expired `'dispatched'` reservations, and fencing against stale workers.
