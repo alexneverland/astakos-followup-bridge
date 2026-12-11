@@ -15,6 +15,14 @@
    - Advance `curator_log` cursors only via CAS-protected monotonic atomic checkpointing (`checkpoint_reconcile_cursors`) after an error-free pass (with `expected_cursor`/`expected_seq` CAS on restore reset).
    - Never auto-activate `proposed`, `needs_recheck`, `needs_rebind_review`, or `blocked` follow-ups from structured drift alone, and preserve `ASTAKOS_RESTORE_DETECTED` holds across cycles/restarts until `resolve_restore_divergence()` or genuine Astakos `FORGET`.
 
+5. **M3/M3.1 Send Gate, Pre-Send Barrier & Delivery Safety**:
+   - Real delivery (`live_delivery_enabled`) MUST stay `False` by default.
+   - Use `NotificationRenderer.render_bounded()` for batches so `rendered.followup_ids` always matches rendered items cleanly with zero silent truncation and zero orphaned attempts for deferred items.
+   - Acquire an atomic `owner_delivery_reservations` lock, run the 10-point `PreSendVerifier` barrier with an evolving current clock (`_now()`), and run post-claim dispatch verification (`_verify_ready_for_dispatch()`) immediately before `transport.send()`, closing proven pre-RPC aborts cleanly via `abort_pre_dispatch_attempt()`. Never send stale digests when Astakos facts, revisions, hashes, dependencies, leases, attempts, or recipients changed (noting only the unavoidable narrow race between final live DB read and external RPC).
+   - Validate all `message_id` values via `validate_transport_message_id()`; treat contradictory/ambiguous transport outputs (`rc != 0` without `delivery='none'`, `retryable` without `delivery='none'`, timeouts, malformed JSON, missing/invalid `message_id`, partial/landed contradictions) as `uncertain_sent`; NEVER auto-resend.
+   - Record delayed/fenced receipts exclusively in append-only `delivery_receipt_evidence` (`record_late_delivery_evidence()`) enforcing worker, generation, and recipient integrity without bypassing fencing; return explicit `late_evidence_failed` if persistence fails and redact secrets (`redact_secrets()`) before any DB write.
+   - Keep `HermesCliTransport` strictly `shell=False` using `resolve_hermes_executable()` (`PATH` or trusted venv `Scripts/`). Keep `run_shadow()` zero-side-effect.
+
 ## Verification Requirements
 Before considering any change ready, run on both Python installations:
 ```powershell

@@ -26,10 +26,15 @@ from .authz_bridge import (
     can_link_fact,
     normalize_visibility,
 )
-from .secrets import contains_secret, payload_contains_secret
+from .secrets import (
+    contains_secret,
+    payload_contains_secret,
+    redact_secrets,
+    validate_transport_message_id,
+)
 from .structured_rules import validate_condition_rules
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 OPEN_STATUSES = frozenset(
     {"proposed", "active", "blocked", "needs_recheck", "needs_rebind_review", "uncertain_sent"}
@@ -44,6 +49,7 @@ LINK_ROLES = frozenset(
     {"primary", "previous_version", "merged_source", "split_candidate", "dependency"}
 )
 DELIVERY_ATTEMPT_STATUSES = frozenset({"claimed", "sent", "refused", "failed", "uncertain"})
+EVIDENCE_KINDS = frozenset({"late_confirmed_receipt", "late_error_report", "late_timeout_report"})
 
 
 class TimezoneDatabaseUnavailableError(ValueError):
@@ -402,6 +408,103 @@ def _apply_migration_v3(conn: sqlite3.Connection, now_iso: str) -> None:
     )
 
 
+def _apply_migration_v4(conn: sqlite3.Connection, now_iso: str) -> None:
+    """Upgrade Bridge schema v3 -> v4 with append-only late delivery_receipt_evidence."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS delivery_receipt_evidence (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            attempt_id       TEXT NOT NULL REFERENCES delivery_attempts(attempt_id) ON DELETE RESTRICT,
+            followup_id      TEXT NOT NULL REFERENCES followups(id) ON DELETE RESTRICT,
+            worker_id        TEXT NOT NULL,
+            lease_generation INTEGER NOT NULL,
+            target_channel   TEXT NOT NULL,
+            target_recipient TEXT NOT NULL DEFAULT '',
+            evidence_kind    TEXT NOT NULL CHECK(evidence_kind IN (
+                                 'late_confirmed_receipt',
+                                 'late_error_report',
+                                 'late_timeout_report'
+                             )),
+            message_id       TEXT,
+            error_code       TEXT,
+            raw_outcome      TEXT NOT NULL DEFAULT '',
+            observed_at_utc  TEXT NOT NULL,
+            recorded_at_utc  TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_delivery_receipt_evidence_att "
+        "ON delivery_receipt_evidence(attempt_id, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_delivery_receipt_evidence_fid "
+        "ON delivery_receipt_evidence(followup_id, id)"
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_delivery_receipt_evidence_no_update
+        BEFORE UPDATE ON delivery_receipt_evidence
+        BEGIN
+            SELECT RAISE(ABORT, 'delivery_receipt_evidence is immutable');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_delivery_receipt_evidence_no_delete
+        BEFORE DELETE ON delivery_receipt_evidence
+        BEGIN
+            SELECT RAISE(ABORT, 'delivery_receipt_evidence is immutable');
+        END
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO cursor_meta(key, value, updated_at) VALUES ('schema_version', '4', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (now_iso,),
+    )
+
+
+def _apply_migration_v5(conn: sqlite3.Connection, now_iso: str) -> None:
+    """Upgrade Bridge schema v4 -> v5 with owner delivery reservations & attempt recipient binding."""
+    dlv_cols = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(delivery_attempts)").fetchall()
+    }
+    if "target_recipient" not in dlv_cols:
+        conn.execute(
+            "ALTER TABLE delivery_attempts ADD COLUMN target_recipient TEXT NOT NULL DEFAULT ''"
+        )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS owner_delivery_reservations (
+            profile_id        TEXT NOT NULL,
+            owner_user_id     TEXT NOT NULL,
+            worker_id         TEXT NOT NULL,
+            reservation_token TEXT NOT NULL,
+            reservation_gen   INTEGER NOT NULL DEFAULT 1,
+            delivery_channel  TEXT NOT NULL DEFAULT '',
+            followup_ids_json TEXT NOT NULL DEFAULT '[]',
+            status            TEXT NOT NULL CHECK(status IN ('reserved','dispatched','released','quarantined')),
+            reserved_at_utc   TEXT NOT NULL,
+            lease_until_utc   TEXT NOT NULL,
+            updated_at_utc    TEXT NOT NULL,
+            PRIMARY KEY (profile_id, owner_user_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO cursor_meta(key, value, updated_at) VALUES ('schema_version', '5', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (now_iso,),
+    )
+
+
 class BridgeStore:
     """Single-file SQLite WAL store for Astakos Follow-up Bridge."""
 
@@ -540,6 +643,10 @@ class BridgeStore:
                 _apply_migration_v2(conn, now_iso)
             if current < 3:
                 _apply_migration_v3(conn, now_iso)
+            if current < 4:
+                _apply_migration_v4(conn, now_iso)
+            if current < 5:
+                _apply_migration_v5(conn, now_iso)
 
         self._write_tx("migrate_schema", _migrate)
 
@@ -2112,7 +2219,11 @@ class BridgeStore:
         return self._write_tx("release_lease", _tx)
 
     def reclaim_expired_leases(self, *, now: Optional[datetime] = None) -> int:
-        now_iso = utc_now(now)
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_dt = now_dt.astimezone(timezone.utc)
+        now_iso = now_dt.isoformat()
 
         def _tx(conn: sqlite3.Connection) -> int:
             expired_rows = conn.execute(
@@ -2159,6 +2270,39 @@ class BridgeStore:
                         ts_utc=now_iso,
                     )
                 reclaimed_count += 1
+
+            expired_res = conn.execute(
+                """
+                SELECT * FROM owner_delivery_reservations
+                WHERE status IN ('reserved', 'dispatched') AND lease_until_utc <= ?
+                ORDER BY lease_until_utc ASC
+                """,
+                (now_iso,),
+            ).fetchall()
+            for rrow in expired_res:
+                new_st = "quarantined" if str(rrow["status"]) == "dispatched" else "released"
+                conn.execute(
+                    """
+                    UPDATE owner_delivery_reservations
+                    SET status = ?, reservation_gen = reservation_gen + 1, updated_at_utc = ?
+                    WHERE profile_id = ? AND owner_user_id = ? AND reservation_gen = ?
+                    """,
+                    (
+                        new_st,
+                        now_iso,
+                        rrow["profile_id"],
+                        rrow["owner_user_id"],
+                        int(rrow["reservation_gen"]),
+                    ),
+                )
+                if new_st == "quarantined":
+                    self._set_last_send_ts_tx(
+                        conn,
+                        str(rrow["profile_id"]),
+                        str(rrow["owner_user_id"]),
+                        now_dt.timestamp(),
+                    )
+                reclaimed_count += 1
             return reclaimed_count
 
         return int(self._write_tx("reclaim_expired_leases", _tx))
@@ -2173,6 +2317,7 @@ class BridgeStore:
         bound_fact_id: str,
         bound_revision: int,
         target_channel: str,
+        target_recipient: str = "",
         lease_generation: Optional[int] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
@@ -2181,11 +2326,13 @@ class BridgeStore:
         clean_key = str(idempotency_key or "").strip() if isinstance(idempotency_key, str) else ""
         clean_ch = str(target_channel or "").strip().lower()
         clean_fact_id = str(bound_fact_id or "").strip()
+        clean_recip = str(target_recipient or "").strip()[:160]
         if (
             not clean_worker
             or contains_secret(clean_worker)
             or not clean_key
             or contains_secret(clean_key)
+            or contains_secret(clean_recip)
             or clean_ch not in APPLICABLE_CHANNELS
             or not clean_fact_id
             or type(bound_revision) is not int
@@ -2264,9 +2411,9 @@ class BridgeStore:
                     """
                     INSERT INTO delivery_attempts (
                         attempt_id, followup_id, idempotency_key, bound_fact_id,
-                        bound_revision, target_channel, worker_id, lease_generation,
+                        bound_revision, target_channel, target_recipient, worker_id, lease_generation,
                         status, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?)
                     """,
                     (
                         attempt_id,
@@ -2275,6 +2422,7 @@ class BridgeStore:
                         clean_fact_id,
                         bound_revision,
                         clean_ch,
+                        clean_recip,
                         clean_worker,
                         cur_gen,
                         now_iso,
@@ -2315,6 +2463,7 @@ class BridgeStore:
         error_code: Optional[str] = None,
         summary: str = "",
         actor: str = "delivery",
+        record_cooldown: bool = True,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Atomically record delivery receipt/outcome with mandatory worker ownership and lease fencing."""
@@ -2329,14 +2478,22 @@ class BridgeStore:
             return {"status": "rejected", "reason": "invalid_worker_id"}
         if lease_generation is not None and (type(lease_generation) is not int or lease_generation < 1):
             return {"status": "rejected", "reason": "invalid_lease_generation"}
-        clean_msg_id = str(message_id or "").strip() or None
-        if status == "sent" and not clean_msg_id:
-            return {"status": "rejected", "reason": "sent_requires_message_id"}
-        clean_err = str(error_code or "").strip()[:120] or None
-        clean_sum = " ".join(str(summary or "").split())[:240]
+        if status == "sent":
+            clean_msg_id, msg_err = validate_transport_message_id(message_id)
+            if clean_msg_id is None:
+                err_out = "secret_detected" if msg_err == "secret_in_message_id" else (msg_err or "sent_requires_message_id")
+                return {"status": "rejected", "reason": err_out}
+        else:
+            clean_msg_id = str(message_id or "").strip() or None
+        clean_err = redact_secrets(str(error_code or "").strip())[:120] or None
+        clean_sum = redact_secrets(" ".join(str(summary or "").split()))[:240]
         if contains_secret(clean_msg_id or "") or contains_secret(clean_err or "") or contains_secret(clean_sum):
             return {"status": "rejected", "reason": "secret_detected"}
-        now_iso = utc_now(now)
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_dt = now_dt.astimezone(timezone.utc)
+        now_iso = now_dt.isoformat()
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             att = conn.execute(
@@ -2475,6 +2632,13 @@ class BridgeStore:
                 },
                 ts_utc=now_iso,
             )
+            if record_cooldown and status in {"sent", "uncertain"}:
+                self._set_last_send_ts_tx(
+                    conn,
+                    str(fu["profile_id"]),
+                    str(fu["owner_user_id"]),
+                    now_dt.timestamp(),
+                )
             return {
                 "status": "finalized",
                 "attempt_id": attempt_id,
@@ -2486,6 +2650,126 @@ class BridgeStore:
             }
 
         return self._write_tx("finalize_delivery_attempt", _tx)
+
+    def abort_pre_dispatch_attempt(
+        self,
+        attempt_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        worker_id: str,
+        lease_generation: int,
+        error_code: str = "pre_dispatch_aborted",
+        actor: str = "delivery",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically close an un-dispatched claimed attempt as proven failed without touching sends_count or cooldown."""
+        if not isinstance(worker_id, str) or not worker_id.strip() or contains_secret(worker_id):
+            return {"status": "rejected", "reason": "invalid_worker_id"}
+        clean_worker = worker_id.strip()
+        if type(lease_generation) is not int or lease_generation < 1:
+            return {"status": "rejected", "reason": "invalid_lease_generation"}
+        clean_err = redact_secrets(str(error_code or "pre_dispatch_aborted").strip())[:120] or "pre_dispatch_aborted"
+        if contains_secret(clean_err):
+            return {"status": "rejected", "reason": "secret_detected"}
+        now_iso = utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            att = conn.execute(
+                "SELECT * FROM delivery_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if att is None:
+                return {"status": "rejected", "reason": "attempt_not_found"}
+            fu_row = conn.execute(
+                "SELECT * FROM followups WHERE id = ?",
+                (att["followup_id"],),
+            ).fetchone()
+            if fu_row is None:
+                return {"status": "rejected", "reason": "followup_not_found"}
+            fu = dict(fu_row)
+            ok, auth_err = can_access_followup(ctx, fu, channel=att["target_channel"])
+            if not ok:
+                return {"status": "rejected", "reason": auth_err}
+            att_worker = str(att["worker_id"] or "").strip()
+            if not att_worker or att_worker != clean_worker:
+                return {"status": "rejected", "reason": "attempt_worker_mismatch"}
+
+            if att["status"] != "claimed":
+                return {
+                    "status": "already_finalized",
+                    "attempt_id": attempt_id,
+                    "attempt_status": att["status"],
+                }
+
+            att_gen = int(att["lease_generation"] or 0)
+            if att_gen < 1 or lease_generation != att_gen:
+                return {"status": "rejected", "reason": "stale_lease_generation"}
+
+            if fu["status"] == "uncertain_sent":
+                return {"status": "rejected", "reason": "followup_uncertain_immutable"}
+
+            fu_gen = int(fu.get("lease_generation") or 0)
+            owns_lease = fu.get("lease_owner") == clean_worker and fu_gen == att_gen
+            is_terminal = str(fu["status"]) in TERMINAL_STATUSES
+            if not owns_lease and not is_terminal:
+                return {"status": "rejected", "reason": "stale_lease_generation"}
+
+            cur = conn.execute(
+                """
+                UPDATE delivery_attempts
+                SET status = 'failed', message_id = NULL, error_code = ?, finished_at_utc = ?
+                WHERE attempt_id = ? AND status = 'claimed'
+                """,
+                (clean_err, now_iso, attempt_id),
+            )
+            if cur.rowcount != 1:
+                return {"status": "rejected", "reason": "attempt_state_changed"}
+
+            if owns_lease:
+                conn.execute(
+                    """
+                    UPDATE followups
+                    SET lease_owner = NULL,
+                        lease_until_utc = NULL,
+                        lease_generation = lease_generation + 1,
+                        state_version = state_version + 1,
+                        updated_at_utc = ?
+                    WHERE id = ? AND lease_owner = ? AND lease_generation = ?
+                    """,
+                    (now_iso, fu["id"], clean_worker, att_gen),
+                )
+
+            self._append_event(
+                conn,
+                followup_id=fu["id"],
+                event_type="SEND_ABORTED_PRE_DISPATCH",
+                actor=actor,
+                source_channel=att["target_channel"],
+                old_status=fu["status"],
+                new_status=fu["status"],
+                detail={
+                    "attempt_id": attempt_id,
+                    "worker_id": clean_worker,
+                    "lease_generation": att_gen,
+                    "error_code": clean_err,
+                    "bound_fact_id": att["bound_fact_id"],
+                    "bound_revision": att["bound_revision"],
+                    "lease_released": owns_lease,
+                },
+                ts_utc=now_iso,
+            )
+            return {
+                "status": "aborted",
+                "attempt_id": attempt_id,
+                "attempt_status": "failed",
+                "worker_id": clean_worker,
+                "lease_generation": att_gen,
+                "followup_id": fu["id"],
+                "followup_status": fu["status"],
+                "lease_released": owns_lease,
+            }
+
+        return self._write_tx("abort_pre_dispatch_attempt", _tx)
 
     def get_delivery_attempts(
         self,
@@ -2502,6 +2786,27 @@ class BridgeStore:
                 """
                 SELECT * FROM delivery_attempts
                 WHERE followup_id = ?
+                ORDER BY created_at_utc ASC, attempt_id ASC
+                """,
+                (followup_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_claimed_delivery_attempts(
+        self,
+        followup_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return active status='claimed' delivery_attempts for an authorized follow-up."""
+        if self.get_followup(followup_id, ctx=ctx, channel=channel) is None:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM delivery_attempts
+                WHERE followup_id = ? AND status = 'claimed'
                 ORDER BY created_at_utc ASC, attempt_id ASC
                 """,
                 (followup_id,),
@@ -2642,3 +2947,804 @@ class BridgeStore:
                 (clean_k, clean_v),
             ),
         )
+
+    @staticmethod
+    def _last_send_key(profile_id: str, owner_user_id: str) -> str:
+        return f"last_send:{str(profile_id or '').strip()}:{str(owner_user_id or '').strip()}"
+
+    def _set_last_send_ts_tx(
+        self,
+        conn: sqlite3.Connection,
+        profile_id: str,
+        owner_user_id: str,
+        ts_epoch: float,
+    ) -> float:
+        key = self._last_send_key(profile_id, owner_user_id)
+        if not profile_id or not owner_user_id or contains_secret(key):
+            raise ValueError("secret_or_invalid_last_send_key")
+        row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+        cur_ts = 0.0
+        if row is not None:
+            try:
+                cur_ts = float(row["v"])
+            except (TypeError, ValueError):
+                cur_ts = 0.0
+        eff = max(cur_ts, float(ts_epoch))
+        if row is None or eff > cur_ts:
+            conn.execute(
+                "INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (key, repr(eff)),
+            )
+        return eff
+
+    def get_last_send_ts(self, profile_id: str, owner_user_id: str) -> Optional[float]:
+        """Return Bridge's latest recorded send/uncertain timestamp (epoch seconds) for cooldown checks."""
+        self._ensure_open()
+        if not profile_id or not owner_user_id:
+            return None
+        raw = self.get_kv(self._last_send_key(profile_id, owner_user_id))
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+            return val if val >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def set_last_send_ts(self, profile_id: str, owner_user_id: str, ts_epoch: float) -> float:
+        """Monotonically advance Bridge's last_send timestamp (epoch seconds)."""
+        return float(
+            self._write_tx(
+                "set_last_send_ts",
+                lambda conn: self._set_last_send_ts_tx(conn, profile_id, owner_user_id, float(ts_epoch)),
+            )
+        )
+
+    @staticmethod
+    def _muted_categories_key(profile_id: str, owner_user_id: str) -> str:
+        return f"muted_categories:{str(profile_id or '').strip()}:{str(owner_user_id or '').strip()}"
+
+    def get_muted_categories(self, profile_id: str, owner_user_id: str) -> Dict[str, str]:
+        """Return {category_lower: reason} of muted follow-up categories for this profile/owner."""
+        self._ensure_open()
+        if not profile_id or not owner_user_id:
+            return {}
+        raw = self.get_kv(self._muted_categories_key(profile_id, owner_user_id))
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k).strip().lower(): str(v)
+            for k, v in data.items()
+            if isinstance(k, str) and k.strip()
+        }
+
+    def set_category_mute(
+        self,
+        profile_id: str,
+        owner_user_id: str,
+        category: str,
+        *,
+        reason: str = "user_muted",
+        muted: bool = True,
+    ) -> Dict[str, str]:
+        """Mute or unmute a follow-up category durably in Bridge kv."""
+        clean_cat = str(category or "").strip().lower()
+        clean_reason = " ".join(str(reason or "user_muted").split())[:120] or "user_muted"
+        if not clean_cat or contains_secret(clean_cat) or contains_secret(clean_reason):
+            raise ValueError("secret_or_invalid_category")
+        if not profile_id or not owner_user_id:
+            raise ValueError("profile_and_owner_required")
+        key = self._muted_categories_key(profile_id, owner_user_id)
+        if contains_secret(key):
+            raise ValueError("secret_detected")
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, str]:
+            row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+            cur_map: Dict[str, str] = {}
+            if row is not None and row["v"]:
+                try:
+                    parsed = json.loads(row["v"])
+                    if isinstance(parsed, dict):
+                        cur_map = {str(k).strip().lower(): str(v) for k, v in parsed.items() if str(k).strip()}
+                except ValueError:
+                    cur_map = {}
+            if muted:
+                cur_map[clean_cat] = clean_reason
+            else:
+                cur_map.pop(clean_cat, None)
+            conn.execute(
+                "INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (key, json.dumps(cur_map, ensure_ascii=False, sort_keys=True)),
+            )
+            return cur_map
+
+        return dict(self._write_tx("set_category_mute", _tx))
+
+    def has_uncertain_delivery_attempt(
+        self,
+        followup_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
+    ) -> bool:
+        """Return True if an authorized follow-up has any delivery_attempt in status 'uncertain'."""
+        if self.get_followup(followup_id, ctx=ctx, channel=channel) is None:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM delivery_attempts WHERE followup_id = ? AND status = 'uncertain' LIMIT 1",
+                (followup_id,),
+            ).fetchone()
+        return row is not None
+
+    def get_delivery_receipt_evidence(
+        self,
+        followup_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        attempt_id: Optional[str] = None,
+        channel: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return append-only late delivery evidence rows for an authorized follow-up."""
+        if self.get_followup(followup_id, ctx=ctx, channel=channel) is None:
+            return []
+        with self._lock:
+            if attempt_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM delivery_receipt_evidence
+                    WHERE followup_id = ? AND attempt_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (followup_id, attempt_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM delivery_receipt_evidence
+                    WHERE followup_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (followup_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_late_delivery_evidence(
+        self,
+        attempt_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        worker_id: str,
+        lease_generation: int,
+        evidence_kind: str = "late_confirmed_receipt",
+        message_id: Optional[str] = None,
+        error_code: Optional[str] = None,
+        target_recipient: str = "",
+        raw_outcome: str = "",
+        observed_at: Optional[datetime] = None,
+        actor: str = "delivery",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Record an append-only late delivery evidence entry without mutating leases or follow-up lifecycle.
+
+        Preserves worker/generation fencing, terminal states, uncertain_sent, and active leases.
+        """
+        if evidence_kind not in EVIDENCE_KINDS:
+            return {"status": "rejected", "reason": "invalid_evidence_kind"}
+        if not isinstance(worker_id, str) or not worker_id.strip() or contains_secret(worker_id):
+            return {"status": "rejected", "reason": "invalid_worker_id"}
+        clean_worker = worker_id.strip()
+        if type(lease_generation) is not int or lease_generation < 1:
+            return {"status": "rejected", "reason": "invalid_lease_generation"}
+        if evidence_kind == "late_confirmed_receipt":
+            clean_msg_id, msg_err = validate_transport_message_id(message_id)
+            if clean_msg_id is None:
+                err_out = "secret_detected" if msg_err == "secret_in_message_id" else (msg_err or "late_receipt_requires_message_id")
+                return {"status": "rejected", "reason": err_out}
+        else:
+            clean_msg_id = None if message_id is None else (str(message_id).strip() or None)
+        clean_err = redact_secrets(str(error_code or "").strip())[:120] or None
+        clean_recipient = str(target_recipient or "").strip()[:160]
+        clean_raw = redact_secrets(" ".join(str(raw_outcome or "").split()))[:240]
+        clean_actor = str(actor or "delivery").strip()[:80] or "delivery"
+        if any(
+            contains_secret(v)
+            for v in (clean_msg_id or "", clean_err or "", clean_recipient, clean_raw, clean_actor)
+        ):
+            return {"status": "rejected", "reason": "secret_detected"}
+
+        now_iso = utc_now(now)
+        obs_iso = utc_now(observed_at or now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            att = conn.execute(
+                "SELECT * FROM delivery_attempts WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if att is None:
+                return {"status": "rejected", "reason": "attempt_not_found"}
+            fu_row = conn.execute(
+                "SELECT * FROM followups WHERE id = ?",
+                (att["followup_id"],),
+            ).fetchone()
+            if fu_row is None:
+                return {"status": "rejected", "reason": "followup_not_found"}
+            fu = dict(fu_row)
+            ok, auth_err = can_access_followup(ctx, fu, channel=att["target_channel"])
+            if not ok:
+                return {"status": "rejected", "reason": auth_err}
+
+            att_worker = str(att["worker_id"] or "").strip()
+            if not att_worker or att_worker != clean_worker:
+                return {"status": "rejected", "reason": "attempt_worker_mismatch"}
+            att_gen = int(att["lease_generation"] or 0)
+            if att_gen != lease_generation:
+                return {"status": "rejected", "reason": "attempt_generation_mismatch"}
+            att_recip = str(att["target_recipient"] or "").strip()
+            if att_recip and clean_recipient != att_recip:
+                return {"status": "rejected", "reason": "attempt_recipient_mismatch"}
+            if (
+                att["status"] == "sent"
+                and evidence_kind == "late_confirmed_receipt"
+                and str(att["message_id"] or "").strip() not in {"", clean_msg_id}
+            ):
+                return {"status": "rejected", "reason": "receipt_conflict"}
+            if evidence_kind == "late_confirmed_receipt":
+                conflict = conn.execute(
+                    """
+                    SELECT message_id FROM delivery_receipt_evidence
+                    WHERE attempt_id = ? AND evidence_kind = 'late_confirmed_receipt'
+                      AND COALESCE(message_id, '') != ?
+                    LIMIT 1
+                    """,
+                    (attempt_id, clean_msg_id or ""),
+                ).fetchone()
+                if conflict is not None:
+                    return {"status": "rejected", "reason": "conflicting_late_receipt"}
+
+            dup = conn.execute(
+                """
+                SELECT id FROM delivery_receipt_evidence
+                WHERE attempt_id = ? AND worker_id = ? AND lease_generation = ?
+                  AND evidence_kind = ? AND COALESCE(message_id, '') = COALESCE(?, '')
+                LIMIT 1
+                """,
+                (attempt_id, clean_worker, lease_generation, evidence_kind, clean_msg_id or ""),
+            ).fetchone()
+            if dup is not None:
+                return {
+                    "status": "already_recorded",
+                    "evidence_id": int(dup["id"]),
+                    "attempt_id": attempt_id,
+                    "followup_id": fu["id"],
+                    "followup_status": fu["status"],
+                }
+
+            cur = conn.execute(
+                """
+                INSERT INTO delivery_receipt_evidence (
+                    attempt_id, followup_id, worker_id, lease_generation,
+                    target_channel, target_recipient, evidence_kind,
+                    message_id, error_code, raw_outcome, observed_at_utc, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt_id,
+                    fu["id"],
+                    clean_worker,
+                    lease_generation,
+                    str(att["target_channel"]),
+                    clean_recipient,
+                    evidence_kind,
+                    clean_msg_id,
+                    clean_err,
+                    clean_raw,
+                    obs_iso,
+                    now_iso,
+                ),
+            )
+            ev_id = int(cur.lastrowid)
+            cur_status = str(fu["status"])
+            self._append_event(
+                conn,
+                followup_id=fu["id"],
+                event_type="LATE_DELIVERY_EVIDENCE_RECORDED",
+                actor=clean_actor,
+                source_channel=str(att["target_channel"]),
+                old_status=cur_status,
+                new_status=cur_status,
+                detail={
+                    "evidence_id": ev_id,
+                    "attempt_id": attempt_id,
+                    "attempt_status": str(att["status"]),
+                    "worker_id": clean_worker,
+                    "attempt_lease_generation": lease_generation,
+                    "current_lease_generation": int(fu.get("lease_generation") or 0),
+                    "evidence_kind": evidence_kind,
+                    "message_id": clean_msg_id,
+                    "error_code": clean_err,
+                    "observed_at_utc": obs_iso,
+                },
+                ts_utc=now_iso,
+            )
+            return {
+                "status": "recorded",
+                "evidence_id": ev_id,
+                "attempt_id": attempt_id,
+                "followup_id": fu["id"],
+                "followup_status": cur_status,
+                "evidence_kind": evidence_kind,
+                "message_id": clean_msg_id,
+            }
+
+        return self._write_tx("record_late_delivery_evidence", _tx)
+
+    def resolve_uncertain_delivery(
+        self,
+        followup_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        resolution: str = "confirm_sent",
+        actor: str = "user_tool",
+        evidence_id: Optional[int] = None,
+        message_id: Optional[str] = None,
+        reason: str = "",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Explicitly settle an uncertain_sent follow-up without ever triggering an automatic resend."""
+        clean_res = str(resolution or "").strip().lower()
+        if clean_res not in {"confirm_sent", "cancel"}:
+            return {"status": "rejected", "reason": "invalid_resolution"}
+        clean_actor = str(actor or "user_tool").strip()[:80] or "user_tool"
+        clean_reason = " ".join(str(reason or "").split())[:240]
+        clean_msg = str(message_id or "").strip() or None
+        if contains_secret(clean_actor) or contains_secret(clean_reason) or contains_secret(clean_msg or ""):
+            return {"status": "rejected", "reason": "secret_detected"}
+
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_dt = now_dt.astimezone(timezone.utc)
+        now_iso = now_dt.isoformat()
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM followups WHERE id = ?", (followup_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "not_found"}
+            fu = dict(row)
+            ok, auth_err = can_access_followup(ctx, fu, channel=fu["delivery_channel"])
+            if not ok:
+                return {"status": "rejected", "reason": auth_err}
+            if str(fu["status"]) != "uncertain_sent":
+                return {"status": "rejected", "reason": "followup_not_uncertain"}
+
+            closed_ch = (ctx.verified_channel or ctx.origin_channel or str(fu["delivery_channel"])).strip().lower()
+            if clean_res == "cancel":
+                conn.execute(
+                    """
+                    UPDATE followups
+                    SET status = 'cancelled',
+                        close_reason = ?,
+                        closed_from_channel = ?,
+                        lease_owner = NULL,
+                        lease_until_utc = NULL,
+                        lease_generation = lease_generation + 1,
+                        state_version = state_version + 1,
+                        updated_at_utc = ?
+                    WHERE id = ?
+                    """,
+                    (clean_reason or "uncertain_cancelled_by_user", closed_ch, now_iso, followup_id),
+                )
+                self._append_event(
+                    conn,
+                    followup_id=followup_id,
+                    event_type="UNCERTAIN_RESOLVED_CANCELLED",
+                    actor=clean_actor,
+                    source_channel=closed_ch,
+                    old_status="uncertain_sent",
+                    new_status="cancelled",
+                    detail={"reason": clean_reason or "uncertain_cancelled_by_user"},
+                    ts_utc=now_iso,
+                )
+                return {
+                    "status": "resolved",
+                    "id": followup_id,
+                    "old_status": "uncertain_sent",
+                    "new_status": "cancelled",
+                }
+
+            eff_msg = clean_msg
+            eff_sent_iso = now_iso
+            eff_sent_epoch = now_dt.timestamp()
+            ev_ref_id: Optional[int] = None
+            if evidence_id is not None:
+                ev_row = conn.execute(
+                    """
+                    SELECT * FROM delivery_receipt_evidence
+                    WHERE id = ? AND followup_id = ? AND evidence_kind = 'late_confirmed_receipt'
+                    """,
+                    (int(evidence_id), followup_id),
+                ).fetchone()
+                if ev_row is None or not str(ev_row["message_id"] or "").strip():
+                    return {"status": "rejected", "reason": "invalid_or_missing_evidence"}
+                eff_msg = str(ev_row["message_id"]).strip()
+                ev_ref_id = int(ev_row["id"])
+                if str(ev_row["observed_at_utc"] or "").strip():
+                    eff_sent_iso = str(ev_row["observed_at_utc"])
+                    try:
+                        eff_sent_epoch = datetime.fromisoformat(eff_sent_iso).timestamp()
+                    except ValueError:
+                        eff_sent_epoch = now_dt.timestamp()
+
+            if not eff_msg:
+                return {"status": "rejected", "reason": "message_id_or_evidence_required"}
+            if str(fu.get("last_sent_msg_id") or "").strip() == eff_msg:
+                return {"status": "rejected", "reason": "message_already_accounted"}
+
+            conn.execute(
+                """
+                UPDATE followups
+                SET status = 'completed',
+                    close_reason = ?,
+                    closed_from_channel = ?,
+                    sends_count = sends_count + 1,
+                    last_sent_at_utc = ?,
+                    last_sent_msg_id = ?,
+                    last_sent_fact_id = bound_fact_id,
+                    last_sent_revision = bound_revision,
+                    lease_owner = NULL,
+                    lease_until_utc = NULL,
+                    lease_generation = lease_generation + 1,
+                    state_version = state_version + 1,
+                    updated_at_utc = ?
+                WHERE id = ?
+                """,
+                (
+                    clean_reason or "uncertain_confirmed_sent",
+                    closed_ch,
+                    eff_sent_iso,
+                    eff_msg,
+                    now_iso,
+                    followup_id,
+                ),
+            )
+            self._set_last_send_ts_tx(conn, str(fu["profile_id"]), str(fu["owner_user_id"]), eff_sent_epoch)
+            self._append_event(
+                conn,
+                followup_id=followup_id,
+                event_type="UNCERTAIN_RESOLVED_SENT",
+                actor=clean_actor,
+                source_channel=closed_ch,
+                old_status="uncertain_sent",
+                new_status="completed",
+                detail={
+                    "message_id": eff_msg,
+                    "evidence_id": ev_ref_id,
+                    "reason": clean_reason or "uncertain_confirmed_sent",
+                },
+                ts_utc=now_iso,
+            )
+            return {
+                "status": "resolved",
+                "id": followup_id,
+                "old_status": "uncertain_sent",
+                "new_status": "completed",
+                "message_id": eff_msg,
+                "evidence_id": ev_ref_id,
+            }
+
+        return self._write_tx("resolve_uncertain_delivery", _tx)
+
+    def get_owner_delivery_reservation(
+        self,
+        *,
+        profile_id: str,
+        owner_user_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Read current owner-level delivery reservation row, if any."""
+        self._ensure_open()
+        if not profile_id or not owner_user_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM owner_delivery_reservations
+                WHERE profile_id = ? AND owner_user_id = ?
+                """,
+                (profile_id, owner_user_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def acquire_owner_delivery_reservation(
+        self,
+        *,
+        ctx: BridgeAccessContext,
+        worker_id: str,
+        delivery_channel: str = "",
+        followup_ids: Sequence[str] = (),
+        lease_seconds: int = 120,
+        cooldown_seconds: int = 0,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically acquire owner-level delivery reservation enforcing cross-channel cooldown & mutex."""
+        if not ctx.profile_id or not ctx.owner_user_id:
+            return {"status": "rejected", "reason": "missing_owner_identity"}
+        if _norm_channel(ctx.verified_channel) is None:
+            return {"status": "rejected", "reason": "missing_or_invalid_verified_channel"}
+        clean_worker = str(worker_id or "").strip() if isinstance(worker_id, str) else ""
+        if not clean_worker or contains_secret(clean_worker):
+            return {"status": "rejected", "reason": "invalid_worker_id"}
+        if type(lease_seconds) is not int or lease_seconds < 1 or lease_seconds > 3600:
+            return {"status": "rejected", "reason": "invalid_lease_seconds"}
+        if type(cooldown_seconds) is not int or cooldown_seconds < 0:
+            return {"status": "rejected", "reason": "invalid_cooldown_seconds"}
+        clean_ch = str(delivery_channel or "").strip().lower()
+        fids_list = [str(f).strip() for f in followup_ids if str(f).strip()]
+
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_dt = now_dt.astimezone(timezone.utc)
+        now_iso = now_dt.isoformat()
+        now_epoch = now_dt.timestamp()
+        lease_until_iso = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+        token = uuid4().hex
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute(
+                """
+                SELECT * FROM owner_delivery_reservations
+                WHERE profile_id = ? AND owner_user_id = ?
+                """,
+                (ctx.profile_id, ctx.owner_user_id),
+            ).fetchone()
+
+            if row is not None:
+                cur_status = str(row["status"])
+                cur_gen = int(row["reservation_gen"] or 0)
+                cur_until = str(row["lease_until_utc"] or "")
+                if cur_status in {"reserved", "dispatched"}:
+                    if cur_until > now_iso:
+                        return {
+                            "status": "rejected",
+                            "reason": "owner_delivery_busy",
+                            "holder_worker_id": str(row["worker_id"]),
+                            "reservation_gen": cur_gen,
+                        }
+                    if cur_status == "dispatched":
+                        conn.execute(
+                            """
+                            UPDATE owner_delivery_reservations
+                            SET status = 'quarantined',
+                                reservation_gen = reservation_gen + 1,
+                                updated_at_utc = ?
+                            WHERE profile_id = ? AND owner_user_id = ? AND reservation_gen = ?
+                            """,
+                            (now_iso, ctx.profile_id, ctx.owner_user_id, cur_gen),
+                        )
+                        self._set_last_send_ts_tx(conn, ctx.profile_id, ctx.owner_user_id, now_epoch)
+                        return {
+                            "status": "rejected",
+                            "reason": "owner_reservation_quarantined_after_crash",
+                            "reservation_gen": cur_gen + 1,
+                        }
+
+            if cooldown_seconds > 0:
+                kv_row = conn.execute(
+                    "SELECT v FROM kv WHERE k = ?",
+                    (self._last_send_key(ctx.profile_id, ctx.owner_user_id),),
+                ).fetchone()
+                if kv_row is not None and kv_row["v"]:
+                    try:
+                        last_ts = float(kv_row["v"])
+                        if (now_epoch - last_ts) < cooldown_seconds:
+                            return {
+                                "status": "rejected",
+                                "reason": "owner_cooldown_active",
+                                "cooldown_remaining_seconds": max(1, int(cooldown_seconds - (now_epoch - last_ts))),
+                            }
+                    except (TypeError, ValueError):
+                        pass
+
+            next_gen = (int(row["reservation_gen"] or 0) + 1) if row is not None else 1
+            fids_json = json.dumps(fids_list, ensure_ascii=False)
+            conn.execute(
+                """
+                INSERT INTO owner_delivery_reservations (
+                    profile_id, owner_user_id, worker_id, reservation_token,
+                    reservation_gen, delivery_channel, followup_ids_json,
+                    status, reserved_at_utc, lease_until_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?)
+                ON CONFLICT(profile_id, owner_user_id) DO UPDATE SET
+                    worker_id = excluded.worker_id,
+                    reservation_token = excluded.reservation_token,
+                    reservation_gen = excluded.reservation_gen,
+                    delivery_channel = excluded.delivery_channel,
+                    followup_ids_json = excluded.followup_ids_json,
+                    status = 'reserved',
+                    reserved_at_utc = excluded.reserved_at_utc,
+                    lease_until_utc = excluded.lease_until_utc,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    ctx.profile_id,
+                    ctx.owner_user_id,
+                    clean_worker,
+                    token,
+                    next_gen,
+                    clean_ch,
+                    fids_json,
+                    now_iso,
+                    lease_until_iso,
+                    now_iso,
+                ),
+            )
+            return {
+                "status": "reserved",
+                "profile_id": ctx.profile_id,
+                "owner_user_id": ctx.owner_user_id,
+                "worker_id": clean_worker,
+                "reservation_token": token,
+                "reservation_gen": next_gen,
+                "lease_until_utc": lease_until_iso,
+            }
+
+        return self._write_tx("acquire_owner_delivery_reservation", _tx)
+
+    def mark_owner_reservation_dispatched(
+        self,
+        *,
+        ctx: BridgeAccessContext,
+        worker_id: str,
+        reservation_token: str,
+        reservation_gen: int,
+        followup_ids: Optional[Sequence[str]] = None,
+        delivery_channel: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically transition an active owner reservation from reserved -> dispatched right before send."""
+        clean_worker = str(worker_id or "").strip()
+        clean_tok = str(reservation_token or "").strip()
+        if not clean_worker or not clean_tok or type(reservation_gen) is not int or reservation_gen < 1:
+            return {"status": "rejected", "reason": "invalid_reservation_args"}
+
+        now_iso = utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute(
+                """
+                SELECT * FROM owner_delivery_reservations
+                WHERE profile_id = ? AND owner_user_id = ?
+                """,
+                (ctx.profile_id, ctx.owner_user_id),
+            ).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "reservation_not_found"}
+            if (
+                str(row["worker_id"]) != clean_worker
+                or str(row["reservation_token"]) != clean_tok
+                or int(row["reservation_gen"]) != reservation_gen
+            ):
+                return {"status": "rejected", "reason": "stale_owner_reservation"}
+            if str(row["status"]) != "reserved":
+                return {"status": "rejected", "reason": f"invalid_reservation_status:{row['status']}"}
+            if str(row["lease_until_utc"]) <= now_iso:
+                return {"status": "rejected", "reason": "owner_reservation_expired"}
+
+            fids_json = (
+                json.dumps([str(f).strip() for f in followup_ids if str(f).strip()], ensure_ascii=False)
+                if followup_ids is not None
+                else str(row["followup_ids_json"])
+            )
+            eff_ch = str(delivery_channel or row["delivery_channel"] or "").strip().lower()
+            cur = conn.execute(
+                """
+                UPDATE owner_delivery_reservations
+                SET status = 'dispatched',
+                    followup_ids_json = ?,
+                    delivery_channel = ?,
+                    updated_at_utc = ?
+                WHERE profile_id = ? AND owner_user_id = ?
+                  AND worker_id = ? AND reservation_token = ? AND reservation_gen = ?
+                  AND status = 'reserved'
+                """,
+                (
+                    fids_json,
+                    eff_ch,
+                    now_iso,
+                    ctx.profile_id,
+                    ctx.owner_user_id,
+                    clean_worker,
+                    clean_tok,
+                    reservation_gen,
+                ),
+            )
+            if cur.rowcount != 1:
+                return {"status": "rejected", "reason": "stale_owner_reservation"}
+            return {"status": "dispatched", "reservation_gen": reservation_gen}
+
+        return self._write_tx("mark_owner_reservation_dispatched", _tx)
+
+    def finish_owner_delivery_reservation(
+        self,
+        *,
+        ctx: BridgeAccessContext,
+        worker_id: str,
+        reservation_token: str,
+        reservation_gen: int,
+        outcome: str = "released",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Finish a fenced owner reservation (released/failed without cooldown, sent/uncertain with cooldown)."""
+        clean_res = str(outcome or "").strip().lower()
+        if clean_res not in {"released", "failed", "sent", "uncertain"}:
+            return {"status": "rejected", "reason": "invalid_reservation_outcome"}
+        clean_worker = str(worker_id or "").strip()
+        clean_tok = str(reservation_token or "").strip()
+        if not clean_worker or not clean_tok or type(reservation_gen) is not int or reservation_gen < 1:
+            return {"status": "rejected", "reason": "invalid_reservation_args"}
+
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_dt = now_dt.astimezone(timezone.utc)
+        now_iso = now_dt.isoformat()
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute(
+                """
+                SELECT * FROM owner_delivery_reservations
+                WHERE profile_id = ? AND owner_user_id = ?
+                """,
+                (ctx.profile_id, ctx.owner_user_id),
+            ).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "reservation_not_found"}
+            if (
+                str(row["worker_id"]) != clean_worker
+                or str(row["reservation_token"]) != clean_tok
+                or int(row["reservation_gen"]) != reservation_gen
+            ):
+                return {"status": "rejected", "reason": "stale_owner_reservation"}
+            if str(row["status"]) not in {"reserved", "dispatched"}:
+                return {"status": "rejected", "reason": f"already_finished:{row['status']}"}
+
+            new_st = "quarantined" if clean_res == "uncertain" else "released"
+            new_gen = int(row["reservation_gen"]) + 1
+            cur = conn.execute(
+                """
+                UPDATE owner_delivery_reservations
+                SET status = ?,
+                    reservation_gen = ?,
+                    updated_at_utc = ?
+                WHERE profile_id = ? AND owner_user_id = ?
+                  AND worker_id = ? AND reservation_token = ? AND reservation_gen = ?
+                """,
+                (
+                    new_st,
+                    new_gen,
+                    now_iso,
+                    ctx.profile_id,
+                    ctx.owner_user_id,
+                    clean_worker,
+                    clean_tok,
+                    reservation_gen,
+                ),
+            )
+            if cur.rowcount != 1:
+                return {"status": "rejected", "reason": "stale_owner_reservation"}
+            if clean_res in {"sent", "uncertain"}:
+                self._set_last_send_ts_tx(conn, ctx.profile_id, ctx.owner_user_id, now_dt.timestamp())
+            return {
+                "status": "finished",
+                "reservation_status": new_st,
+                "reservation_gen": new_gen,
+            }
+
+        return self._write_tx("finish_owner_delivery_reservation", _tx)

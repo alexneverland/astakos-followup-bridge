@@ -2,7 +2,25 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
-## Milestone M2 & M2.1 (Reconciler & Reconciliation Hardening)
+## Milestone M3 & M3.1 — Send Gate, Delivery Hardening & Post-Claim Dispatch Barrier
+- **Schema v5 (`bridge_store.py`)**:
+  - Added `owner_delivery_reservations` (`acquire_owner_delivery_reservation()`, `mark_owner_reservation_dispatched()`, `finish_owner_delivery_reservation()`) providing atomic per-profile/owner mutex, shared cross-channel cooldown enforcement inside `BEGIN IMMEDIATE`, crash-recovery quarantine on expired `'dispatched'` reservations, and fencing against stale workers.
+  - Added `delivery_attempts.target_recipient` binding and strict late-evidence validation (`attempt_recipient_mismatch`, `conflicting_late_receipt`, strict `message_id` format validation).
+  - Added `get_claimed_delivery_attempts()` and `abort_pre_dispatch_attempt()` (`SEND_ABORTED_PRE_DISPATCH`) so proven pre-transport dispatch aborts close claimed attempts as `'failed'` and release leases without incrementing `sends_count`, setting false cooldowns, or weakening `uncertain_sent` quarantine.
+  - Updated `reclaim_expired_leases()` to reclaim/quarantine expired `owner_delivery_reservations`.
+- **Schema v4 (`bridge_store.py`)**: added immutable append-only `delivery_receipt_evidence` table with `BEFORE UPDATE` / `BEFORE DELETE` triggers, `record_late_delivery_evidence()`, `resolve_uncertain_delivery()`, `has_uncertain_delivery_attempt()`, durable Bridge cooldown (`kv.last_send:*`) and category mute helpers (`kv.muted_categories:*`), and atomic `v3 -> v4 -> v5` migrations.
+- **Deterministic Send Gate (`gate.py`)**:
+  - `SendGatePolicy` & `SendGate`: `Europe/Athens` DST-aware quiet hours (`23:00–08:00`, stdlib EU fallback when Windows lacks `tzdata`), `90m` cooldown, category muting, dependency/restore/uncertain holds, `max_sends`, and isolated `max_batch_size=3` grouping.
+  - `AutonomousCoexistenceReader`: strictly read-only (`?mode=ro`) inspector for `hermes-autonomous` `kv.last_send` and active subjects with `degrade_local` / `fail_closed` failure policies.
+- **Bounded Notification Renderer (`renderer.py`)**: removed silent `lines[:eff_max_lines]` truncation, added `render_bounded()` matching exact included `followup_ids` without leaving orphaned attempts, default natural toned Greek (`el`) / configurable English (`en`), secret screening, and non-assertive wording.
+- **Strict Transport & Final Pre-Send Barrier (`delivery.py`, `secrets.py`, `__init__.py`)**:
+  - Added `validate_transport_message_id()` rejecting booleans, dicts, lists, zero/negative ints, whitespace, sentinels, and malformed IDs; hardened `parse_hermes_send_result()` so contradictory/landed/partial or ambiguous exit codes (`124`, `126`, `127`, `retryable` without `delivery='none'`) resolve to `uncertain`.
+  - Added evolving `clock` support, pre-claim verification, and post-claim final dispatch verification (`_verify_ready_for_dispatch()` in both `deliver_followup()` and `deliver_batch()`) re-checking live Astakos state, authorization, revision, fingerprints, dependencies, recipient, leases, own claimed attempts, `owner_delivery_reservations`, and payload integrity immediately prior to `transport.send()`. Documented the unavoidable narrow race window between the last live DB read and the external RPC.
+  - Hardened `_finalize_or_record_late()` to return explicit `late_evidence_failed` when `record_late_delivery_evidence()` fails or is rejected, never faking `late_evidence_recorded` or retrying sends.
+  - Added Telegram bot token detection/redaction in `secrets.py` and scrubbed transport errors/details before persistence.
+- **M4 Preparation**: added `docs/M4_INTEGRATION_CONTRACT.md`.
+
+## `c144948` — Milestone M2 & M2.1 (Reconciler & Reconciliation Hardening)
 
 ### M2.1 Hardening
 - **Schema v3 (`bridge_store.py`)**: added `bound_valid_from_utc`, `bound_structured_sha256`, `bound_entity`, `bound_attribute`, and CAS `state_version` with atomic `v2 -> v3` migration.

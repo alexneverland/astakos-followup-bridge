@@ -16,6 +16,7 @@ def fold_greek(text: str) -> str:
 
 _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("api_key", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{18,}\b")),
+    ("telegram_bot_token", re.compile(r"\b(?:bot)?\d{6,12}:AA[A-Za-z0-9_-]{25,}\b")),
     ("google_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{14,}\b")),
@@ -127,3 +128,35 @@ def redact_secrets(text: str) -> str:
     for _, pat in _SECRET_PATTERNS:
         out = pat.sub("[REDACTED_SECRET]", out)
     return out
+
+
+_TRANSPORT_MSG_ID_RE = re.compile(r"^[A-Za-z0-9._:@/+=$#-]{1,128}$")
+_MSG_ID_SENTINELS = frozenset({"none", "null", "true", "false", "undefined", "nan"})
+
+
+def validate_transport_message_id(raw: Any) -> Tuple[Optional[str], str]:
+    """Validate an external transport message_id strictly; rejects booleans, dicts, lists, and malformed IDs."""
+    if raw is None:
+        return None, "missing_message_id"
+    if isinstance(raw, bool):
+        return None, "invalid_message_id_type"
+    if isinstance(raw, int):
+        if raw <= 0:
+            return None, "invalid_message_id_value"
+        candidate = str(raw)
+    elif isinstance(raw, str):
+        candidate = raw.strip()
+    else:
+        return None, "invalid_message_id_type"
+
+    if not candidate:
+        return None, "missing_message_id"
+    if len(candidate) > 128 or candidate.lower() in _MSG_ID_SENTINELS:
+        return None, "invalid_message_id_format"
+    if any(ch in candidate for ch in ("{", "}", "[", "]", "\r", "\n", "\t")):
+        return None, "invalid_message_id_format"
+    if not _TRANSPORT_MSG_ID_RE.fullmatch(candidate):
+        return None, "invalid_message_id_format"
+    if contains_secret(candidate):
+        return None, "secret_in_message_id"
+    return candidate, ""

@@ -1,0 +1,236 @@
+"""Deterministic M3 notification envelope and safe message renderer (zero LLM calls)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+
+from .secrets import contains_secret
+
+
+@dataclass(frozen=True)
+class RenderedNotification:
+    """Safe, bounded notification payload ready for delivery or shadow-mode preview."""
+
+    text: str
+    line_count: int
+    char_count: int
+    language: str
+    followup_ids: Tuple[str, ...]
+    summary: str
+
+
+_TEMPLATES: Dict[str, Dict[str, str]] = {
+    "el": {
+        "batch_header": "Εκκρεμότητες προς επιβεβαίωση:",
+        "deadline_no_reply": "Είχες θέσει προθεσμία για «{label}». Έχει κλείσει ή παραμένει σε εκκρεμότητα;",
+        "waiting_external": "Αναμενόταν εξέλιξη για «{label}». Υπάρχει νεότερο ή παραμένει ανοιχτό;",
+        "dependency_gate": "Ανοίγει το θέμα «{label}». Να προχωρήσουμε ή έχει αλλάξει κάτι;",
+        "scheduled_recheck": "Είχες προγραμματίσει έλεγχο για «{label}». Ισχύει ακόμη ή ολοκληρώθηκε;",
+        "bullet_deadline_no_reply": "• {label} — Έληξε η προθεσμία· έχει κλείσει ή εκκρεμεί ακόμη;",
+        "bullet_waiting_external": "• {label} — Υπάρχει εξέλιξη ή παραμένει σε αναμονή;",
+        "bullet_dependency_gate": "• {label} — Άνοιξε το επόμενο βήμα· προχωράμε;",
+        "bullet_scheduled_recheck": "• {label} — Προγραμματισμένος έλεγχος· ισχύει ακόμη;",
+    },
+    "en": {
+        "batch_header": "Follow-ups to check in on:",
+        "deadline_no_reply": "You had a deadline for \"{label}\". Has it been completed, or is it still pending?",
+        "waiting_external": "Checking on \"{label}\". Is there any update, or is it still waiting?",
+        "dependency_gate": "\"{label}\" is now unblocked. Should we proceed, or has anything changed?",
+        "scheduled_recheck": "You scheduled a check-in for \"{label}\". Is it still active or already resolved?",
+        "bullet_deadline_no_reply": "• {label} — Deadline check: completed or still pending?",
+        "bullet_waiting_external": "• {label} — Any update yet, or still waiting?",
+        "bullet_dependency_gate": "• {label} — Now unblocked; still relevant?",
+        "bullet_scheduled_recheck": "• {label} — Scheduled check-in: still pending or resolved?",
+    },
+}
+
+
+def _clean_single_line(text: str, *, max_len: int) -> str:
+    collapsed = " ".join(str(text or "").split()).strip()
+    if len(collapsed) <= max_len:
+        return collapsed
+    if max_len <= 1:
+        return collapsed[:max_len]
+    cut = collapsed[: max_len - 1].rsplit(" ", 1)[0].strip()
+    if len(cut) < max(8, max_len // 2):
+        cut = collapsed[: max_len - 1].strip()
+    return f"{cut}…"
+
+
+def _format_item_label(item: Mapping[str, Any], *, max_len: int = 160) -> str:
+    raw_title = str(item.get("title") or "").strip()
+    raw_entity = str(item.get("bound_entity") or "").strip()
+    raw_slot = str(item.get("bound_slot_key") or "").strip()
+
+    for candidate in (raw_title, raw_entity, raw_slot):
+        if candidate and contains_secret(candidate):
+            raise ValueError("secret_detected")
+
+    base = raw_title or raw_entity or raw_slot or "εκκρεμότητα"
+    # Include preserved entity/slot hint only when distinct and helpful without crowding
+    if raw_entity and raw_entity.lower() not in base.lower() and len(base) + len(raw_entity) + 3 <= max_len:
+        base = f"{raw_entity}: {base}"
+    return _clean_single_line(base, max_len=max_len)
+
+
+class NotificationRenderer:
+    """Renders concise, check-in style notifications strictly within line/char budgets."""
+
+    def __init__(
+        self,
+        *,
+        default_language: str = "el",
+        max_lines: int = 6,
+        max_chars: int = 1200,
+        custom_templates: Optional[Mapping[str, Mapping[str, str]]] = None,
+    ) -> None:
+        self.default_language = self._normalize_lang(default_language)
+        if type(max_lines) is not int or max_lines < 1:
+            raise ValueError("max_lines must be >= 1")
+        if type(max_chars) is not int or max_chars < 40:
+            raise ValueError("max_chars must be >= 40")
+        self.max_lines = max_lines
+        self.max_chars = max_chars
+        self.templates: Dict[str, Dict[str, str]] = {
+            k: dict(v) for k, v in _TEMPLATES.items()
+        }
+        if custom_templates:
+            for lang, mapping in custom_templates.items():
+                norm_lang = self._normalize_lang(lang, allow_custom=True)
+                merged = dict(_TEMPLATES.get(norm_lang, _TEMPLATES["en"]))
+                merged.update({str(tk): str(tv) for tk, tv in mapping.items()})
+                self.templates[norm_lang] = merged
+
+    @staticmethod
+    def _normalize_lang(language: Optional[str], *, allow_custom: bool = False) -> str:
+        raw = str(language or "").strip().lower()
+        if raw in {"el", "el-gr", "greek", "gr"}:
+            return "el"
+        if raw in {"en", "en-us", "en-gb", "english"}:
+            return "en"
+        if allow_custom and raw:
+            return raw
+        return raw if raw else "el"
+
+    def _resolve_lang(self, language: Optional[str]) -> str:
+        norm = self._normalize_lang(language or self.default_language, allow_custom=True)
+        if norm in self.templates:
+            return norm
+        raise ValueError(f"Unsupported notification language: {norm!r}")
+
+    def render(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        language: Optional[str] = None,
+        max_lines: Optional[int] = None,
+        max_chars: Optional[int] = None,
+    ) -> RenderedNotification:
+        if not items:
+            raise ValueError("cannot render empty notification batch")
+        lang = self._resolve_lang(language)
+        tpl = self.templates[lang]
+        eff_max_lines = self.max_lines if max_lines is None else int(max_lines)
+        eff_max_chars = self.max_chars if max_chars is None else int(max_chars)
+        if eff_max_lines < 1 or eff_max_chars < 40:
+            raise ValueError("invalid notification budget")
+
+        fids: list[str] = []
+        formatted_labels: list[str] = []
+        if len(items) == 1:
+            item = items[0]
+            fid = str(item.get("id") or "").strip()
+            if not fid:
+                raise ValueError("missing_followup_id")
+            fids.append(fid)
+            kind = str(item.get("trigger_kind") or "scheduled_recheck")
+            key = kind if kind in tpl else "scheduled_recheck"
+            raw_tpl = tpl[key]
+            overhead = len(raw_tpl.replace("{label}", ""))
+            label_budget = max(24, eff_max_chars - overhead)
+            label = _format_item_label(item, max_len=min(200, label_budget))
+            formatted_labels.append(label)
+            text = raw_tpl.format(label=label).strip()
+        else:
+            header = tpl["batch_header"]
+            lines = [header]
+            per_item_char_budget = max(32, (eff_max_chars - len(header) - len(items) * 2) // len(items))
+            for item in items:
+                fid = str(item.get("id") or "").strip()
+                if not fid:
+                    raise ValueError("missing_followup_id")
+                fids.append(fid)
+                kind = str(item.get("trigger_kind") or "scheduled_recheck")
+                bkey = f"bullet_{kind}" if f"bullet_{kind}" in tpl else "bullet_scheduled_recheck"
+                raw_tpl = tpl[bkey]
+                overhead = len(raw_tpl.replace("{label}", ""))
+                label_budget = max(20, per_item_char_budget - overhead)
+                label = _format_item_label(item, max_len=min(140, label_budget))
+                formatted_labels.append(label)
+                lines.append(raw_tpl.format(label=label).strip())
+            text = "\n".join(lines)
+
+        if contains_secret(text):
+            raise ValueError("secret_detected")
+        non_empty_lines = [ln for ln in text.splitlines() if ln.strip()]
+        if len(non_empty_lines) > eff_max_lines:
+            raise ValueError(f"rendered message exceeds line budget ({len(non_empty_lines)} > {eff_max_lines})")
+        if len(text) > eff_max_chars:
+            raise ValueError(f"rendered message exceeds char budget ({len(text)} > {eff_max_chars})")
+        for label in formatted_labels:
+            if label not in text:
+                raise ValueError("rendered_item_missing_from_body")
+
+        summary = _clean_single_line(text, max_len=240)
+        return RenderedNotification(
+            text=text,
+            line_count=len(non_empty_lines),
+            char_count=len(text),
+            language=lang,
+            followup_ids=tuple(fids),
+            summary=summary,
+        )
+
+    def render_bounded(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        language: Optional[str] = None,
+        max_lines: Optional[int] = None,
+        max_chars: Optional[int] = None,
+    ) -> Tuple[Optional[RenderedNotification], Tuple[str, ...]]:
+        """Render the largest prefix of items that genuinely fits without silently dropping any item."""
+        if not items:
+            return None, ()
+        # Validate language & budgets and fail fast if ANY candidate contains secrets or invalid IDs.
+        self._resolve_lang(language)
+        eff_max_lines = self.max_lines if max_lines is None else int(max_lines)
+        eff_max_chars = self.max_chars if max_chars is None else int(max_chars)
+        if eff_max_lines < 1 or eff_max_chars < 40:
+            raise ValueError("invalid notification budget")
+
+        all_ids: list[str] = []
+        for item in items:
+            fid = str(item.get("id") or "").strip()
+            if not fid:
+                raise ValueError("missing_followup_id")
+            _format_item_label(item)
+            all_ids.append(fid)
+
+        for count in range(len(items), 0, -1):
+            try:
+                rendered = self.render(
+                    items[:count],
+                    language=language,
+                    max_lines=eff_max_lines,
+                    max_chars=eff_max_chars,
+                )
+                return rendered, tuple(all_ids[count:])
+            except ValueError as exc:
+                msg = str(exc)
+                if "secret_detected" in msg or "Unsupported notification language" in msg:
+                    raise
+                continue
+
+        return None, tuple(all_ids)
