@@ -1,5 +1,5 @@
 name: astakos-followup-bridge
-version: "0.1.0.dev1"
+version: "0.1.0.dev2"
 description: "Owner-authorized Astakos follow-ups in shadow mode."
 provides_commands:
   - bridge

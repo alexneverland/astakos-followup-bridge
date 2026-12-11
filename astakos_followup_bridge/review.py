@@ -21,6 +21,10 @@ HELD_REASONS = {
 }
 
 
+class ProviderInitError(RuntimeError):
+    """Host provider/runtime initialization exited or failed before inference."""
+
+
 def canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -323,6 +327,8 @@ class ReviewQueue:
                 raw_decisions = model(data)
             except TimeoutError:
                 result = "provider_timeout"
+            except ProviderInitError:
+                result = "provider_init_failure"
             except Exception:
                 result = "provider_failure"
             else:
