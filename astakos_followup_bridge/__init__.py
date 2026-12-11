@@ -1,6 +1,7 @@
 """Astakos Follow-up Bridge — Milestone M1 Core Package Exports."""
 
 from .authz_bridge import (
+    ALL_KNOWN_VISIBILITIES,
     APPLICABLE_CHANNELS,
     ASTAKOS_SUPPORTED_SCHEMA_VERSION,
     BRIDGE_VISIBILITIES,
@@ -9,9 +10,11 @@ from .authz_bridge import (
     AstakosReadOnlyError,
     AstakosSchemaVersionError,
     BridgeAccessContext,
+    CuratorLogPage,
     OwnerLinkPolicy,
     can_access_followup,
     can_bind_fact,
+    can_link_fact,
     canonical_profile_id,
     load_owner_links,
     normalize_visibility,
@@ -27,6 +30,7 @@ from .bridge_store import (
     TERMINAL_STATUSES,
     TRIGGER_KINDS,
     BridgeStore,
+    TimezoneDatabaseUnavailableError,
     compute_dedup_key,
     compute_delivery_idempotency_key,
     content_sha256,
@@ -45,6 +49,7 @@ from .secrets import (
 __version__ = "0.1.0.dev1"
 
 __all__ = [
+    "ALL_KNOWN_VISIBILITIES",
     "ALL_STATUSES",
     "APPLICABLE_CHANNELS",
     "ASTAKOS_SUPPORTED_SCHEMA_VERSION",
@@ -54,6 +59,7 @@ __all__ = [
     "BRIDGE_VISIBILITIES",
     "BridgeAccessContext",
     "BridgeStore",
+    "CuratorLogPage",
     "DELIVERY_ATTEMPT_STATUSES",
     "LINK_ROLES",
     "OPEN_STATUSES",
@@ -62,9 +68,11 @@ __all__ = [
     "SCHEMA_VERSION",
     "TERMINAL_STATUSES",
     "TRIGGER_KINDS",
+    "TimezoneDatabaseUnavailableError",
     "__version__",
     "can_access_followup",
     "can_bind_fact",
+    "can_link_fact",
     "canonical_profile_id",
     "compute_dedup_key",
     "compute_delivery_idempotency_key",

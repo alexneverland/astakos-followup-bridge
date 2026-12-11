@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,12 @@ import threading
 import time
 import unittest
 
-from astakos_followup_bridge.authz_bridge import BridgeAccessContext, canonical_profile_id
+from astakos_followup_bridge.authz_bridge import (
+    ASTAKOS_SUPPORTED_SCHEMA_VERSION,
+    AstakosReadOnlyClient,
+    BridgeAccessContext,
+    canonical_profile_id,
+)
 from astakos_followup_bridge.bridge_store import (
     BridgeStore,
     compute_delivery_idempotency_key,
@@ -22,13 +28,95 @@ from astakos_followup_bridge.bridge_store import (
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 
 
+def _create_astakos_db(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            f"""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta(key, value) VALUES ('schema_version', '{ASTAKOS_SUPPORTED_SCHEMA_VERSION}');
+            INSERT INTO schema_meta(key, value) VALUES ('mutation_seq', '1');
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL DEFAULT '',
+                owner_user_id TEXT NOT NULL DEFAULT '', visibility TEXT NOT NULL DEFAULT 'global',
+                scope TEXT NOT NULL DEFAULT 'global', session_id TEXT NOT NULL DEFAULT '',
+                applicable_channel TEXT, origin_channel TEXT NOT NULL DEFAULT '',
+                memory_type TEXT NOT NULL DEFAULT 'fact', slot_key TEXT NOT NULL DEFAULT '',
+                entity TEXT NOT NULL DEFAULT '', entity_id TEXT NOT NULL DEFAULT '',
+                attribute TEXT NOT NULL DEFAULT '', domain TEXT NOT NULL DEFAULT '',
+                structured_value_json TEXT NOT NULL DEFAULT '{{}}', content TEXT NOT NULL,
+                content_folded TEXT NOT NULL, provenance_source TEXT NOT NULL DEFAULT 'curator',
+                provenance_ref TEXT NOT NULL DEFAULT '', verification_state TEXT NOT NULL DEFAULT 'user_confirmed',
+                confidence REAL NOT NULL DEFAULT 0.9, importance REAL NOT NULL DEFAULT 0.7,
+                status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT,
+                superseded_by_ids_json TEXT NOT NULL DEFAULT '[]', merged_from_json TEXT NOT NULL DEFAULT '[]',
+                revision INTEGER NOT NULL DEFAULT 1, observed_at TEXT NOT NULL DEFAULT '',
+                valid_from TEXT NOT NULL, valid_until TEXT, relation_type TEXT NOT NULL DEFAULT '',
+                state_markers_json TEXT NOT NULL DEFAULT '[]', embedding BLOB,
+                embed_model TEXT NOT NULL DEFAULT '', recall_count INTEGER NOT NULL DEFAULT 0,
+                last_recalled_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE curator_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+                profile_id TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL, target_id TEXT, slot_key TEXT,
+                reason TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'curator'
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_astakos_fact(db_path: Path, profile_id: str, fact: dict) -> None:
+    ts = "2026-12-01T00:00:00+00:00"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO facts (
+                id, profile_id, owner_user_id, visibility, scope, session_id,
+                applicable_channel, origin_channel, memory_type, slot_key,
+                content, content_folded, status, revision, observed_at,
+                valid_from, valid_until, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'global', '', ?, ?, 'fact', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+            """,
+            (
+                fact["id"],
+                profile_id,
+                fact.get("owner_user_id", "owner_1"),
+                fact.get("visibility", "user_private"),
+                fact.get("applicable_channel"),
+                fact.get("origin_channel", "desktop"),
+                fact.get("slot_key", ""),
+                fact["content"],
+                fact["content"].lower(),
+                fact.get("status", "active"),
+                fact.get("revision", 1),
+                ts,
+                ts,
+                ts,
+                ts,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class BridgeConcurrencyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.db_path = self.root / "bridge.db"
+        self.astakos_db = self.root / "astakos_memory.db"
         self.profile_id = canonical_profile_id(self.root / "profile")
+        _create_astakos_db(self.astakos_db)
+        self.ro_client = AstakosReadOnlyClient(self.astakos_db)
+        self.addCleanup(self.ro_client.close)
         self.ctx = BridgeAccessContext(
             profile_id=self.profile_id,
             owner_user_id="owner_1",
@@ -43,11 +131,13 @@ class BridgeConcurrencyTests(unittest.TestCase):
             "owner_user_id": "owner_1",
             "visibility": "user_private",
             "applicable_channel": None,
+            "origin_channel": "desktop",
             "status": "active",
             "content": "Check pending vendor reply",
             "content_sha256": content_sha256("Check pending vendor reply"),
             "revision": 1,
         }
+        _seed_astakos_fact(self.astakos_db, self.profile_id, fact)
         res = store.create_followup(
             ctx=self.ctx,
             fact=fact,
@@ -61,10 +151,10 @@ class BridgeConcurrencyTests(unittest.TestCase):
         return res["id"]
 
     def test_two_thread_workers_race_to_claim_due_followup_across_rounds(self) -> None:
-        setup_store = BridgeStore(self.db_path)
+        setup_store = BridgeStore(self.db_path, astakos_client=self.ro_client)
         self.addCleanup(setup_store.close)
-        s1 = BridgeStore(self.db_path)
-        s2 = BridgeStore(self.db_path)
+        s1 = BridgeStore(self.db_path, astakos_client=self.ro_client)
+        s2 = BridgeStore(self.db_path, astakos_client=self.ro_client)
         self.addCleanup(s1.close)
         self.addCleanup(s2.close)
 
@@ -116,7 +206,7 @@ class BridgeConcurrencyTests(unittest.TestCase):
             )
 
     def test_two_independent_subprocesses_claim_next_due_mutually_exclusive(self) -> None:
-        setup_store = BridgeStore(self.db_path)
+        setup_store = BridgeStore(self.db_path, astakos_client=self.ro_client)
         fid = self._seed_due_followup(setup_store, fact_id="fact_proc_race")
         setup_store.close()
 
@@ -164,8 +254,8 @@ class BridgeConcurrencyTests(unittest.TestCase):
         self.assertEqual(winner["id"], fid)
 
     def test_expired_lease_reclaim_and_concurrent_dedup_and_delivery_attempt(self) -> None:
-        s1 = BridgeStore(self.db_path)
-        s2 = BridgeStore(self.db_path)
+        s1 = BridgeStore(self.db_path, astakos_client=self.ro_client)
+        s2 = BridgeStore(self.db_path, astakos_client=self.ro_client)
         self.addCleanup(s1.close)
         self.addCleanup(s2.close)
 
@@ -175,11 +265,13 @@ class BridgeConcurrencyTests(unittest.TestCase):
             "owner_user_id": "owner_1",
             "visibility": "user_private",
             "applicable_channel": None,
+            "origin_channel": "desktop",
             "status": "active",
             "content": "Concurrent create + attempt race",
             "content_sha256": content_sha256("Concurrent create + attempt race"),
             "revision": 1,
         }
+        _seed_astakos_fact(self.astakos_db, self.profile_id, fact)
 
         # Concurrent create_followup with same dedup_key
         barrier = threading.Barrier(2)
@@ -244,6 +336,7 @@ class BridgeConcurrencyTests(unittest.TestCase):
             out = st.claim_delivery_attempt(
                 fid,
                 ctx=self.ctx,
+                worker_id="wB",
                 idempotency_key=ikey,
                 bound_fact_id=fact["id"],
                 bound_revision=1,

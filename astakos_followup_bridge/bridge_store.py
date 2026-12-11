@@ -7,24 +7,28 @@ import hashlib
 import json
 from pathlib import Path
 import random
-import re
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .authz_bridge import (
     APPLICABLE_CHANNELS,
+    BRIDGE_VISIBILITIES,
+    AstakosReadOnlyClient,
     BridgeAccessContext,
+    _norm_channel,
+    _norm_fact_channel,
     can_access_followup,
     can_bind_fact,
+    can_link_fact,
     normalize_visibility,
 )
 from .secrets import contains_secret, payload_contains_secret
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 OPEN_STATUSES = frozenset(
     {"proposed", "active", "blocked", "needs_recheck", "needs_rebind_review", "uncertain_sent"}
@@ -40,7 +44,9 @@ LINK_ROLES = frozenset(
 )
 DELIVERY_ATTEMPT_STATUSES = frozenset({"claimed", "sent", "refused", "failed", "uncertain"})
 
-_IANA_FALLBACK_RE = re.compile(r"^(?:UTC|[A-Za-z_]+(?:/[A-Za-z0-9_+.-]+){1,2})$")
+
+class TimezoneDatabaseUnavailableError(ValueError):
+    """Raised when non-UTC timezone validation is requested without an available tzdb."""
 
 
 def _tzdb_available() -> bool:
@@ -53,8 +59,10 @@ def _tzdb_available() -> bool:
 
 
 def validate_timezone(tz_name: str) -> str:
-    """Validate an IANA timezone name (or 'UTC'), returning its canonical name."""
-    clean = str(tz_name or "").strip()
+    """Validate an IANA timezone name strictly against tzdb (fail closed if tzdb is missing)."""
+    if not isinstance(tz_name, str):
+        raise ValueError("timezone must be a string")
+    clean = tz_name.strip()
     if not clean:
         raise ValueError("timezone must be non-empty")
     if _tzdb_available():
@@ -62,9 +70,11 @@ def validate_timezone(tz_name: str) -> str:
             return ZoneInfo(clean).key
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError(f"Unknown IANA timezone: {clean!r}") from exc
-    if not _IANA_FALLBACK_RE.fullmatch(clean):
-        raise ValueError(f"Invalid IANA timezone: {clean!r}")
-    return clean
+    if clean == "UTC":
+        return "UTC"
+    raise TimezoneDatabaseUnavailableError(
+        f"Timezone database unavailable; cannot validate non-UTC timezone: {clean!r}"
+    )
 
 
 def utc_now(now: Optional[datetime] = None) -> str:
@@ -314,10 +324,47 @@ def _apply_migration_v1(conn: sqlite3.Connection, now_iso: str) -> None:
     )
     conn.execute(
         """
-        INSERT INTO cursor_meta(key, value, updated_at) VALUES ('schema_version', ?, ?)
+        INSERT INTO cursor_meta(key, value, updated_at) VALUES ('schema_version', '1', ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
         """,
-        (str(SCHEMA_VERSION), now_iso),
+        (now_iso,),
+    )
+
+
+def _apply_migration_v2(conn: sqlite3.Connection, now_iso: str) -> None:
+    """Upgrade Bridge schema v1 -> v2 with lease fencing and delivery attempt worker ownership."""
+    fu_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(followups)").fetchall()
+    }
+    if "lease_generation" not in fu_cols:
+        conn.execute(
+            "ALTER TABLE followups ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0"
+        )
+
+    dlv_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(delivery_attempts)").fetchall()
+    }
+    if "worker_id" not in dlv_cols:
+        conn.execute(
+            "ALTER TABLE delivery_attempts ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''"
+        )
+    if "lease_generation" not in dlv_cols:
+        conn.execute(
+            "ALTER TABLE delivery_attempts ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0"
+        )
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_delivery_attempts_worker "
+        "ON delivery_attempts(followup_id, status, worker_id, lease_generation)"
+    )
+    conn.execute(
+        """
+        INSERT INTO cursor_meta(key, value, updated_at) VALUES ('schema_version', '2', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (now_iso,),
     )
 
 
@@ -330,6 +377,7 @@ class BridgeStore:
         *,
         busy_timeout_ms: int = 15000,
         fault_hook: Optional[Callable[[str], None]] = None,
+        astakos_client: Optional[AstakosReadOnlyClient] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -337,6 +385,7 @@ class BridgeStore:
         self._lock = threading.RLock()
         self._closed = False
         self._fault_hook: Optional[Callable[[str], None]] = fault_hook
+        self._astakos_client: Optional[AstakosReadOnlyClient] = astakos_client
 
         self._conn = sqlite3.connect(
             str(self.db_path),
@@ -375,6 +424,12 @@ class BridgeStore:
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("BridgeStore is closed")
+
+    def _resolve_astakos_client(
+        self,
+        override: Optional[AstakosReadOnlyClient],
+    ) -> Optional[AstakosReadOnlyClient]:
+        return override if override is not None else self._astakos_client
 
     def _write_tx(
         self,
@@ -447,8 +502,10 @@ class BridgeStore:
             now_iso = utc_now()
             if current < 1:
                 _apply_migration_v1(conn, now_iso)
+            if current < 2:
+                _apply_migration_v2(conn, now_iso)
 
-        self._write_tx("migrate_v1", _migrate)
+        self._write_tx("migrate_schema", _migrate)
 
     def get_schema_version(self) -> int:
         self._ensure_open()
@@ -510,11 +567,96 @@ class BridgeStore:
         )
         return int(cur.lastrowid)
 
+    @staticmethod
+    def _verify_fact_optimistic_match(
+        fact: Mapping[str, Any],
+        *,
+        auth_id: str,
+        auth_profile_id: str,
+        auth_owner_user_id: str,
+        auth_status: str,
+        auth_vis: str,
+        auth_app_ch: Optional[str],
+        auth_origin_ch: str,
+        auth_slot_key: str,
+        auth_valid_until_utc: Optional[str],
+        auth_rev: int,
+        auth_content: str,
+        auth_sha: str,
+    ) -> Optional[str]:
+        """Reject any caller-supplied fact field diverging from the authoritative Astakos DB row."""
+        if "id" in fact and fact["id"] is not None:
+            if not isinstance(fact["id"], str) or fact["id"].strip() != auth_id:
+                return "primary_fact_id_mismatch"
+        if "profile_id" in fact and fact["profile_id"] is not None:
+            if not isinstance(fact["profile_id"], str) or fact["profile_id"] != auth_profile_id:
+                return "primary_fact_profile_mismatch"
+        if "owner_user_id" in fact and fact["owner_user_id"] is not None:
+            if not isinstance(fact["owner_user_id"], str) or fact["owner_user_id"] != auth_owner_user_id:
+                return "primary_fact_owner_mismatch"
+        if "status" in fact and fact["status"] is not None:
+            if not isinstance(fact["status"], str) or fact["status"].strip() != auth_status:
+                return "primary_fact_status_mismatch"
+        if "visibility" in fact or "scope" in fact:
+            if "visibility" in fact and fact["visibility"] is not None:
+                claimed_vis = normalize_visibility(fact["visibility"], fact.get("scope"))
+            elif "scope" in fact and fact["scope"] is not None:
+                claimed_vis = normalize_visibility(None, fact["scope"])
+            else:
+                claimed_vis = normalize_visibility(None, None)
+            if claimed_vis != auth_vis:
+                return "primary_fact_visibility_mismatch"
+        if "applicable_channel" in fact:
+            claimed_ch, ch_ok = _norm_fact_channel(fact["applicable_channel"])
+            if not ch_ok or claimed_ch != auth_app_ch:
+                return "primary_fact_applicable_channel_mismatch"
+        if "origin_channel" in fact:
+            raw_oc = fact["origin_channel"]
+            if raw_oc is not None and not isinstance(raw_oc, str):
+                return "primary_fact_origin_channel_mismatch"
+            if str(raw_oc or "").strip().lower() != auth_origin_ch:
+                return "primary_fact_origin_channel_mismatch"
+        if "slot_key" in fact:
+            raw_sk = fact["slot_key"]
+            if raw_sk is not None and not isinstance(raw_sk, str):
+                return "primary_fact_slot_key_mismatch"
+            if str(raw_sk or "").strip() != auth_slot_key:
+                return "primary_fact_slot_key_mismatch"
+        if "valid_until" in fact:
+            raw_vu = fact["valid_until"]
+            if raw_vu is None:
+                claimed_vu: Optional[str] = None
+            elif not isinstance(raw_vu, str):
+                return "primary_fact_valid_until_mismatch"
+            elif not raw_vu.strip():
+                claimed_vu = None
+            else:
+                try:
+                    claimed_vu = normalize_utc_iso(raw_vu, tz_name="UTC")
+                except (ValueError, TypeError):
+                    return "primary_fact_valid_until_mismatch"
+            if claimed_vu != auth_valid_until_utc:
+                return "primary_fact_valid_until_mismatch"
+        if "revision" in fact and fact["revision"] is not None:
+            if type(fact["revision"]) is not int or fact["revision"] != auth_rev:
+                return "primary_fact_revision_mismatch"
+        if "content" in fact and fact["content"] is not None:
+            if not isinstance(fact["content"], str) or fact["content"] != auth_content:
+                return "primary_fact_content_mismatch"
+        if "content_sha256" in fact and fact["content_sha256"] is not None:
+            if (
+                not isinstance(fact["content_sha256"], str)
+                or fact["content_sha256"].strip().lower() != auth_sha
+            ):
+                return "content_hash_mismatch"
+        return None
+
     def create_followup(
         self,
         *,
         ctx: BridgeAccessContext,
-        fact: Dict[str, Any],
+        fact: Optional[Mapping[str, Any]] = None,
+        fact_id: Optional[str] = None,
         title: str,
         trigger_kind: str,
         next_eval_at: str,
@@ -530,12 +672,40 @@ class BridgeStore:
         initial_status: Optional[str] = None,
         actor: str = "user_tool",
         source_channel: str = "",
+        astakos_client: Optional[AstakosReadOnlyClient] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """Create a fact-bound follow-up with strict authz, secret scrubbing, and open deduplication."""
-        ok, reason = can_bind_fact(ctx, fact, delivery_channel=delivery_channel)
-        if not ok:
-            return {"status": "rejected", "reason": reason}
+        """Create a fact-bound follow-up verified strictly against Astakos DB as single source of truth."""
+        if not ctx.profile_id:
+            return {"status": "rejected", "reason": "missing_profile_context"}
+        if not ctx.owner_user_id:
+            return {"status": "rejected", "reason": "missing_owner_identity"}
+        caller_ch = _norm_channel(ctx.verified_channel)
+        if caller_ch is None:
+            return {"status": "rejected", "reason": "missing_or_invalid_verified_channel"}
+        deliv_ch = _norm_channel(delivery_channel)
+        if deliv_ch is None:
+            return {"status": "rejected", "reason": "invalid_delivery_channel"}
+
+        verifier = self._resolve_astakos_client(astakos_client)
+        if verifier is None:
+            return {"status": "rejected", "reason": "astakos_verifier_required"}
+
+        if fact is not None and not isinstance(fact, Mapping):
+            return {"status": "rejected", "reason": "invalid_fact_payload"}
+        id_from_arg = str(fact_id or "").strip() if fact_id is None or isinstance(fact_id, str) else ""
+        if fact_id is not None and not isinstance(fact_id, str):
+            return {"status": "rejected", "reason": "missing_fact_id"}
+        id_from_dict = ""
+        if fact is not None and fact.get("id") is not None:
+            if not isinstance(fact.get("id"), str):
+                return {"status": "rejected", "reason": "missing_fact_id"}
+            id_from_dict = fact["id"].strip()
+        if id_from_arg and id_from_dict and id_from_arg != id_from_dict:
+            return {"status": "rejected", "reason": "primary_fact_id_mismatch"}
+        root_fact_id = id_from_arg or id_from_dict
+        if not root_fact_id:
+            return {"status": "rejected", "reason": "missing_fact_id"}
 
         clean_title = " ".join(str(title or "").split())
         if not clean_title or len(clean_title) > 300:
@@ -553,11 +723,75 @@ class BridgeStore:
         except (ValueError, TypeError):
             return {"status": "rejected", "reason": "invalid_schedule_or_condition"}
 
-        root_fact_id = str(fact.get("id") or "").strip()
-        if not root_fact_id:
+        verified_primary = verifier.get_authorized_fact(
+            root_fact_id,
+            ctx,
+            delivery_channel=deliv_ch,
+            now=now,
+        )
+        if verified_primary is None:
+            return {"status": "rejected", "reason": "primary_fact_unauthorized"}
+
+        ok, reason = can_bind_fact(ctx, verified_primary, delivery_channel=deliv_ch)
+        if not ok:
+            return {"status": "rejected", "reason": reason}
+
+        auth_id = str(verified_primary.get("id") or "").strip()
+        raw_content = verified_primary.get("content")
+        if not auth_id:
             return {"status": "rejected", "reason": "missing_fact_id"}
-        fact_content = str(fact.get("content") or "")
-        slot_key = str(fact.get("slot_key") or "").strip()
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            return {"status": "rejected", "reason": "missing_fact_content"}
+        auth_content = raw_content
+        auth_rev = verified_primary.get("revision")
+        if type(auth_rev) is not int or auth_rev < 1:
+            return {"status": "rejected", "reason": "invalid_fact_revision"}
+        auth_sha = content_sha256(auth_content)
+        if str(verified_primary.get("content_sha256") or "") != auth_sha:
+            return {"status": "rejected", "reason": "content_hash_mismatch"}
+
+        auth_vis = normalize_visibility(verified_primary.get("visibility"), verified_primary.get("scope"))
+        if auth_vis not in BRIDGE_VISIBILITIES:
+            return {"status": "rejected", "reason": "unknown_visibility"}
+        auth_app_ch, auth_app_ch_ok = _norm_fact_channel(verified_primary.get("applicable_channel"))
+        if not auth_app_ch_ok:
+            return {"status": "rejected", "reason": "invalid_fact_applicable_channel"}
+        auth_slot_key = str(verified_primary.get("slot_key") or "").strip()
+        auth_origin_ch = str(verified_primary.get("origin_channel") or "").strip().lower()
+        raw_auth_vu = verified_primary.get("valid_until")
+        try:
+            auth_valid_until_utc = normalize_utc_iso(str(raw_auth_vu), tz_name="UTC") if raw_auth_vu else None
+        except (ValueError, TypeError):
+            return {"status": "rejected", "reason": "invalid_fact_valid_until"}
+
+        if fact is not None:
+            mismatch = self._verify_fact_optimistic_match(
+                fact,
+                auth_id=auth_id,
+                auth_profile_id=str(verified_primary.get("profile_id") or ""),
+                auth_owner_user_id=str(verified_primary.get("owner_user_id") or ""),
+                auth_status=str(verified_primary.get("status") or ""),
+                auth_vis=auth_vis,
+                auth_app_ch=auth_app_ch,
+                auth_origin_ch=auth_origin_ch,
+                auth_slot_key=auth_slot_key,
+                auth_valid_until_utc=auth_valid_until_utc,
+                auth_rev=auth_rev,
+                auth_content=auth_content,
+                auth_sha=auth_sha,
+            )
+            if mismatch is not None:
+                return {"status": "rejected", "reason": mismatch}
+
+        root_fact_id = auth_id
+        fact_rev = auth_rev
+        slot_key = auth_slot_key
+        vis = auth_vis
+        app_ch = auth_app_ch
+        origin_ch = auth_origin_ch
+        fact_sha = auth_sha
+        valid_until_utc = auth_valid_until_utc
+        event_source_ch = (source_channel or caller_ch or auth_origin_ch).strip().lower()
 
         eff_dedup = (
             str(dedup_key).strip()
@@ -569,24 +803,31 @@ class BridgeStore:
                 window_key=window_key,
             )
         )
+        clean_dep_fact_id = str(dependency_fact_id or "").strip() or None
         if (
             contains_secret(clean_title)
-            or contains_secret(fact_content)
+            or contains_secret(auth_content)
             or contains_secret(eff_dedup)
             or contains_secret(slot_key)
+            or (clean_dep_fact_id and contains_secret(clean_dep_fact_id))
             or payload_contains_secret(cond_obj)
         ):
             return {"status": "rejected", "reason": "secret_detected"}
 
-        vis = normalize_visibility(fact.get("visibility"), fact.get("scope"))
-        raw_app_ch = fact.get("applicable_channel")
-        app_ch = str(raw_app_ch).strip().lower() if raw_app_ch is not None and str(raw_app_ch).strip() else None
-        deliv_ch = delivery_channel.strip().lower()
-        origin_ch = (source_channel or fact.get("origin_channel") or ctx.origin_channel or "").strip().lower()
-        fact_rev = int(fact.get("revision") or 1)
-        fact_sha = str(fact.get("content_sha256") or content_sha256(fact_content))
-        raw_valid_until = fact.get("valid_until")
-        valid_until_utc = normalize_utc_iso(str(raw_valid_until), tz_name="UTC") if raw_valid_until else None
+        dep_fact_rev: Optional[int] = None
+        if clean_dep_fact_id is not None:
+            dep_fact = verifier.get_authorized_fact(
+                clean_dep_fact_id,
+                ctx,
+                delivery_channel=deliv_ch,
+                now=now,
+            )
+            if dep_fact is None:
+                return {"status": "rejected", "reason": "dependency_fact_unauthorized"}
+            dep_bind_ok, dep_bind_reason = can_bind_fact(ctx, dep_fact, delivery_channel=deliv_ch)
+            if not dep_bind_ok:
+                return {"status": "rejected", "reason": f"dependency_{dep_bind_reason}"}
+            dep_fact_rev = int(dep_fact.get("revision") or 1)
 
         if initial_status is not None and initial_status not in {"proposed", "active", "blocked"}:
             return {"status": "rejected", "reason": "invalid_initial_status"}
@@ -609,7 +850,7 @@ class BridgeStore:
                     return {"status": "rejected", "reason": f"dependency_{dep_reason}"}
                 if dep["status"] in OPEN_STATUSES and initial_status is None:
                     eff_status = "blocked"
-            elif dependency_fact_id and initial_status is None:
+            elif clean_dep_fact_id and initial_status is None:
                 eff_status = "blocked"
 
             open_placeholders = _open_status_sql_list()
@@ -662,7 +903,7 @@ class BridgeStore:
                         trigger_kind,
                         json.dumps(cond_obj, ensure_ascii=False),
                         dependency_followup_id,
-                        dependency_fact_id,
+                        clean_dep_fact_id,
                         clean_tz,
                         next_eval_utc,
                         deadline_utc,
@@ -694,20 +935,20 @@ class BridgeStore:
                 """,
                 (fid, root_fact_id, fact_rev, now_iso),
             )
-            if dependency_fact_id:
+            if clean_dep_fact_id:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO followup_fact_links (followup_id, fact_id, role, fact_revision, linked_at_utc)
-                    VALUES (?, ?, 'dependency', 1, ?)
+                    VALUES (?, ?, 'dependency', ?, ?)
                     """,
-                    (fid, dependency_fact_id, now_iso),
+                    (fid, clean_dep_fact_id, int(dep_fact_rev or 1), now_iso),
                 )
             self._append_event(
                 conn,
                 followup_id=fid,
                 event_type="CREATED",
                 actor=actor,
-                source_channel=origin_ch,
+                source_channel=event_source_ch,
                 old_status=None,
                 new_status=eff_status,
                 detail={"root_fact_id": root_fact_id, "revision": fact_rev, "trigger_kind": trigger_kind},
@@ -753,8 +994,15 @@ class BridgeStore:
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         self._ensure_open()
-        if not ctx.profile_id or not ctx.owner_user_id:
+        caller_ch = _norm_channel(ctx.verified_channel)
+        if not ctx.profile_id or not ctx.owner_user_id or caller_ch is None:
             return []
+        req_ch: Optional[str] = None
+        if channel is not None:
+            req_ch = _norm_channel(channel)
+            if req_ch is None:
+                return []
+
         where = ["profile_id = ?", "owner_user_id = ?"]
         params: List[Any] = [ctx.profile_id, ctx.owner_user_id]
         if statuses:
@@ -768,12 +1016,11 @@ class BridgeStore:
             where.append("bound_fact_id = ?")
             params.append(bound_fact_id)
 
-        eff_ch = (channel or ctx.verified_channel or "").strip().lower()
-        if eff_ch in APPLICABLE_CHANNELS:
-            where.append("(applicable_channel IS NULL OR applicable_channel = ?)")
-            params.append(eff_ch)
-        else:
+        if req_ch is not None and req_ch != caller_ch:
             where.append("applicable_channel IS NULL")
+        else:
+            where.append("(applicable_channel IS NULL OR applicable_channel = ?)")
+            params.append(caller_ch)
 
         safe_limit = max(1, min(500, int(limit)))
         with self._lock:
@@ -794,32 +1041,63 @@ class BridgeStore:
         fact_id: str,
         *,
         role: str,
-        fact_revision: int = 1,
+        fact_revision: Optional[int] = None,
         ctx: BridgeAccessContext,
+        astakos_client: Optional[AstakosReadOnlyClient] = None,
         channel: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         if role not in LINK_ROLES:
             return {"status": "rejected", "reason": "invalid_link_role"}
-        if not fact_id or contains_secret(fact_id):
+        clean_fact_id = str(fact_id or "").strip()
+        if not clean_fact_id or contains_secret(clean_fact_id):
             return {"status": "rejected", "reason": "invalid_fact_id"}
+        if fact_revision is not None and (type(fact_revision) is not int or fact_revision < 1):
+            return {"status": "rejected", "reason": "invalid_fact_revision"}
+        verifier = self._resolve_astakos_client(astakos_client)
+        if verifier is None:
+            return {"status": "rejected", "reason": "astakos_verifier_required"}
         now_iso = utc_now(now)
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             row = conn.execute("SELECT * FROM followups WHERE id = ?", (followup_id,)).fetchone()
             if row is None:
                 return {"status": "rejected", "reason": "not_found"}
-            ok, reason = can_access_followup(ctx, dict(row), channel=channel)
+            fu = dict(row)
+            ok, reason = can_access_followup(ctx, fu, channel=channel)
             if not ok:
                 return {"status": "rejected", "reason": reason}
+
+            fact_snap = verifier.get_fact_lineage_snapshot(
+                clean_fact_id,
+                ctx,
+                delivery_channel=fu["delivery_channel"],
+            )
+            if fact_snap is None:
+                return {"status": "rejected", "reason": "fact_not_found_or_unauthorized"}
+
+            link_ok, link_reason = can_link_fact(ctx, fact_snap, followup=fu, role=role)
+            if not link_ok:
+                return {"status": "rejected", "reason": link_reason}
+
+            auth_rev = int(fact_snap["revision"])
+            if fact_revision is not None and auth_rev != fact_revision:
+                return {"status": "rejected", "reason": "fact_revision_mismatch"}
+
             conn.execute(
                 """
                 INSERT OR IGNORE INTO followup_fact_links (followup_id, fact_id, role, fact_revision, linked_at_utc)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (followup_id, fact_id, role, int(fact_revision), now_iso),
+                (followup_id, clean_fact_id, role, auth_rev, now_iso),
             )
-            return {"status": "linked", "followup_id": followup_id, "fact_id": fact_id, "role": role}
+            return {
+                "status": "linked",
+                "followup_id": followup_id,
+                "fact_id": clean_fact_id,
+                "role": role,
+                "fact_revision": auth_rev,
+            }
 
         return self._write_tx("add_fact_link", _tx)
 
@@ -905,10 +1183,15 @@ class BridgeStore:
             old_status = cur["status"]
             if old_status == new_status:
                 return {"status": "unchanged", "id": followup_id, "followup_status": old_status}
+            if old_status in TERMINAL_STATUSES:
+                return {"status": "rejected", "reason": f"terminal_status_immutable:{old_status}"}
+            if old_status == "uncertain_sent" and new_status not in (TERMINAL_STATUSES | {"needs_rebind_review"}):
+                return {"status": "rejected", "reason": "uncertain_sent_requires_manual_resolution"}
 
             clear_lease = new_status in TERMINAL_STATUSES
             lease_owner = None if clear_lease else cur["lease_owner"]
             lease_until = None if clear_lease else cur["lease_until_utc"]
+            next_gen = int(cur.get("lease_generation") or 0) + (1 if clear_lease else 0)
             eff_close_reason = clean_reason if new_status in TERMINAL_STATUSES else cur["close_reason"]
             eff_closed_ch = closed_ch if new_status in TERMINAL_STATUSES else cur["closed_from_channel"]
 
@@ -916,7 +1199,7 @@ class BridgeStore:
                 """
                 UPDATE followups
                 SET status = ?, close_reason = ?, closed_from_channel = ?,
-                    lease_owner = ?, lease_until_utc = ?, updated_at_utc = ?
+                    lease_owner = ?, lease_until_utc = ?, lease_generation = ?, updated_at_utc = ?
                 WHERE id = ?
                 """,
                 (
@@ -925,6 +1208,7 @@ class BridgeStore:
                     eff_closed_ch,
                     lease_owner,
                     lease_until,
+                    next_gen,
                     now_iso,
                     followup_id,
                 ),
@@ -952,6 +1236,72 @@ class BridgeStore:
             }
 
         return self._write_tx("transition_status", _tx)
+
+    def _quarantine_orphaned_claimed_attempts_tx(
+        self,
+        conn: sqlite3.Connection,
+        fu: Dict[str, Any],
+        now_iso: str,
+        *,
+        actor: str,
+        source_channel: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically quarantine expired orphaned 'claimed' attempts to uncertain/uncertain_sent."""
+        orphaned = conn.execute(
+            """
+            SELECT attempt_id, worker_id, lease_generation, target_channel
+            FROM delivery_attempts
+            WHERE followup_id = ? AND status = 'claimed'
+            ORDER BY created_at_utc ASC, attempt_id ASC
+            """,
+            (fu["id"],),
+        ).fetchall()
+        if not orphaned:
+            return None
+
+        attempt_ids = [str(row["attempt_id"]) for row in orphaned]
+        conn.execute(
+            """
+            UPDATE delivery_attempts
+            SET status = 'uncertain', error_code = 'lease_expired_uncertain', finished_at_utc = ?
+            WHERE followup_id = ? AND status = 'claimed'
+            """,
+            (now_iso, fu["id"]),
+        )
+        old_status = str(fu["status"])
+        new_status = old_status if old_status in TERMINAL_STATUSES else "uncertain_sent"
+        conn.execute(
+            """
+            UPDATE followups
+            SET status = ?, lease_owner = NULL, lease_until_utc = NULL,
+                lease_generation = lease_generation + 1, updated_at_utc = ?
+            WHERE id = ?
+            """,
+            (new_status, now_iso, fu["id"]),
+        )
+        prev_worker = str(fu.get("lease_owner") or orphaned[0]["worker_id"] or "").strip()
+        src_ch = (source_channel or str(orphaned[0]["target_channel"] or "")).strip().lower()
+        self._append_event(
+            conn,
+            followup_id=fu["id"],
+            event_type="SEND_UNCERTAIN",
+            actor=actor,
+            source_channel=src_ch,
+            old_status=old_status,
+            new_status=new_status,
+            detail={
+                "reason": "lease_expired_with_claimed_attempt",
+                "attempt_ids": attempt_ids,
+                "previous_worker_id": prev_worker,
+                "previous_lease_generation": int(fu.get("lease_generation") or 0),
+            },
+            ts_utc=now_iso,
+        )
+        return {
+            "attempt_id": attempt_ids[0],
+            "attempt_ids": attempt_ids,
+            "followup_status": new_status,
+        }
 
     def claim_due_followup(
         self,
@@ -988,11 +1338,29 @@ class BridgeStore:
                 return {"status": "not_claimed", "reason": f"not_active:{d['status']}"}
             if d["next_eval_at_utc"] > now_iso:
                 return {"status": "not_claimed", "reason": "not_due"}
+            if d["lease_until_utc"] is not None and d["lease_until_utc"] > now_iso:
+                return {"status": "not_claimed", "reason": "already_leased"}
 
+            quarantined = self._quarantine_orphaned_claimed_attempts_tx(
+                conn,
+                d,
+                now_iso,
+                actor=clean_worker,
+                source_channel=channel or ctx.verified_channel or "",
+            )
+            if quarantined is not None:
+                return {
+                    "status": "not_claimed",
+                    "reason": "orphaned_attempt_marked_uncertain",
+                    "attempt_id": quarantined["attempt_id"],
+                    "followup_status": quarantined["followup_status"],
+                }
+
+            new_gen = int(d.get("lease_generation") or 0) + 1
             cur = conn.execute(
                 """
                 UPDATE followups
-                SET lease_owner = ?, lease_until_utc = ?, updated_at_utc = ?
+                SET lease_owner = ?, lease_until_utc = ?, lease_generation = lease_generation + 1, updated_at_utc = ?
                 WHERE id = ?
                   AND status = 'active'
                   AND next_eval_at_utc <= ?
@@ -1011,13 +1379,18 @@ class BridgeStore:
                 source_channel=(channel or ctx.verified_channel or "").strip().lower(),
                 old_status="active",
                 new_status="active",
-                detail={"worker_id": clean_worker, "lease_until_utc": lease_until_iso},
+                detail={
+                    "worker_id": clean_worker,
+                    "lease_generation": new_gen,
+                    "lease_until_utc": lease_until_iso,
+                },
                 ts_utc=now_iso,
             )
             return {
                 "status": "claimed",
                 "id": followup_id,
                 "worker_id": clean_worker,
+                "lease_generation": new_gen,
                 "lease_until_utc": lease_until_iso,
             }
 
@@ -1038,6 +1411,14 @@ class BridgeStore:
             return {"status": "not_claimed", "reason": "invalid_worker_id"}
         if not ctx.profile_id or not ctx.owner_user_id:
             return {"status": "not_claimed", "reason": "missing_owner_identity"}
+        caller_ch = _norm_channel(ctx.verified_channel)
+        if caller_ch is None:
+            return {"status": "not_claimed", "reason": "missing_or_invalid_verified_channel"}
+        req_deliv: Optional[str] = None
+        if delivery_channel is not None:
+            req_deliv = _norm_channel(delivery_channel)
+            if req_deliv is None:
+                return {"status": "not_claimed", "reason": "invalid_delivery_channel"}
         if type(lease_seconds) is not int or lease_seconds < 1 or lease_seconds > 3600:
             return {"status": "not_claimed", "reason": "invalid_lease_seconds"}
 
@@ -1046,15 +1427,19 @@ class BridgeStore:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
         now_iso = now_dt.astimezone(timezone.utc).isoformat()
         lease_until_iso = (now_dt.astimezone(timezone.utc) + timedelta(seconds=lease_seconds)).isoformat()
-        eff_ch = (delivery_channel or ctx.verified_channel or "").strip().lower()
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
-            if eff_ch in APPLICABLE_CHANNELS:
-                ch_sql = "(applicable_channel IS NULL OR applicable_channel = ?)"
-                ch_args: Tuple[Any, ...] = (eff_ch,)
-            else:
+            extra_sql = ""
+            ch_args: List[Any] = []
+            if req_deliv is not None and req_deliv != caller_ch:
                 ch_sql = "applicable_channel IS NULL"
-                ch_args = ()
+            else:
+                ch_sql = "(applicable_channel IS NULL OR applicable_channel = ?)"
+                ch_args.append(caller_ch)
+            if req_deliv is not None:
+                extra_sql = " AND delivery_channel = ?"
+                ch_args.append(req_deliv)
+
             rows = conn.execute(
                 f"""
                 SELECT * FROM followups
@@ -1063,20 +1448,30 @@ class BridgeStore:
                   AND status = 'active'
                   AND next_eval_at_utc <= ?
                   AND (lease_until_utc IS NULL OR lease_until_utc <= ?)
-                  AND {ch_sql}
+                  AND {ch_sql}{extra_sql}
                 ORDER BY next_eval_at_utc ASC, created_at_utc ASC, id ASC
-                LIMIT 10
+                LIMIT 50
                 """,
                 (ctx.profile_id, ctx.owner_user_id, now_iso, now_iso, *ch_args),
             ).fetchall()
             for r in rows:
                 d = dict(r)
-                if not can_access_followup(ctx, d, channel=delivery_channel)[0]:
+                if not can_access_followup(ctx, d, channel=req_deliv)[0]:
                     continue
+                quarantined = self._quarantine_orphaned_claimed_attempts_tx(
+                    conn,
+                    d,
+                    now_iso,
+                    actor=clean_worker,
+                    source_channel=caller_ch,
+                )
+                if quarantined is not None:
+                    continue
+                new_gen = int(d.get("lease_generation") or 0) + 1
                 cur = conn.execute(
                     """
                     UPDATE followups
-                    SET lease_owner = ?, lease_until_utc = ?, updated_at_utc = ?
+                    SET lease_owner = ?, lease_until_utc = ?, lease_generation = lease_generation + 1, updated_at_utc = ?
                     WHERE id = ?
                       AND status = 'active'
                       AND next_eval_at_utc <= ?
@@ -1090,16 +1485,21 @@ class BridgeStore:
                         followup_id=d["id"],
                         event_type="CLAIMED",
                         actor=clean_worker,
-                        source_channel=eff_ch,
+                        source_channel=caller_ch,
                         old_status="active",
                         new_status="active",
-                        detail={"worker_id": clean_worker, "lease_until_utc": lease_until_iso},
+                        detail={
+                            "worker_id": clean_worker,
+                            "lease_generation": new_gen,
+                            "lease_until_utc": lease_until_iso,
+                        },
                         ts_utc=now_iso,
                     )
                     return {
                         "status": "claimed",
                         "id": d["id"],
                         "worker_id": clean_worker,
+                        "lease_generation": new_gen,
                         "lease_until_utc": lease_until_iso,
                     }
             return {"status": "none_due"}
@@ -1112,12 +1512,15 @@ class BridgeStore:
         *,
         ctx: BridgeAccessContext,
         worker_id: str,
+        lease_generation: Optional[int] = None,
         channel: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         clean_worker = str(worker_id or "").strip()
         if not clean_worker:
             return {"status": "rejected", "reason": "invalid_worker_id"}
+        if lease_generation is not None and (type(lease_generation) is not int or lease_generation < 1):
+            return {"status": "rejected", "reason": "invalid_lease_generation"}
         now_iso = utc_now(now)
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -1128,13 +1531,30 @@ class BridgeStore:
             ok, auth_err = can_access_followup(ctx, d, channel=channel)
             if not ok:
                 return {"status": "rejected", "reason": auth_err}
+            if d["lease_owner"] != clean_worker:
+                return {"status": "rejected", "reason": "not_lease_owner"}
+            if lease_generation is not None and int(d.get("lease_generation") or 0) != lease_generation:
+                return {"status": "rejected", "reason": "stale_lease_generation"}
+            if not d["lease_until_utc"] or d["lease_until_utc"] <= now_iso:
+                return {"status": "rejected", "reason": "lease_expired"}
+            in_flight = conn.execute(
+                "SELECT attempt_id FROM delivery_attempts WHERE followup_id = ? AND status = 'claimed' LIMIT 1",
+                (followup_id,),
+            ).fetchone()
+            if in_flight is not None:
+                return {
+                    "status": "rejected",
+                    "reason": "delivery_attempt_in_flight",
+                    "existing_attempt_id": in_flight["attempt_id"],
+                }
             cur = conn.execute(
                 """
                 UPDATE followups
-                SET lease_owner = NULL, lease_until_utc = NULL, updated_at_utc = ?
-                WHERE id = ? AND lease_owner = ?
+                SET lease_owner = NULL, lease_until_utc = NULL,
+                    lease_generation = lease_generation + 1, updated_at_utc = ?
+                WHERE id = ? AND lease_owner = ? AND lease_generation = ?
                 """,
-                (now_iso, followup_id, clean_worker),
+                (now_iso, followup_id, clean_worker, int(d.get("lease_generation") or 0)),
             )
             if cur.rowcount != 1:
                 return {"status": "rejected", "reason": "not_lease_owner"}
@@ -1146,15 +1566,49 @@ class BridgeStore:
         now_iso = utc_now(now)
 
         def _tx(conn: sqlite3.Connection) -> int:
-            cur = conn.execute(
+            expired_rows = conn.execute(
                 """
-                UPDATE followups
-                SET lease_owner = NULL, lease_until_utc = NULL, updated_at_utc = ?
+                SELECT * FROM followups
                 WHERE lease_until_utc IS NOT NULL AND lease_until_utc <= ?
+                ORDER BY lease_until_utc ASC, id ASC
                 """,
-                (now_iso, now_iso),
-            )
-            return int(cur.rowcount or 0)
+                (now_iso,),
+            ).fetchall()
+            reclaimed_count = 0
+            for row in expired_rows:
+                fu = dict(row)
+                quarantined = self._quarantine_orphaned_claimed_attempts_tx(
+                    conn,
+                    fu,
+                    now_iso,
+                    actor="lease_reclaimer",
+                )
+                if quarantined is None:
+                    conn.execute(
+                        """
+                        UPDATE followups
+                        SET lease_owner = NULL, lease_until_utc = NULL,
+                            lease_generation = lease_generation + 1, updated_at_utc = ?
+                        WHERE id = ?
+                        """,
+                        (now_iso, fu["id"]),
+                    )
+                    self._append_event(
+                        conn,
+                        followup_id=fu["id"],
+                        event_type="LEASE_EXPIRED_RECLAIMED",
+                        actor="lease_reclaimer",
+                        source_channel="",
+                        old_status=fu["status"],
+                        new_status=fu["status"],
+                        detail={
+                            "previous_worker_id": fu["lease_owner"],
+                            "previous_lease_generation": int(fu.get("lease_generation") or 0),
+                        },
+                        ts_utc=now_iso,
+                    )
+                reclaimed_count += 1
+            return reclaimed_count
 
         return int(self._write_tx("reclaim_expired_leases", _tx))
 
@@ -1163,16 +1617,30 @@ class BridgeStore:
         followup_id: str,
         *,
         ctx: BridgeAccessContext,
+        worker_id: str,
         idempotency_key: str,
         bound_fact_id: str,
         bound_revision: int,
         target_channel: str,
+        lease_generation: Optional[int] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """Claim a unique delivery attempt BEFORE any external transport call."""
-        clean_key = str(idempotency_key or "").strip()
+        """Atomically enforce delivery lifecycle invariants and claim a unique delivery attempt."""
+        clean_worker = str(worker_id or "").strip() if isinstance(worker_id, str) else ""
+        clean_key = str(idempotency_key or "").strip() if isinstance(idempotency_key, str) else ""
         clean_ch = str(target_channel or "").strip().lower()
-        if not clean_key or contains_secret(clean_key) or clean_ch not in APPLICABLE_CHANNELS:
+        clean_fact_id = str(bound_fact_id or "").strip()
+        if (
+            not clean_worker
+            or contains_secret(clean_worker)
+            or not clean_key
+            or contains_secret(clean_key)
+            or clean_ch not in APPLICABLE_CHANNELS
+            or not clean_fact_id
+            or type(bound_revision) is not int
+            or bound_revision < 1
+            or (lease_generation is not None and (type(lease_generation) is not int or lease_generation < 1))
+        ):
             return {"status": "rejected", "reason": "invalid_delivery_attempt_args"}
         now_iso = utc_now(now)
         attempt_id = uuid4().hex
@@ -1185,39 +1653,102 @@ class BridgeStore:
             ok, auth_err = can_access_followup(ctx, d, channel=clean_ch)
             if not ok:
                 return {"status": "rejected", "reason": auth_err}
+
             existing = conn.execute(
-                "SELECT attempt_id, status, message_id FROM delivery_attempts WHERE idempotency_key = ?",
+                "SELECT attempt_id, followup_id, status, message_id FROM delivery_attempts WHERE idempotency_key = ?",
                 (clean_key,),
             ).fetchone()
             if existing is not None:
+                if existing["followup_id"] != followup_id:
+                    return {"status": "rejected", "reason": "idempotency_key_conflict"}
                 return {
                     "status": "duplicate_attempt",
                     "existing_attempt_id": existing["attempt_id"],
                     "existing_status": existing["status"],
                     "message_id": existing["message_id"],
                 }
+
+            if d["status"] != "active":
+                return {"status": "rejected", "reason": f"followup_not_deliverable:{d['status']}"}
+            if int(d["sends_count"]) >= int(d["max_sends"]):
+                return {"status": "rejected", "reason": "max_sends_reached"}
+            if clean_ch != d["delivery_channel"]:
+                return {"status": "rejected", "reason": "target_channel_mismatch"}
+            if clean_fact_id != d["bound_fact_id"]:
+                return {"status": "rejected", "reason": "bound_fact_id_mismatch"}
+            if bound_revision != int(d["bound_revision"]):
+                return {"status": "rejected", "reason": "bound_revision_mismatch"}
+            if d["lease_owner"] != clean_worker:
+                return {"status": "rejected", "reason": "lease_not_held"}
+            if not d["lease_until_utc"] or d["lease_until_utc"] <= now_iso:
+                return {"status": "rejected", "reason": "lease_expired"}
+            cur_gen = int(d.get("lease_generation") or 0)
+            if lease_generation is not None and cur_gen != lease_generation:
+                return {"status": "rejected", "reason": "stale_lease_generation"}
+
+            in_flight = conn.execute(
+                "SELECT attempt_id FROM delivery_attempts WHERE followup_id = ? AND status = 'claimed' LIMIT 1",
+                (followup_id,),
+            ).fetchone()
+            if in_flight is not None:
+                return {
+                    "status": "rejected",
+                    "reason": "delivery_attempt_in_flight",
+                    "existing_attempt_id": in_flight["attempt_id"],
+                }
+
+            uncertain_att = conn.execute(
+                "SELECT attempt_id FROM delivery_attempts WHERE followup_id = ? AND status = 'uncertain' LIMIT 1",
+                (followup_id,),
+            ).fetchone()
+            if uncertain_att is not None:
+                return {
+                    "status": "rejected",
+                    "reason": "uncertain_delivery_exists",
+                    "existing_attempt_id": uncertain_att["attempt_id"],
+                }
+
             try:
                 conn.execute(
                     """
                     INSERT INTO delivery_attempts (
                         attempt_id, followup_id, idempotency_key, bound_fact_id,
-                        bound_revision, target_channel, status, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?)
+                        bound_revision, target_channel, worker_id, lease_generation,
+                        status, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?)
                     """,
-                    (attempt_id, followup_id, clean_key, bound_fact_id, int(bound_revision), clean_ch, now_iso),
+                    (
+                        attempt_id,
+                        followup_id,
+                        clean_key,
+                        clean_fact_id,
+                        bound_revision,
+                        clean_ch,
+                        clean_worker,
+                        cur_gen,
+                        now_iso,
+                    ),
                 )
             except sqlite3.IntegrityError:
                 dup = conn.execute(
-                    "SELECT attempt_id, status, message_id FROM delivery_attempts WHERE idempotency_key = ?",
+                    "SELECT attempt_id, followup_id, status, message_id FROM delivery_attempts WHERE idempotency_key = ?",
                     (clean_key,),
                 ).fetchone()
+                if dup is not None and dup["followup_id"] != followup_id:
+                    return {"status": "rejected", "reason": "idempotency_key_conflict"}
                 return {
                     "status": "duplicate_attempt",
                     "existing_attempt_id": dup["attempt_id"] if dup else None,
                     "existing_status": dup["status"] if dup else None,
                     "message_id": dup["message_id"] if dup else None,
                 }
-            return {"status": "claimed", "attempt_id": attempt_id, "followup_id": followup_id}
+            return {
+                "status": "claimed",
+                "attempt_id": attempt_id,
+                "followup_id": followup_id,
+                "worker_id": clean_worker,
+                "lease_generation": cur_gen,
+            }
 
         return self._write_tx("claim_delivery_attempt", _tx)
 
@@ -1227,15 +1758,26 @@ class BridgeStore:
         *,
         status: str,
         ctx: BridgeAccessContext,
+        worker_id: str,
+        lease_generation: Optional[int] = None,
         message_id: Optional[str] = None,
         error_code: Optional[str] = None,
         summary: str = "",
         actor: str = "delivery",
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """Atomically record delivery receipt/outcome and update follow-up state."""
+        """Atomically record delivery receipt/outcome with mandatory worker ownership and lease fencing."""
         if status not in {"sent", "refused", "failed", "uncertain"}:
             return {"status": "rejected", "reason": "invalid_delivery_status"}
+        if worker_id is None:
+            return {"status": "rejected", "reason": "missing_worker_id"}
+        if not isinstance(worker_id, str):
+            return {"status": "rejected", "reason": "invalid_worker_id"}
+        clean_worker = worker_id.strip()
+        if not clean_worker or contains_secret(clean_worker):
+            return {"status": "rejected", "reason": "invalid_worker_id"}
+        if lease_generation is not None and (type(lease_generation) is not int or lease_generation < 1):
+            return {"status": "rejected", "reason": "invalid_lease_generation"}
         clean_msg_id = str(message_id or "").strip() or None
         if status == "sent" and not clean_msg_id:
             return {"status": "rejected", "reason": "sent_requires_message_id"}
@@ -1262,11 +1804,48 @@ class BridgeStore:
             ok, auth_err = can_access_followup(ctx, fu, channel=att["target_channel"])
             if not ok:
                 return {"status": "rejected", "reason": auth_err}
+            att_worker = str(att["worker_id"] or "").strip()
+            if not att_worker or att_worker != clean_worker:
+                return {"status": "rejected", "reason": "attempt_worker_mismatch"}
+
             if att["status"] != "claimed":
                 return {
                     "status": "already_finalized",
                     "attempt_id": attempt_id,
                     "attempt_status": att["status"],
+                }
+
+            att_gen = int(att["lease_generation"] or 0)
+            fu_gen = int(fu.get("lease_generation") or 0)
+            if lease_generation is not None and lease_generation != att_gen:
+                return {
+                    "status": "rejected",
+                    "reason": "stale_lease_generation",
+                    "attempt_id": attempt_id,
+                    "attempt_lease_generation": att_gen,
+                    "current_lease_generation": fu_gen,
+                }
+
+            if fu["status"] in TERMINAL_STATUSES:
+                return {"status": "rejected", "reason": f"followup_terminal_immutable:{fu['status']}"}
+            if fu["status"] == "uncertain_sent":
+                return {"status": "rejected", "reason": "followup_uncertain_immutable"}
+
+            if att_gen < 1 or fu_gen != att_gen or fu["lease_owner"] != clean_worker:
+                return {
+                    "status": "rejected",
+                    "reason": "stale_lease_generation",
+                    "attempt_id": attempt_id,
+                    "attempt_lease_generation": att_gen,
+                    "current_lease_generation": fu_gen,
+                }
+
+            if not fu["lease_until_utc"] or fu["lease_until_utc"] <= now_iso:
+                return {
+                    "status": "rejected",
+                    "reason": "lease_expired",
+                    "attempt_id": attempt_id,
+                    "lease_until_utc": fu["lease_until_utc"],
                 }
 
             conn.execute(
@@ -1279,6 +1858,7 @@ class BridgeStore:
             )
             old_fu_status = fu["status"]
             new_fu_status = "uncertain_sent" if status == "uncertain" else old_fu_status
+
             if status == "sent":
                 conn.execute(
                     """
@@ -1291,6 +1871,7 @@ class BridgeStore:
                         last_sent_summary = ?,
                         lease_owner = NULL,
                         lease_until_utc = NULL,
+                        lease_generation = lease_generation + 1,
                         updated_at_utc = ?
                     WHERE id = ?
                     """,
@@ -1308,7 +1889,8 @@ class BridgeStore:
                 conn.execute(
                     """
                     UPDATE followups
-                    SET status = ?, lease_owner = NULL, lease_until_utc = NULL, updated_at_utc = ?
+                    SET status = ?, lease_owner = NULL, lease_until_utc = NULL,
+                        lease_generation = lease_generation + 1, updated_at_utc = ?
                     WHERE id = ?
                     """,
                     (new_fu_status, now_iso, fu["id"]),
@@ -1330,6 +1912,8 @@ class BridgeStore:
                 new_status=new_fu_status,
                 detail={
                     "attempt_id": attempt_id,
+                    "worker_id": clean_worker,
+                    "lease_generation": att_gen,
                     "message_id": clean_msg_id,
                     "error_code": clean_err,
                     "bound_fact_id": att["bound_fact_id"],
@@ -1341,11 +1925,34 @@ class BridgeStore:
                 "status": "finalized",
                 "attempt_id": attempt_id,
                 "attempt_status": status,
+                "worker_id": clean_worker,
+                "lease_generation": att_gen,
                 "followup_id": fu["id"],
                 "followup_status": new_fu_status,
             }
 
         return self._write_tx("finalize_delivery_attempt", _tx)
+
+    def get_delivery_attempts(
+        self,
+        followup_id: str,
+        *,
+        ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return authorized delivery_attempts ordered chronologically for a follow-up."""
+        if self.get_followup(followup_id, ctx=ctx, channel=channel) is None:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM delivery_attempts
+                WHERE followup_id = ?
+                ORDER BY created_at_utc ASC, attempt_id ASC
+                """,
+                (followup_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_cursor(self, key: str) -> Optional[str]:
         self._ensure_open()

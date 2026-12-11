@@ -9,11 +9,13 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 APPLICABLE_CHANNELS = frozenset({"telegram", "whatsapp", "desktop", "discord", "slack", "signal"})
 OWNER_LINK_TRANSPORTS = frozenset({"local", "desktop", "telegram", "whatsapp"})
 BRIDGE_VISIBILITIES = frozenset({"global", "user_private"})
+ALL_KNOWN_VISIBILITIES = frozenset({"global", "session", "user_private"})
 ASTAKOS_SUPPORTED_SCHEMA_VERSION = 3
 
 
@@ -38,16 +40,22 @@ def canonical_profile_id(hermes_home: Any) -> str:
 
 
 def normalize_visibility(raw_visibility: Optional[str], legacy_scope: Optional[str] = None) -> str:
-    """Normalize visibility across v2/v3 visibility and v1 legacy scope values."""
-    val = (raw_visibility or "").strip().lower()
-    if val in {"global", "session", "user_private"}:
-        return val
-    sc = (legacy_scope or "").strip().lower()
-    if sc == "session":
-        return "session"
-    if sc == "user_private":
-        return "user_private"
-    return "global"
+    """Normalize visibility across v2/v3 visibility and legacy scope, failing closed on unknown values."""
+    if raw_visibility is not None:
+        if not isinstance(raw_visibility, str):
+            return ""
+        val = raw_visibility.strip().lower()
+        if val != "":
+            return val if val in ALL_KNOWN_VISIBILITIES else ""
+
+    if legacy_scope is None:
+        return "global"
+    if not isinstance(legacy_scope, str):
+        return ""
+    sc = legacy_scope.strip().lower()
+    if sc == "":
+        return "global"
+    return sc if sc in ALL_KNOWN_VISIBILITIES else ""
 
 
 def resolve_verified_channel(
@@ -55,25 +63,22 @@ def resolve_verified_channel(
     gateway_session_key: str = "",
     caller_gsk: str = "",
 ) -> Optional[str]:
-    """Bind current channel ONLY when trusted runtime platform & gateway key agree on an applicable channel."""
+    """Bind current channel ONLY when trusted runtime platform & DM gateway key agree."""
     plat = (platform or "").strip().lower()
     if plat not in APPLICABLE_CHANNELS:
         return None
     gsk = (caller_gsk or gateway_session_key or "").strip().lower()
     if gsk:
-        if f":{plat}:" in gsk:
+        parts = gsk.split(":", 4)
+        is_dm = (
+            len(parts) == 5
+            and parts[0] == "agent"
+            and bool(parts[1])
+            and parts[3] == "dm"
+            and bool(parts[4])
+        )
+        if is_dm and (parts[2] == plat or (plat == "desktop" and parts[2] == "local")):
             return plat
-        if plat == "desktop":
-            parts = gsk.split(":", 4)
-            if (
-                len(parts) == 5
-                and parts[0] == "agent"
-                and parts[1]
-                and parts[2] == "local"
-                and parts[3] == "dm"
-                and parts[4]
-            ):
-                return "desktop"
         return None
     if plat == "desktop":
         return "desktop"
@@ -98,18 +103,18 @@ class OwnerLinkPolicy:
         *,
         gateway_session_key: str = "",
         is_bot: bool = False,
+        trusted_desktop_owner: str = "",
     ) -> str:
-        """Resolve canonical owner ID fail-closed; returns '' when unverified or bot."""
+        """Resolve canonical owner ID strictly fail-closed; returns '' when unverified."""
         uid = str(actor_id or "").strip()
         plat = str(channel or "").strip().lower()
-        if not uid or is_bot or uid.startswith("bot:"):
+        if not uid or is_bot or uid.startswith("bot:") or plat not in OWNER_LINK_TRANSPORTS:
             return ""
-        if not self.linked_owners:
-            return uid
-        gsk = str(gateway_session_key or "").strip()
-        parts = gsk.split(":", 4)
+
+        gsk = str(gateway_session_key or "").strip().lower()
+        parts = gsk.split(":", 4) if gsk else []
         desktop_over_local = plat == "desktop" and len(parts) == 5 and parts[2] == "local"
-        trusted_dm = (
+        is_trusted_dm = (
             len(parts) == 5
             and parts[0] == "agent"
             and bool(parts[1])
@@ -117,14 +122,26 @@ class OwnerLinkPolicy:
             and parts[3] == "dm"
             and bool(parts[4])
         )
-        if not trusted_dm:
-            return "" if uid in self.linked_owners else ""
-        mapped = self.links.get(plat, {}).get(uid)
-        if mapped is None and desktop_over_local:
-            mapped = self.links.get("local", {}).get(uid)
-        if mapped is not None:
-            return mapped
-        return "" if uid in self.linked_owners else uid
+        if gsk and not is_trusted_dm:
+            return ""
+
+        clean_trusted_desk = str(trusted_desktop_owner or "").strip()
+        if self.linked_owners:
+            if not gsk and not (plat == "desktop" and clean_trusted_desk and clean_trusted_desk == uid):
+                return ""
+            mapped = self.links.get(plat, {}).get(uid)
+            if mapped is None and plat == "desktop" and (desktop_over_local or not gsk):
+                mapped = self.links.get("local", {}).get(uid)
+            return mapped or ""
+
+        if (
+            plat in {"desktop", "local"}
+            and clean_trusted_desk
+            and clean_trusted_desk == uid
+            and (not gsk or is_trusted_dm)
+        ):
+            return clean_trusted_desk
+        return ""
 
 
 def load_owner_links(path: Path) -> OwnerLinkPolicy:
@@ -133,6 +150,8 @@ def load_owner_links(path: Path) -> OwnerLinkPolicy:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return OwnerLinkPolicy.empty()
+    if not raw.strip():
+        raise ValueError("owner_links file is empty")
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("owner_links must be a mapping")
@@ -171,9 +190,32 @@ class BridgeAccessContext:
     is_multiplexed: bool = False
 
 
+@dataclass(frozen=True)
+class CuratorLogPage:
+    """Authorized incremental page from Astakos curator_log."""
+
+    entries: List[Dict[str, Any]]
+    next_cursor_id: int
+    has_more: bool
+
+
 def _norm_channel(value: Optional[str]) -> Optional[str]:
     clean = str(value or "").strip().lower()
     return clean if clean in APPLICABLE_CHANNELS else None
+
+
+def _norm_fact_channel(value: Any) -> Tuple[Optional[str], bool]:
+    """Return (normalized_channel_or_None, is_valid)."""
+    if value is None:
+        return None, True
+    if not isinstance(value, str):
+        return None, False
+    clean = value.strip().lower()
+    if not clean:
+        return None, True
+    if clean not in APPLICABLE_CHANNELS:
+        return None, False
+    return clean, True
 
 
 def sql_astakos_retrieval_filter(
@@ -185,23 +227,30 @@ def sql_astakos_retrieval_filter(
     """Fail-closed SQL WHERE clause for reading Astakos facts from the Bridge.
 
     Enforces:
+    - verified caller channel present (NEVER substituted by delivery_channel)
     - exact profile_id match
     - visibility IN ('global', 'user_private') — NEVER 'session'
     - non-empty owner_user_id match for owner-restricted & user_private facts
-    - channel boundary matching BOTH delivery_channel and ctx.verified_channel when present
+    - channel boundary matching BOTH caller verified_channel and delivery_channel
     """
-    p = f"{alias}." if alias else ""
-    deliv = _norm_channel(delivery_channel) or ""
-    caller_ch = _norm_channel(ctx.verified_channel) or ""
+    caller_ch = _norm_channel(ctx.verified_channel)
+    if caller_ch is None:
+        return "0 = 1", ()
 
-    if deliv and caller_ch and deliv != caller_ch:
-        # Fact with applicable_channel cannot simultaneously match two distinct channels.
+    if delivery_channel is not None:
+        deliv = _norm_channel(delivery_channel)
+        if deliv is None:
+            return "0 = 1", ()
+    else:
+        deliv = None
+
+    p = f"{alias}." if alias else ""
+    if deliv is not None and deliv != caller_ch:
         ch_clause = f"COALESCE({p}applicable_channel, '') = ''"
         ch_params: Tuple[Any, ...] = ()
     else:
-        eff_ch = deliv or caller_ch
-        ch_clause = f"(COALESCE({p}applicable_channel, '') = '' OR (? != '' AND {p}applicable_channel = ?))"
-        ch_params = (eff_ch, eff_ch)
+        ch_clause = f"(COALESCE({p}applicable_channel, '') = '' OR {p}applicable_channel = ?)"
+        ch_params = (caller_ch,)
 
     clause = (
         f"{p}profile_id = ? AND ? != '' AND ("
@@ -233,6 +282,10 @@ def can_bind_fact(
     if not ctx.owner_user_id:
         return False, "missing_owner_identity"
 
+    caller_ch = _norm_channel(ctx.verified_channel)
+    if caller_ch is None:
+        return False, "missing_or_invalid_verified_channel"
+
     deliv = _norm_channel(delivery_channel)
     if not deliv:
         return False, "invalid_delivery_channel"
@@ -252,15 +305,13 @@ def can_bind_fact(
     if vis == "user_private" and not f_owner:
         return False, "user_private_missing_owner"
 
-    raw_app_ch = fact.get("applicable_channel")
-    f_app_ch = str(raw_app_ch).strip().lower() if raw_app_ch is not None and str(raw_app_ch).strip() else None
+    f_app_ch, ch_valid = _norm_fact_channel(fact.get("applicable_channel"))
+    if not ch_valid:
+        return False, "invalid_fact_applicable_channel"
     if f_app_ch is not None:
-        if f_app_ch not in APPLICABLE_CHANNELS:
-            return False, "invalid_fact_applicable_channel"
         if f_app_ch != deliv:
             return False, "channel_mismatch_denied"
-        caller_ch = _norm_channel(ctx.verified_channel)
-        if caller_ch is not None and f_app_ch != caller_ch:
+        if f_app_ch != caller_ch:
             return False, "caller_channel_mismatch_denied"
 
     return True, ""
@@ -277,6 +328,17 @@ def can_access_followup(
         return False, "missing_profile_context"
     if not ctx.owner_user_id:
         return False, "missing_owner_identity"
+
+    caller_ch = _norm_channel(ctx.verified_channel)
+    if caller_ch is None:
+        return False, "missing_or_invalid_verified_channel"
+
+    req_ch: Optional[str] = None
+    if channel is not None:
+        req_ch = _norm_channel(channel)
+        if req_ch is None:
+            return False, "invalid_channel"
+
     if str(followup.get("profile_id") or "") != ctx.profile_id:
         return False, "cross_profile_denied"
     if str(followup.get("owner_user_id") or "") != ctx.owner_user_id:
@@ -286,12 +348,75 @@ def can_access_followup(
     if vis not in BRIDGE_VISIBILITIES:
         return False, "forbidden_visibility"
 
-    raw_app_ch = followup.get("applicable_channel")
-    f_app_ch = str(raw_app_ch).strip().lower() if raw_app_ch is not None and str(raw_app_ch).strip() else None
+    f_app_ch, ch_valid = _norm_fact_channel(followup.get("applicable_channel"))
+    if not ch_valid:
+        return False, "invalid_followup_applicable_channel"
     if f_app_ch is not None:
-        eff_ch = _norm_channel(channel) or _norm_channel(ctx.verified_channel)
-        if not eff_ch or eff_ch != f_app_ch:
+        if caller_ch != f_app_ch:
             return False, "channel_mismatch_denied"
+        if req_ch is not None and req_ch != f_app_ch:
+            return False, "channel_mismatch_denied"
+    return True, ""
+
+
+def can_link_fact(
+    ctx: BridgeAccessContext,
+    fact: Mapping[str, Any],
+    *,
+    followup: Mapping[str, Any],
+    role: str,
+) -> Tuple[bool, str]:
+    """Authorize linking an Astakos fact snapshot to an authorized follow-up."""
+    if not ctx.profile_id:
+        return False, "missing_profile_context"
+    if not ctx.owner_user_id:
+        return False, "missing_owner_identity"
+    caller_ch = _norm_channel(ctx.verified_channel)
+    if caller_ch is None:
+        return False, "missing_or_invalid_verified_channel"
+
+    if str(fact.get("profile_id") or "") != ctx.profile_id:
+        return False, "cross_profile_denied"
+
+    vis = normalize_visibility(fact.get("visibility"), fact.get("scope"))
+    if vis == "session":
+        return False, "session_visibility_forbidden"
+    if vis not in BRIDGE_VISIBILITIES:
+        return False, "unknown_visibility"
+
+    f_owner = str(fact.get("owner_user_id") or "")
+    if f_owner and f_owner != ctx.owner_user_id:
+        return False, "foreign_owner_denied"
+    if vis == "user_private" and not f_owner:
+        return False, "user_private_missing_owner"
+
+    rev = fact.get("revision")
+    if type(rev) is not int or rev < 1:
+        return False, "invalid_fact_revision"
+
+    f_status = str(fact.get("status") or "")
+    if role in {"primary", "dependency", "split_candidate"}:
+        if f_status != "active":
+            return False, "fact_not_active"
+    elif role in {"previous_version", "merged_source"}:
+        if f_status not in {"active", "superseded", "archived"}:
+            return False, "fact_status_not_linkable"
+    else:
+        return False, "invalid_link_role"
+
+    f_app_ch, ch_valid = _norm_fact_channel(fact.get("applicable_channel"))
+    if not ch_valid:
+        return False, "invalid_fact_applicable_channel"
+    if f_app_ch is not None:
+        if f_app_ch != caller_ch:
+            return False, "caller_channel_mismatch_denied"
+        deliv_ch = _norm_channel(followup.get("delivery_channel"))
+        if deliv_ch is None or f_app_ch != deliv_ch:
+            return False, "channel_mismatch_denied"
+        fu_app_ch, fu_ch_valid = _norm_fact_channel(followup.get("applicable_channel"))
+        if not fu_ch_valid or (fu_app_ch is not None and f_app_ch != fu_app_ch):
+            return False, "followup_channel_mismatch_denied"
+
     return True, ""
 
 
@@ -338,6 +463,7 @@ class AstakosReadOnlyClient:
             raise FileNotFoundError(f"Astakos DB not found: {self.db_path}")
         resolved = self.db_path.resolve()
         self.busy_timeout_ms = max(500, int(busy_timeout_ms))
+        self._lock = threading.RLock()
         self._closed = False
         self._conn = sqlite3.connect(
             f"{resolved.as_uri()}?mode=ro",
@@ -346,10 +472,11 @@ class AstakosReadOnlyClient:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA query_only=ON")
-        self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
-        self._conn.create_function("expiry_is_current", 2, _expiry_is_current, deterministic=True)
-        self._conn.create_function("interval_is_current", 3, _interval_is_current, deterministic=True)
+        with self._lock:
+            self._conn.execute("PRAGMA query_only=ON")
+            self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+            self._conn.create_function("expiry_is_current", 2, _expiry_is_current, deterministic=True)
+            self._conn.create_function("interval_is_current", 3, _interval_is_current, deterministic=True)
         try:
             self.verify_schema_version()
         except Exception:
@@ -363,49 +490,52 @@ class AstakosReadOnlyClient:
         self.close()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._conn.close()
-        except Exception:
-            pass
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._conn.close()
+            except Exception:
+                pass
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("AstakosReadOnlyClient is closed")
 
     def verify_schema_version(self) -> int:
-        self._ensure_open()
-        try:
-            row = self._conn.execute(
-                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-            ).fetchone()
-        except sqlite3.Error as exc:
-            raise AstakosSchemaVersionError(f"Missing schema_meta in Astakos DB: {exc}") from exc
-        if row is None:
-            raise AstakosSchemaVersionError("Missing schema_version in Astakos DB")
-        try:
-            version = int(row["value"])
-        except (TypeError, ValueError) as exc:
-            raise AstakosSchemaVersionError(f"Invalid Astakos schema_version: {row['value']!r}") from exc
-        if version != ASTAKOS_SUPPORTED_SCHEMA_VERSION:
-            raise AstakosSchemaVersionError(
-                f"Unsupported Astakos schema_version={version}; expected {ASTAKOS_SUPPORTED_SCHEMA_VERSION}"
-            )
-        return version
+        with self._lock:
+            self._ensure_open()
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise AstakosSchemaVersionError(f"Missing schema_meta in Astakos DB: {exc}") from exc
+            if row is None:
+                raise AstakosSchemaVersionError("Missing schema_version in Astakos DB")
+            try:
+                version = int(row["value"])
+            except (TypeError, ValueError) as exc:
+                raise AstakosSchemaVersionError(f"Invalid Astakos schema_version: {row['value']!r}") from exc
+            if version != ASTAKOS_SUPPORTED_SCHEMA_VERSION:
+                raise AstakosSchemaVersionError(
+                    f"Unsupported Astakos schema_version={version}; expected {ASTAKOS_SUPPORTED_SCHEMA_VERSION}"
+                )
+            return version
 
     def get_mutation_seq(self) -> int:
-        self._ensure_open()
-        row = self._conn.execute(
-            "SELECT value FROM schema_meta WHERE key = 'mutation_seq'"
-        ).fetchone()
-        if row is None:
-            return 0
-        try:
-            return int(row["value"])
-        except (TypeError, ValueError):
-            return 0
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'mutation_seq'"
+            ).fetchone()
+            if row is None:
+                return 0
+            try:
+                return int(row["value"])
+            except (TypeError, ValueError):
+                return 0
 
     def get_authorized_fact(
         self,
@@ -416,31 +546,32 @@ class AstakosReadOnlyClient:
         now: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """Fetch an active, unexpired, authorized Astakos fact suitable for binding."""
-        self._ensure_open()
-        if not fact_id or not ctx.profile_id or not ctx.owner_user_id:
-            return None
-        now_dt = now or datetime.now(timezone.utc)
-        if now_dt.tzinfo is None:
-            now_dt = now_dt.replace(tzinfo=timezone.utc)
-        now_iso = now_dt.astimezone(timezone.utc).isoformat()
+        with self._lock:
+            self._ensure_open()
+            if not fact_id or not ctx.profile_id or not ctx.owner_user_id or _norm_channel(ctx.verified_channel) is None:
+                return None
+            now_dt = now or datetime.now(timezone.utc)
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            now_iso = now_dt.astimezone(timezone.utc).isoformat()
 
-        clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
-        row = self._conn.execute(
-            f"""
-            SELECT id, profile_id, owner_user_id, visibility, scope, session_id,
-                   applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
-                   attribute, domain, structured_value_json, content, verification_state,
-                   confidence, importance, status, superseded_by, superseded_by_ids_json,
-                   merged_from_json, revision, observed_at, valid_from, valid_until,
-                   relation_type, state_markers_json, created_at, updated_at
-            FROM facts
-            WHERE id = ?
-              AND status = 'active'
-              AND interval_is_current(valid_from, valid_until, ?)
-              AND {clause}
-            """,
-            (fact_id, now_iso, *params),
-        ).fetchone()
+            clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
+            row = self._conn.execute(
+                f"""
+                SELECT id, profile_id, owner_user_id, visibility, scope, session_id,
+                       applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                       attribute, domain, structured_value_json, content, verification_state,
+                       confidence, importance, status, superseded_by, superseded_by_ids_json,
+                       merged_from_json, revision, observed_at, valid_from, valid_until,
+                       relation_type, state_markers_json, created_at, updated_at
+                FROM facts
+                WHERE id = ?
+                  AND status = 'active'
+                  AND interval_is_current(valid_from, valid_until, ?)
+                  AND {clause}
+                """,
+                (fact_id, now_iso, *params),
+            ).fetchone()
         if row is None:
             return None
         fact = dict(row)
@@ -461,23 +592,27 @@ class AstakosReadOnlyClient:
         delivery_channel: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Fetch authorized lifecycle/lineage metadata for any fact status (active/superseded/archived/forgotten)."""
-        self._ensure_open()
-        if not fact_id or not ctx.profile_id or not ctx.owner_user_id:
-            return None
-        clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
-        row = self._conn.execute(
-            f"""
-            SELECT id, profile_id, owner_user_id, visibility, applicable_channel, memory_type,
-                   slot_key, entity, attribute, status, superseded_by, superseded_by_ids_json,
-                   merged_from_json, revision, valid_from, valid_until, content, updated_at
-            FROM facts
-            WHERE id = ? AND {clause}
-            """,
-            (fact_id, *params),
-        ).fetchone()
+        with self._lock:
+            self._ensure_open()
+            if not fact_id or not ctx.profile_id or not ctx.owner_user_id or _norm_channel(ctx.verified_channel) is None:
+                return None
+            clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
+            row = self._conn.execute(
+                f"""
+                SELECT id, profile_id, owner_user_id, visibility, scope, applicable_channel, memory_type,
+                       slot_key, entity, attribute, status, superseded_by, superseded_by_ids_json,
+                       merged_from_json, revision, valid_from, valid_until, content, updated_at
+                FROM facts
+                WHERE id = ? AND {clause}
+                """,
+                (fact_id, *params),
+            ).fetchone()
         if row is None:
             return None
         fact = dict(row)
+        vis = normalize_visibility(fact.get("visibility"), fact.get("scope"))
+        if vis not in BRIDGE_VISIBILITIES:
+            return None
         fact["superseded_by_ids"] = _parse_json_list(fact.pop("superseded_by_ids_json", "[]"))
         fact["merged_from"] = _parse_json_list(fact.pop("merged_from_json", "[]"))
         fact["content_sha256"] = _fact_sha256(str(fact.pop("content", "") or ""))
@@ -487,22 +622,75 @@ class AstakosReadOnlyClient:
         self,
         last_id: int,
         *,
-        profile_id: str,
+        ctx: BridgeAccessContext,
+        delivery_channel: Optional[str] = None,
         limit: int = 200,
-    ) -> List[Dict[str, Any]]:
-        """Read-only cursor scan over Astakos curator_log for a single profile."""
-        self._ensure_open()
-        if not profile_id:
-            return []
+    ) -> CuratorLogPage:
+        """Read-only incremental cursor scan returning ONLY authorized, sanitized curator_log entries."""
+        cur_cursor = int(last_id)
+        if not ctx.profile_id or not ctx.owner_user_id or _norm_channel(ctx.verified_channel) is None:
+            with self._lock:
+                self._ensure_open()
+            return CuratorLogPage(entries=[], next_cursor_id=cur_cursor, has_more=False)
+        if delivery_channel is not None and _norm_channel(delivery_channel) is None:
+            with self._lock:
+                self._ensure_open()
+            return CuratorLogPage(entries=[], next_cursor_id=cur_cursor, has_more=False)
+
         safe_limit = max(1, min(1000, int(limit)))
-        rows = self._conn.execute(
-            """
-            SELECT id, ts, profile_id, session_id, action, target_id, slot_key, reason, source
-            FROM curator_log
-            WHERE profile_id = ? AND id > ?
-            ORDER BY id ASC
-            LIMIT ?
-            """,
-            (profile_id, int(last_id), safe_limit),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            self._ensure_open()
+            raw_rows = self._conn.execute(
+                """
+                SELECT id, ts, profile_id, action, target_id, source
+                FROM curator_log
+                WHERE profile_id = ? AND id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (ctx.profile_id, cur_cursor, safe_limit + 1),
+            ).fetchall()
+
+            has_more = len(raw_rows) > safe_limit
+            batch = raw_rows[:safe_limit]
+            if not batch:
+                return CuratorLogPage(entries=[], next_cursor_id=cur_cursor, has_more=False)
+
+            max_seen_id = cur_cursor
+            clause, params = sql_astakos_retrieval_filter(ctx, delivery_channel=delivery_channel, alias="")
+            authorized: List[Dict[str, Any]] = []
+            for r in batch:
+                row_id = int(r["id"])
+                if row_id > max_seen_id:
+                    max_seen_id = row_id
+                target_id = str(r["target_id"] or "").strip()
+                if not target_id:
+                    continue
+                fact_row = self._conn.execute(
+                    f"""
+                    SELECT id, visibility, scope, slot_key, status, revision, applicable_channel
+                    FROM facts
+                    WHERE id = ? AND {clause}
+                    """,
+                    (target_id, *params),
+                ).fetchone()
+                if fact_row is None:
+                    continue
+                vis = normalize_visibility(fact_row["visibility"], fact_row["scope"])
+                if vis not in BRIDGE_VISIBILITIES:
+                    continue
+                authorized.append(
+                    {
+                        "id": row_id,
+                        "ts": str(r["ts"] or ""),
+                        "profile_id": str(r["profile_id"] or ""),
+                        "action": str(r["action"] or ""),
+                        "target_id": target_id,
+                        "slot_key": str(fact_row["slot_key"] or ""),
+                        "source": str(r["source"] or ""),
+                        "fact_status": str(fact_row["status"] or ""),
+                        "fact_revision": int(fact_row["revision"] or 1),
+                        "applicable_channel": fact_row["applicable_channel"],
+                    }
+                )
+            return CuratorLogPage(entries=authorized, next_cursor_id=max_seen_id, has_more=has_more)

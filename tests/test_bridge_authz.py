@@ -232,22 +232,42 @@ class BridgeAuthzAndReadOnlyContractTests(unittest.TestCase):
         self.assertTrue(ok, reason)
 
         # Store also denies follow-up access across owners and channels
-        store = BridgeStore(self.bridge_db)
+        _insert_astakos_fact(
+            self.astakos_db,
+            fact_id="f_sess_store",
+            profile_id=self.prof_a,
+            owner_user_id="owner_1",
+            visibility="session",
+            session_id="sess_store",
+            content=base_fact["content"],
+        )
+        _insert_astakos_fact(
+            self.astakos_db,
+            fact_id="f_desk_store",
+            profile_id=self.prof_a,
+            owner_user_id="owner_1",
+            visibility="user_private",
+            applicable_channel="desktop",
+            content=base_fact["content"],
+        )
+        ro_client = AstakosReadOnlyClient(self.astakos_db)
+        self.addCleanup(ro_client.close)
+        store = BridgeStore(self.bridge_db, astakos_client=ro_client)
         self.addCleanup(store.close)
 
         res_sess = store.create_followup(
             ctx=self.ctx_owner1_tg,
-            fact=sess_fact,
+            fact={**sess_fact, "id": "f_sess_store"},
             title="Should fail",
             trigger_kind="waiting_external",
             next_eval_at="2026-12-20T09:00:00+00:00",
             delivery_channel="telegram",
         )
-        self.assertEqual(res_sess["reason"], "session_visibility_forbidden")
+        self.assertEqual(res_sess["reason"], "primary_fact_unauthorized")
 
         res_desk = store.create_followup(
             ctx=self.ctx_owner1_desk,
-            fact=desk_fact,
+            fact={**desk_fact, "id": "f_desk_store"},
             title="Desktop-only follow-up",
             trigger_kind="waiting_external",
             next_eval_at="2026-12-20T09:00:00+00:00",
@@ -304,7 +324,18 @@ class BridgeAuthzAndReadOnlyContractTests(unittest.TestCase):
         )
 
         # Cross-channel Desktop creation + Telegram completion for channel-neutral fact
-        store = BridgeStore(self.bridge_db)
+        _insert_astakos_fact(
+            self.astakos_db,
+            fact_id="f_shared_1",
+            profile_id=self.prof_a,
+            owner_user_id="owner_primary",
+            visibility="user_private",
+            applicable_channel=None,
+            content="Ordered package #SK-100",
+        )
+        ro_client = AstakosReadOnlyClient(self.astakos_db)
+        self.addCleanup(ro_client.close)
+        store = BridgeStore(self.bridge_db, astakos_client=ro_client)
         self.addCleanup(store.close)
         ctx_d = BridgeAccessContext(profile_id=self.prof_a, owner_user_id=desk_uid, verified_channel="desktop")
         ctx_t = BridgeAccessContext(profile_id=self.prof_a, owner_user_id=tg_uid, verified_channel="telegram")
@@ -410,9 +441,14 @@ class BridgeAuthzAndReadOnlyContractTests(unittest.TestCase):
         ctx_empty = BridgeAccessContext(profile_id=self.prof_a, owner_user_id="", verified_channel="desktop")
         self.assertIsNone(client.get_authorized_fact("f_ok", ctx_empty, delivery_channel="desktop", now=now))
 
-        # curator_log cursor scan works read-only
-        logs = client.read_curator_log_since(0, profile_id=self.prof_a)
-        self.assertEqual(len(logs), 4)
+        # curator_log cursor scan works read-only and authorizes per owner & channel
+        page_tg = client.read_curator_log_since(0, ctx=self.ctx_owner1_tg, delivery_channel="telegram")
+        self.assertEqual([e["target_id"] for e in page_tg.entries], ["f_ok"])
+        self.assertEqual(page_tg.next_cursor_id, 4)
+
+        page_desk = client.read_curator_log_since(0, ctx=self.ctx_owner1_desk, delivery_channel="desktop")
+        self.assertEqual([e["target_id"] for e in page_desk.entries], ["f_ok", "f_desk"])
+        self.assertEqual(page_desk.next_cursor_id, 4)
 
         # Unsupported Astakos schema version fails closed
         bad_db = self.root / "astakos_v4.db"
