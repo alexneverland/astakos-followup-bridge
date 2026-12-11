@@ -823,12 +823,30 @@ class M5CandidateTests(unittest.TestCase):
                 event_type="ASTAKOS_RESTORE_DETECTED", reason="restore_detected", now=p.now,
             )
         p.advance(1)
-        p.update(second, "leased_event", {"followup_v1": {
+        third = p.update(second, "leased_event", {"followup_v1": {
             "category": "reply", "status": "pending", "start_at": "2026-12-16",
         }})
         p.tick()
         self.assertEqual(p.rows()[0]["status"], "needs_recheck")
         self.assertEqual(p.cases()[0]["reason"], "restore_hold")
+        self.assertEqual(p.cases()[0]["decision"], "enrolled")
+
+        with p.open() as (_, store, reconciler, _):
+            resolved = reconciler.resolve_restore_divergence(
+                rebound["id"], ctx=p.owner, resolution="rebind", target_fact_id=third, now=p.now,
+            )
+            self.assertEqual(resolved["status"], "rebound")
+            self.assertEqual(resolved["new_status"], "active")
+            self.assertIn(rebound["id"], reviewable_candidate_ids(p.config, store))
+        p.advance(1)
+        fourth = p.update(third, "leased_event", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-17",
+        }})
+        p.tick()
+        [resumed] = p.rows()
+        self.assertEqual(resumed["bound_fact_id"], fourth)
+        self.assertEqual(resumed["status"], "active")
+        self.assertEqual(resumed["condition"].get("event_policy_expiry"), "2026-12-16T22:00:00+00:00")
 
     def test_date_only_policy_expiry_blocks_late_gate_and_presend_after_event(self):
         p = self.profile

@@ -473,7 +473,7 @@ class CandidateProcessor:
                     if not can_access_followup(fu_ctx, dict(bound))[0]:
                         return
                     if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
-                        self._save_state(conn, case, "suppressed", "restore_hold", now, clear=True)
+                        self._save_state(conn, case, case["decision"], "restore_hold", now)
                         return
                     if bound["status"] not in {"uncertain_sent", "needs_rebind_review"}:
                         vf = fact.get("valid_from")
@@ -515,7 +515,7 @@ class CandidateProcessor:
                         self._handle_tx_result(res, bound, scope)
         self._save_state(conn, case, "stale", "outside_fact_validity", now, clear=True)
 
-    def _reconcile_bound(self, conn, scope, state, bound, fact, decision, now):
+    def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(
             scope.ctx,
             review_dependency_ids=frozenset({bound["id"]}),
@@ -524,7 +524,12 @@ class CandidateProcessor:
         if not can_access_followup(fu_ctx, dict(bound))[0]:
             return None
         if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
-            return "suppressed", "restore_hold"
+            keep_decision = (
+                case["decision"]
+                if case is not None
+                else ("enrolled" if json.loads(bound["condition_json"]).get("bridge_m4_review") is True else "accepted")
+            )
+            return keep_decision, "restore_hold"
         if bound["status"] in {"uncertain_sent", "needs_rebind_review"}:
             return ("proposed", "manual_review_required") if decision.status == "eligible" else (
                 decision.status, decision.reason
@@ -774,7 +779,7 @@ class CandidateProcessor:
                 status = "suppressed"
         elif bound is not None:
             if managed:
-                reconciled = self._reconcile_bound(conn, scope, state, bound, fact, decision, now)
+                reconciled = self._reconcile_bound(conn, scope, state, case, bound, fact, decision, now)
                 if reconciled is not None:
                     status, reason = reconciled
             elif decision.status == "eligible":
