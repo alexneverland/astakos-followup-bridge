@@ -830,6 +830,9 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(p.rows()[0]["status"], "needs_recheck")
         self.assertEqual(p.cases()[0]["reason"], "restore_hold")
         self.assertEqual(p.cases()[0]["decision"], "enrolled")
+        hold_ver = p.cases()[0]["state_version"]
+        self.assertEqual(p.tick(), 0)
+        self.assertEqual(p.cases()[0]["state_version"], hold_ver)
 
         with p.open() as (_, store, reconciler, _):
             resolved = reconciler.resolve_restore_divergence(
@@ -838,6 +841,19 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(resolved["status"], "rebound")
             self.assertEqual(resolved["new_status"], "active")
             self.assertIn(rebound["id"], reviewable_candidate_ids(p.config, store))
+        # Next tick replays the deferred schedule/boundary automatically without any new Astakos update.
+        self.assertEqual(p.tick(), 0)
+        [replayed] = p.rows()
+        self.assertEqual(replayed["bound_fact_id"], third)
+        self.assertEqual(replayed["status"], "active")
+        self.assertEqual(replayed["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
+        self.assertEqual(p.cases()[0]["reason"], "bound_reconcile")
+        self.assertEqual(p.cases()[0]["decision"], "enrolled")
+        with p.open() as (_, _, _, runner):
+            check_dec = runner.gate.evaluate_followup(
+                replayed, ctx=p.owner, now=datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(check_dec.decision, "eligible")
         p.advance(1)
         fourth = p.update(third, "leased_event", {"followup_v1": {
             "category": "reply", "status": "pending", "start_at": "2026-12-17",

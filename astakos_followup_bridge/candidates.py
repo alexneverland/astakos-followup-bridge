@@ -729,8 +729,8 @@ class CandidateProcessor:
         upgrading = bool(
             allow_reclassify
             and case is not None
-            and case["classifier"] != CLASSIFIER_VERSION
             and case["policy_epoch"] == state["epoch"]
+            and (case["classifier"] != CLASSIFIER_VERSION or case["reason"] == "restore_hold")
         )
         if case is not None:
             self._link(conn, case["id"], fact_id)
@@ -811,14 +811,31 @@ class CandidateProcessor:
         self._link(conn, case_id, fact_id)
 
     def _reclassify_upgraded(self, conn, scope, state, now):
-        rows = conn.execute(
+        upgrade_rows = conn.execute(
             """SELECT * FROM candidate_cases
                WHERE scope=? AND policy_epoch=? AND classifier!=? AND reason!='ambiguous_lineage'
                  AND (decision='proposed' OR (decision IN ('accepted','enrolled') AND schedule_policy='event_policy_recheck'))
                ORDER BY id LIMIT ?""",
             (self.scope_id, state["epoch"], CLASSIFIER_VERSION, SWEEP_SIZE),
         ).fetchall()
+        hold_rows = conn.execute(
+            """SELECT * FROM candidate_cases
+               WHERE scope=? AND policy_epoch=? AND reason='restore_hold'
+                 AND decision NOT IN ('revoked','suppressed')
+               ORDER BY id LIMIT ?""",
+            (self.scope_id, state["epoch"], SWEEP_SIZE),
+        ).fetchall()
+        seen_ids = set()
+        rows = []
+        for row in (*upgrade_rows, *hold_rows):
+            if row["id"] not in seen_ids:
+                seen_ids.add(row["id"])
+                rows.append(row)
         for case in rows:
+            if case["reason"] == "restore_hold" and case["followup_id"]:
+                fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({case["followup_id"]}))
+                if self.store.has_pending_restore_divergence(case["followup_id"], ctx=fu_ctx):
+                    continue
             fact = self._fact(scope, case["source_fact_id"])
             if fact is None or fact["status"] in {"forgotten", "archived"}:
                 self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
