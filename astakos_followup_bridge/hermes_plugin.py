@@ -4,6 +4,7 @@ from dataclasses import replace
 import re
 import threading
 
+from .candidates import CandidateProcessor, LEVELS
 from .bridge_store import (
     OPEN_STATUSES, TRIGGER_KINDS, TimezoneDatabaseUnavailableError, normalize_utc_iso, validate_timezone,
 )
@@ -142,12 +143,24 @@ def run_tool(operation, args, config, ctx, store, runner):
 
 def run_command(raw_args, config, ctx, store, reconciler, runner):
     args = raw_args.split()
+    candidates = CandidateProcessor(config, ctx, store, runner.astakos_client)
+    if args in (["auto"], ["auto", "status"]):
+        return candidates.diagnostics()
+    if args == ["auto", "off"]:
+        return candidates.set_policy(0)
+    if args == ["auto", "proposals"]:
+        return candidates.proposals()
+    if len(args) == 3 and args[:2] == ["auto", "dismiss"]:
+        return candidates.dismiss(args[2])
+    if len(args) == 3 and args[:2] == ["auto", "enable"] and args[2] in LEVELS:
+        return candidates.set_policy(LEVELS[args[2]])
     if not args or args == ["status"] or args == ["diagnostics"]:
         scoped = replace(ctx, scheduled_review_only=True)
         queue = ReviewQueue(config, scoped, store, reconciler, runner)
         digest = queue.digest()
         digest.update(mode="shadow", cron_enabled=config.cron_enabled, schema=store.get_schema_version())
         if args == ["diagnostics"]:
+            digest["automatic"] = candidates.diagnostics()
             digest["db_check"] = store.quick_check()
         # The local digest is intentionally richer than the slash-command output. Never expose the
         # autonomous timestamp or preview externally through a normal status request.
@@ -206,7 +219,7 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
                 expected_state_version=row["state_version"], respect_active_lease=True,
                 event_type="UNCERTAIN_CLOSED_IN_SHADOW",
             ))
-    return {"usage": "/bridge [status|diagnostics|preview [ID]] · enroll ID · unenroll ID · rebind ID [FACT] · "
+    return {"usage": "/bridge auto [status|off|enable detect|enable create|enable enroll] · /bridge [status|diagnostics|preview [ID]] · enroll ID · unenroll ID · rebind ID [FACT] · "
                      "restore ID (reverify|cancel|rebind FACT) · uncertain ID (cancel|close)"}
 
 

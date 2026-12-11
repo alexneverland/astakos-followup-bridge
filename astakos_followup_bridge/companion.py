@@ -1,7 +1,7 @@
 """Profile-scoped resources and authorization for the Hermes companion."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,7 @@ from .authz_bridge import (
 )
 from .bridge_store import BridgeStore
 from .delivery import DeliveryRunner, RecipientAuthorizer
+from .candidates import AutomaticPolicy
 from .gate import AutonomousCoexistenceReader, SendGate
 from .reconciler import Reconciler
 from .renderer import NotificationRenderer
@@ -32,6 +33,7 @@ class Companion:
     recipient: str
     language: str
     cron_enabled: bool
+    automatic: AutomaticPolicy = field(default_factory=AutomaticPolicy)
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -51,7 +53,11 @@ class Companion:
             or language not in {"el", "en"}
         ):
             raise SetupNeeded("setup_needed")
-        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled)
+        try:
+            automatic = AutomaticPolicy.load(read_setting)
+        except ValueError as exc:
+            raise SetupNeeded("invalid_automatic_policy") from exc
+        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic)
         config.links()
         return config
 

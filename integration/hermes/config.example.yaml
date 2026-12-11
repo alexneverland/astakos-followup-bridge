@@ -13,3 +13,12 @@ plugins:
         shadow_mode: true
         live_delivery_enabled: false
         cron_enabled: false
+        # M5 ceilings. Enable in profile, then grant once from the linked Telegram DM.
+        automatic_detection: false
+        automatic_creation: false
+        automatic_enrollment: false
+        automatic_include_unscoped: false
+        # Suggested hours: reply 48, job_application 120, confirmation 48,
+        # delivery 48, repair 72, commitment 24, task 24, dependency 72,
+        # administrative 72, recheck 24. Deadline/appointment require explicit time.
+        automatic_recheck_hours: {}

@@ -4,13 +4,15 @@ import argparse
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import logging
+import sqlite3
 import os
 from pathlib import Path
 import sys
 
+from .candidates import CandidateProcessor
 from .companion import PLUGIN_ID, Companion, SetupNeeded
 from .hermes_plugin import JOB_NAME, SCRIPT, create_paused_job
-from .review import ProviderInitError, ReviewQueue, canonical
+from .review import ProviderInitError, ReviewQueue, ReviewText, canonical
 
 
 def runtime_config(expected_home: Path):
@@ -114,7 +116,7 @@ def hermes_model(home: Path, data: str) -> str:
             [{"role": "system", "content": instructions}, {"role": "user", "content": data}],
             timeout=30, max_tokens=500, purpose="bridge_shadow_review",
         )
-        return result.text
+        return ReviewText(result.text, getattr(getattr(result, "usage", None), "total_tokens", None))
     except SystemExit as exc:
         if _is_preserved_system_exit(exc):
             raise
@@ -126,10 +128,23 @@ def execute(mode: str, expected_home: Path, model=None):
     config = runtime_config(expected_home)
     access = config.cron_context()
     with config.open() as (store, reconciler, runner):
-        queue = ReviewQueue(config, access, store, reconciler, runner)
+        queue = ReviewQueue(
+            config, access, store, reconciler, runner,
+            policy_loader=lambda: runtime_config(expected_home),
+        )
+        if mode == "tick":
+            processor = CandidateProcessor(
+                config, access, store, runner.astakos_client,
+                policy_loader=lambda: runtime_config(expected_home),
+            )
+            try:
+                processor.tick()
+            except (sqlite3.Error, RuntimeError, ValueError, OSError):
+                queue.suspend_automatic = True
+                processor.record_failure()
         if mode == "digest":
             return queue.digest()
-        signal = queue.wake()
+        signal = queue.wake(record_comparison=mode == "tick")
         if mode == "wake":
             return signal
         if mode != "tick":

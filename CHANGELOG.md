@@ -2,6 +2,13 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## Milestone M5 — automatic follow-up intelligence
+
+- Fenced self-contained Hermes profile loading and verified Windows tzdata declaration.
+- Added Bridge schema v6 for candidates, lineage and durable opt-in processing from the Astakos change log.
+- Added deterministic classification, one-time owner activation and safe proposals, with the existing M4 shadow review.
+- Added a synthetic beta.4 curator replay benchmark and isolated runtime/authorization regressions.
+
 ## Milestone M4 — Hermes companion preview
 
 - Added owner-bound plugin tools and `/bridge` commands, including explicit scheduled enrollment and manual rebind, restore and uncertain close.
