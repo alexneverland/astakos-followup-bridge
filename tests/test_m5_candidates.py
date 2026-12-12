@@ -13,9 +13,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from astakos_followup_bridge import BridgeStore
-from astakos_followup_bridge.candidate_rules import classify, project_structure
+from astakos_followup_bridge.candidate_rules import CLASSIFIER_VERSION, classify, project_structure
 from astakos_followup_bridge.candidates import CandidateProcessor, current_grant, reviewable_candidate_ids, scope_key
 from astakos_followup_bridge.companion import Companion
+from astakos_followup_bridge.gate import SendGatePolicy
 from astakos_followup_bridge.hermes_cron import execute
 from astakos_followup_bridge.hermes_plugin import run_command
 from astakos_followup_bridge.review import ReviewQueue
@@ -38,7 +39,7 @@ DUE = {"delivery": {"status": "in_transit", "check_at": "2026-12-11T08:03:00+00:
 
 class DateOnlySchedulingTests(unittest.TestCase):
     def decision(self, event, now, *, cutoff="20:00", valid_until=None, zone="Europe/Athens",
-                 observed="2026-03-26T12:00:00+02:00"):
+                 observed="2026-03-26T12:00:00+02:00", gate_policy=None):
         fact = {
             "structured": project_structure({"timezone": zone, "followup_v1": {
                 "category": "reply", "status": "pending", "start_at": event,
@@ -46,12 +47,16 @@ class DateOnlySchedulingTests(unittest.TestCase):
             "markers": [], "verification_state": "user_confirmed",
             "observed_at": observed, "valid_until": valid_until,
         }
-        return classify(fact, {"reply": 48}, datetime.fromisoformat(now), event_recheck_cutoff=cutoff)
+        return classify(
+            fact, {"reply": 48}, datetime.fromisoformat(now),
+            event_recheck_cutoff=cutoff, gate_policy=gate_policy,
+        )
 
     def test_earlier_of_category_delay_and_cutoff(self):
         now = "2026-03-26T12:00:00+02:00"
         capped = self.decision("2026-03-27", now, cutoff="19:30")
         self.assertEqual(capped.next_at, "2026-03-26T17:30:00+00:00")
+        self.assertEqual(capped.event_policy_expiry, "2026-03-26T22:00:00+00:00")
         self.assertEqual(capped.schedule_policy, "event_policy_recheck")
         self.assertIsNone(capped.deadline)
         self.assertIsNone(capped.binding)
@@ -61,11 +66,28 @@ class DateOnlySchedulingTests(unittest.TestCase):
         event = "2026-03-27"
         self.assertEqual(self.decision(event, "2026-03-26T21:15:00+02:00").next_at,
                          "2026-03-26T19:15:00+00:00")
-        self.assertEqual(self.decision(event, "2026-03-26T23:15:00+02:00").reason, "no_pre_event_window")
-        self.assertIsNone(self.decision(event, "2026-03-27T08:15:00+02:00").next_at)
+        night = self.decision(event, "2026-03-26T23:15:00+02:00")
+        self.assertEqual((night.status, night.reason, night.next_at), ("proposed", "no_pre_event_window", None))
+        same_day = self.decision(event, "2026-03-27T08:15:00+02:00")
+        self.assertEqual((same_day.status, same_day.reason, same_day.next_at),
+                         ("proposed", "no_pre_event_window", None))
         self.assertEqual(self.decision(event, "2026-03-26T03:12:34+02:00", cutoff="00:30",
                                        observed="2026-03-25T18:00:00+02:00").next_at,
                          "2026-03-26T06:00:00+00:00")
+
+    def test_pre_cutoff_quiet_hours_stay_before_cutoff_or_keep_proposal(self):
+        early = self.decision("2026-03-27", "2026-03-25T18:00:00+02:00", cutoff="00:30",
+                              observed="2026-03-25T18:00:00+02:00")
+        self.assertEqual((early.status, early.reason, early.next_at),
+                         ("eligible", "event_policy_recheck", "2026-03-25T20:59:00+00:00"))
+        late_cap = self.decision("2026-03-27", "2026-03-26T21:00:00+02:00", cutoff="23:30",
+                                 observed="2026-03-25T12:00:00+02:00")
+        self.assertEqual((late_cap.status, late_cap.reason, late_cap.next_at),
+                         ("eligible", "event_policy_recheck", "2026-03-26T20:59:00+00:00"))
+        no_slot = self.decision("2026-03-27", "2026-03-26T01:00:00+02:00", cutoff="02:00",
+                                observed="2026-03-26T01:00:00+02:00")
+        self.assertEqual((no_slot.status, no_slot.reason, no_slot.next_at),
+                         ("proposed", "no_pre_event_window", None))
 
     def test_dst_validity_and_clarification(self):
         # The previous evening is on summer time, even though the fact was observed in winter time.
@@ -75,12 +97,38 @@ class DateOnlySchedulingTests(unittest.TestCase):
                                        cutoff="10:00", observed="2026-03-28T15:00:00+02:00").next_at,
                          "2026-03-29T07:00:00+00:00")
         now = "2026-03-26T21:15:00+02:00"
-        self.assertEqual(self.decision("2026-03-27", now, valid_until="2026-03-26T21:00:00+02:00").status, "stale")
-        self.assertEqual(self.decision("2026-03-25", now).status, "stale")
+        expired_valid = self.decision("2026-03-27", now, valid_until="2026-03-26T21:00:00+02:00")
+        self.assertEqual((expired_valid.status, expired_valid.reason, expired_valid.next_at),
+                         ("stale", "time_passed", None))
+        past_day = self.decision("2026-03-25", now)
+        self.assertEqual((past_day.status, past_day.reason, past_day.next_at),
+                         ("stale", "time_passed", None))
         for date_or_day, zone in (("Friday", "Europe/Athens"), ("2026-02-30", "Europe/Athens"),
                                   ("2026-03-27", "unknown")):
             with self.subTest(value=date_or_day, zone=zone):
-                self.assertEqual(self.decision(date_or_day, now, zone=zone).reason, "clarify_time")
+                bad = self.decision(date_or_day, now, zone=zone)
+                self.assertEqual((bad.status, bad.reason, bad.next_at), ("proposed", "clarify_time", None))
+
+    def test_skipped_local_midnight_and_custom_quiet_hours(self):
+        havana = self.decision(
+            "2026-03-08", "2026-03-06T12:00:00-05:00", zone="America/Havana",
+            observed="2026-03-06T12:00:00-05:00",
+            gate_policy=SendGatePolicy(timezone="America/Havana"),
+        )
+        self.assertEqual((havana.status, havana.reason, havana.next_at, havana.event_policy_expiry),
+                         ("eligible", "event_policy_recheck", "2026-03-08T01:00:00+00:00", "2026-03-08T05:00:00+00:00"))
+        skipped_day = self.decision(
+            "2011-12-30", "2011-12-28T12:00:00-10:00", zone="Pacific/Apia",
+            observed="2011-12-28T12:00:00-10:00",
+        )
+        self.assertEqual((skipped_day.status, skipped_day.reason, skipped_day.next_at),
+                         ("proposed", "clarify_time", None))
+
+        custom_gate = SendGatePolicy(timezone="Europe/Athens", quiet_start_hour=18, quiet_end_hour=9)
+        aligned = self.decision("2026-03-27", "2026-03-26T12:00:00+02:00", gate_policy=custom_gate)
+        self.assertEqual((aligned.status, aligned.reason, aligned.next_at),
+                         ("eligible", "event_policy_recheck", "2026-03-26T15:59:00+00:00"))
+        self.assertFalse(custom_gate.is_quiet_hour(datetime.fromisoformat(aligned.next_at))[0])
 
 
 class SyntheticProfile:
@@ -673,6 +721,351 @@ class M5CandidateTests(unittest.TestCase):
         with p.open(interactive=True) as (_, store, rec, runner):
             found = run_command("auto proposals", p.config, p.owner, store, rec, runner)["proposals"]
         self.assertEqual([item["source_fact_id"] for item in found], [older])
+
+    def test_date_only_update_reconciles_followup_schedule_hold_and_stale(self):
+        p = self.profile
+        p.enable()
+        first = p.add("event_reconcile", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-13",
+        }})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["next_eval_at_utc"], "2026-12-12T18:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-12T22:00:00+00:00")
+
+        p.advance(1)
+        second = p.update(first, "event_reconcile", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-15",
+        }})
+        p.tick()
+        [updated] = p.rows()
+        self.assertEqual(updated["id"], row["id"])
+        self.assertEqual(updated["bound_fact_id"], second)
+        self.assertEqual(updated["status"], "active")
+        self.assertEqual(updated["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
+        self.assertEqual(updated["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
+
+        # Ambiguous update holds the bound follow-up in needs_recheck so obsolete schedule cannot fire.
+        p.advance(1)
+        third = p.update(second, "event_reconcile", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "Friday",
+        }})
+        p.tick()
+        [held] = p.rows()
+        self.assertEqual(held["bound_fact_id"], third)
+        self.assertEqual(held["status"], "needs_recheck")
+        self.assertNotIn("event_policy_expiry", held["condition"])
+        with p.open() as (_, store, _, runner):
+            check_now = datetime(2026, 12, 13, 9, 0, tzinfo=timezone.utc)
+            self.assertEqual(runner.gate.evaluate_followup(held, ctx=p.owner, now=check_now).decision, "held_recheck")
+            self.assertFalse(runner.verifier.verify(held["id"], ctx=p.owner, now=check_now, require_lease=False).ok)
+
+        # Valid date updates bound fact and schedule without auto-activating needs_recheck; past date expires.
+        p.advance(1)
+        fourth = p.update(third, "event_reconcile", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-16",
+        }})
+        p.tick()
+        [still_held] = p.rows()
+        self.assertEqual(still_held["bound_fact_id"], fourth)
+        self.assertEqual(still_held["status"], "needs_recheck")
+        self.assertEqual(still_held["next_eval_at_utc"], "2026-12-13T08:03:00+00:00")
+        self.assertEqual(still_held["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
+        with p.open() as (_, store, _, runner):
+            check_now = datetime(2026, 12, 13, 9, 0, tzinfo=timezone.utc)
+            self.assertEqual(runner.gate.evaluate_followup(still_held, ctx=p.owner, now=check_now).decision, "held_recheck")
+            self.assertFalse(runner.verifier.verify(still_held["id"], ctx=p.owner, now=check_now, require_lease=False).ok)
+
+        p.advance(1)
+        p.update(fourth, "event_reconcile", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-10",
+        }})
+        p.tick()
+        [expired] = p.rows()
+        self.assertEqual(expired["status"], "expired")
+        self.assertEqual(p.cases()[0]["decision"], "stale")
+        with p.open() as (_, store, _, runner):
+            check_now = datetime(2026, 12, 13, 9, 0, tzinfo=timezone.utc)
+            self.assertEqual(runner.gate.evaluate_followup(expired, ctx=p.owner, now=check_now).decision, "expired")
+
+    def test_date_only_update_respects_active_lease_and_restore_hold(self):
+        p = self.profile
+        p.enable()
+        first = p.add("leased_event", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        p.tick()
+        [row] = p.rows()
+        due_time = datetime(2026, 12, 11, 18, 5, tzinfo=timezone.utc)
+        with p.open() as (_, store, _, _):
+            lease = store.claim_next_due(ctx=p.owner, worker_id="worker_1", lease_seconds=120, now=due_time)
+            self.assertEqual(lease["status"], "claimed")
+        p.now = due_time
+        second = p.update(first, "leased_event", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-15",
+        }})
+        with self.assertRaisesRegex(RuntimeError, "candidate_close_deferred"):
+            p.tick()
+        with p.open() as (_, store, _, _):
+            rel = store.release_lease(
+                row["id"], ctx=p.owner, worker_id="worker_1",
+                lease_generation=lease["lease_generation"], now=due_time,
+            )
+            self.assertEqual(rel["status"], "released")
+        self.assertGreater(p.tick(), 0)
+        [rebound] = p.rows()
+        self.assertEqual(rebound["bound_fact_id"], second)
+        self.assertEqual(rebound["status"], "active")
+
+        with p.open() as (_, store, _, _):
+            store.transition_status(
+                rebound["id"], "needs_recheck", ctx=p.owner, actor="reconciler",
+                event_type="ASTAKOS_RESTORE_DETECTED", reason="restore_detected", now=p.now,
+            )
+        p.advance(1)
+        third = p.update(second, "leased_event", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-16",
+        }})
+        p.tick()
+        self.assertEqual(p.rows()[0]["status"], "needs_recheck")
+        self.assertEqual(p.cases()[0]["reason"], "restore_hold")
+        self.assertEqual(p.cases()[0]["decision"], "enrolled")
+        hold_ver = p.cases()[0]["state_version"]
+        self.assertEqual(p.tick(), 0)
+        self.assertEqual(p.cases()[0]["state_version"], hold_ver)
+
+        with p.open() as (_, store, reconciler, _):
+            resolved = reconciler.resolve_restore_divergence(
+                rebound["id"], ctx=p.owner, resolution="rebind", target_fact_id=third, now=p.now,
+            )
+            self.assertEqual(resolved["status"], "rebound")
+            self.assertEqual(resolved["new_status"], "active")
+            self.assertIn(rebound["id"], reviewable_candidate_ids(p.config, store))
+        # Next tick replays the deferred schedule/boundary automatically without any new Astakos update.
+        self.assertEqual(p.tick(), 0)
+        [replayed] = p.rows()
+        self.assertEqual(replayed["bound_fact_id"], third)
+        self.assertEqual(replayed["status"], "active")
+        self.assertEqual(replayed["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
+        self.assertEqual(p.cases()[0]["reason"], "bound_reconcile")
+        self.assertEqual(p.cases()[0]["decision"], "enrolled")
+        with p.open() as (_, _, _, runner):
+            check_dec = runner.gate.evaluate_followup(
+                replayed, ctx=p.owner, now=datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(check_dec.decision, "eligible")
+        p.advance(1)
+        fourth = p.update(third, "leased_event", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-17",
+        }})
+        p.tick()
+        [resumed] = p.rows()
+        self.assertEqual(resumed["bound_fact_id"], fourth)
+        self.assertEqual(resumed["status"], "active")
+        self.assertEqual(resumed["condition"].get("event_policy_expiry"), "2026-12-16T22:00:00+00:00")
+
+    def test_date_only_policy_expiry_blocks_late_gate_and_presend_after_event(self):
+        p = self.profile
+        p.enable()
+        p.add("late_boundary", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        p.tick()
+        [row] = p.rows()
+        self.assertIsNone(row["deadline_utc"])
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
+        with p.open() as (_, _, _, runner):
+            before = datetime(2026, 12, 11, 19, 0, tzinfo=timezone.utc)
+            after = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)
+            self.assertEqual(runner.gate.evaluate_followup(row, ctx=p.owner, now=before).decision, "eligible")
+            self.assertTrue(runner.verifier.verify(row["id"], ctx=p.owner, now=before, require_lease=False).ok)
+            late_gate = runner.gate.evaluate_followup(row, ctx=p.owner, now=after)
+            late_verify = runner.verifier.verify(row["id"], ctx=p.owner, now=after, require_lease=False)
+            self.assertEqual((late_gate.decision, late_gate.reason), ("expired", "event_policy_boundary_passed"))
+            self.assertEqual((late_verify.ok, late_verify.reason), (False, "event_policy_boundary_passed"))
+
+    def test_classifier_upgrade_reclassifies_tracked_v1_proposals_without_backfill(self):
+        from astakos_followup_bridge.candidate_rules import Decision
+
+        p = self.profile
+        untracked = p.add("pre_optin_date", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-13",
+        }})
+        p.enable()
+        eligible_v1 = p.add("v1_proposal", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        dismissed_v1 = p.add("v1_dismissed", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        with patch("astakos_followup_bridge.candidates.CLASSIFIER_VERSION", "deterministic_v1"), patch(
+            "astakos_followup_bridge.candidates.classify",
+            return_value=Decision("proposed", "missing_schedule", "reply", "deadline_no_reply"),
+        ):
+            p.tick()
+        proposals = {item["source_fact_id"]: item["id"] for item in self.profile.cases() if item["decision"] == "proposed"}
+        with p.open(interactive=True) as (_, store, rec, runner):
+            self.assertEqual(run_command(
+                f"auto dismiss {proposals[dismissed_v1]}", p.config, p.owner, store, rec, runner,
+            )["status"], "dismissed")
+        self.assertEqual(p.rows(), [])
+        p.tick()
+        cases = {c["source_fact_id"]: c for c in p.cases()}
+        self.assertNotIn(untracked, cases)
+        self.assertEqual((cases[eligible_v1]["decision"], cases[eligible_v1]["classifier"]),
+                         ("enrolled", CLASSIFIER_VERSION))
+        self.assertEqual(cases[dismissed_v1]["decision"], "suppressed")
+        [row] = p.rows()
+        self.assertEqual(row["bound_fact_id"], eligible_v1)
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
+        with p.open() as (worker, _, _, _), patch.object(worker, "_fact", side_effect=AssertionError("reclassified")):
+            self.assertEqual(worker.tick(), 0)
+
+    def test_classifier_upgrade_defers_superseded_source_beyond_page_size(self):
+        p = self.profile
+        p.enable()
+        first = p.add("paged_v1", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-13",
+        }})
+        p.tick()
+        with p.open() as (_, store, _, _):
+            store._conn.execute(
+                "UPDATE candidate_cases SET classifier='deterministic_v1' WHERE source_fact_id=?", (first,),
+            )
+            store._conn.commit()
+        for i in range(55):
+            p.add(f"spacer_{i:02d}", {})
+        p.advance(1)
+        second = p.update(first, "paged_v1", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-15",
+        }})
+        self.assertEqual(p.tick(), 50)
+        [mid_row] = p.rows()
+        self.assertEqual(mid_row["status"], "active")
+        [mid_case] = [c for c in p.cases() if c["followup_id"] == mid_row["id"]]
+        self.assertNotEqual(mid_case["decision"], "stale")
+        self.assertGreater(p.tick(), 0)
+        [final_row] = p.rows()
+        self.assertEqual(final_row["status"], "active")
+        self.assertEqual(final_row["bound_fact_id"], second)
+        self.assertEqual(final_row["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
+        self.assertEqual(final_row["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
+        [final_case] = [c for c in p.cases() if c["followup_id"] == final_row["id"]]
+        self.assertEqual(final_case["classifier"], CLASSIFIER_VERSION)
+
+    def test_stale_expiration_defers_when_source_recovers_mid_transaction(self):
+        p = self.profile
+        p.enable()
+        fact = p.add("recover_race", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-13",
+        }})
+        p.tick()
+        [row] = p.rows()
+        p.advance(1)
+        p.update(fact, "recover_race", {
+            "followup_v1": {"category": "reply", "status": "pending", "start_at": "2026-12-15"},
+        })
+        expired_vu = (p.now - timedelta(minutes=1)).isoformat()
+        with p.memory._lock:
+            latest_id = p.memory._conn.execute(
+                "SELECT id FROM facts WHERE slot_key='recover_race' AND status='active'",
+            ).fetchone()["id"]
+            p.memory._conn.execute("UPDATE facts SET valid_until=? WHERE id=?", (expired_vu, latest_id))
+            p.memory._conn.commit()
+        with p.open() as (worker, store, _, _):
+            orig_fact = worker._fact
+            calls = []
+
+            def racing_fact(scope, target_id):
+                res = orig_fact(scope, target_id)
+                if target_id == latest_id:
+                    calls.append(1)
+                    if len(calls) >= 2 and res is not None:
+                        return {**res, "revision": res["revision"] + 1, "valid_until": None}
+                return res
+
+            with patch.object(worker, "_fact", side_effect=racing_fact):
+                with self.assertRaisesRegex(RuntimeError, "candidate_close_deferred"):
+                    worker.tick()
+            self.assertEqual(store.get_followup(row["id"], ctx=p.owner)["status"], "active")
+
+    def test_unconfirmed_update_clears_stale_event_policy_expiry_on_needs_recheck(self):
+        p = self.profile
+        p.enable()
+        first = p.add("unconfirmed_boundary", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
+        p.advance(1)
+        second = p.update(first, "unconfirmed_boundary", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-15",
+        }})
+        with p.memory._lock:
+            p.memory._conn.execute(
+                "UPDATE facts SET verification_state='assistant_inferred' WHERE id=?", (second,),
+            )
+            p.memory._conn.commit()
+        p.tick()
+        [held] = p.rows()
+        self.assertEqual(held["status"], "needs_recheck")
+        self.assertNotIn("event_policy_expiry", held["condition"])
+        with p.open() as (_, _, _, runner):
+            dec = runner.gate.evaluate_followup(held, ctx=p.owner, now=datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc))
+            self.assertEqual(dec.decision, "held_recheck")
+
+    def test_custom_quiet_hours_align_candidate_and_gate_and_revoke_grant(self):
+        p = self.profile
+        self.assertEqual(p.enable()["status"], "enabled")
+        custom_settings = {**SETTINGS, "quiet_start_hour": 18, "quiet_end_hour": 9}
+        p.config = Companion.load(p.home, custom_settings.get)
+        with p.open() as (_, store, _, _):
+            # Changing quiet hours revokes prior grant persistently across revert.
+            self.assertEqual(current_grant(p.config, store), "")
+            default_cfg = Companion.load(p.home, SETTINGS.get)
+            self.assertEqual(current_grant(default_cfg, store), "")
+        self.assertEqual(p.enable()["status"], "enabled")
+        p.add("quiet_aligned", {"followup_v1": {
+            "category": "reply", "status": "pending", "start_at": "2026-12-12",
+        }})
+        p.tick()
+        [row] = p.rows()
+        # Cutoff 20:00 local (+02:00) falls inside 18..09 quiet hours; pulls back to 17:59+02:00 (15:59Z).
+        self.assertEqual(row["next_eval_at_utc"], "2026-12-11T15:59:00+00:00")
+        with p.open() as (_, _, _, runner):
+            scheduled = datetime.fromisoformat(row["next_eval_at_utc"])
+            self.assertEqual(runner.gate.evaluate_followup(row, ctx=p.owner, now=scheduled).decision, "eligible")
+
+    def test_beta6_curator_date_only_envelope_roundtrip(self):
+        from astakos_memory.curator import AstakosCurator
+
+        p = self.profile
+        p.enable()
+        curator1 = AstakosCurator(p.memory, llm_fn=lambda *_: json.dumps({"ops": [{
+            "action": "ADD", "content": "Waiting for reply on event 2026-12-13.",
+            "slot_key": "beta6_reply", "entity": "beta6_event", "attribute": "status",
+            "structured_value": {"followup_v1": {"category": "reply", "status": "pending", "start_at": "2026-12-13"}},
+        }]}))
+        r1 = curator1.curate_turn("Event is on 2026-12-13", "Noted.", ctx=p.memory_scope, now=p.now)
+        fid1 = r1["results"][0]["id"]
+        p.tick()
+        self.assertEqual(p.rows()[0]["next_eval_at_utc"], "2026-12-12T18:00:00+00:00")
+
+        p.advance(1)
+        curator2 = AstakosCurator(p.memory, llm_fn=lambda *_: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": fid1,
+            "content": "Event moved to 2026-12-15.", "slot_key": "beta6_reply",
+            "entity": "beta6_event", "attribute": "status",
+            "structured_value": {"followup_v1": {"category": "reply", "status": "pending", "start_at": "2026-12-15"}},
+        }]}))
+        r2 = curator2.curate_turn("Moved to 2026-12-15", "Updated.", ctx=p.memory_scope, now=p.now)
+        fid2 = r2["results"][0]["id"]
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["bound_fact_id"], fid2)
+        self.assertEqual(row["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
 
 
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires actual Hermes")

@@ -9,10 +9,10 @@ from .authz_bridge import (
     AstakosReadOnlyClient, BridgeAccessContext, OwnerLinkPolicy, canonical_profile_id,
     load_owner_links, resolve_verified_channel,
 )
-from .bridge_store import BridgeStore
+from .bridge_store import BridgeStore, TimezoneDatabaseUnavailableError
 from .delivery import DeliveryRunner, RecipientAuthorizer
 from .candidates import AutomaticPolicy
-from .gate import AutonomousCoexistenceReader, SendGate
+from .gate import AutonomousCoexistenceReader, SendGate, SendGatePolicy
 from .reconciler import Reconciler
 from .renderer import NotificationRenderer
 from .secrets import contains_secret
@@ -34,6 +34,7 @@ class Companion:
     language: str
     cron_enabled: bool
     automatic: AutomaticPolicy = field(default_factory=AutomaticPolicy)
+    gate_policy: SendGatePolicy = field(default_factory=SendGatePolicy)
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -57,7 +58,15 @@ class Companion:
             automatic = AutomaticPolicy.load(read_setting)
         except ValueError as exc:
             raise SetupNeeded("invalid_automatic_policy") from exc
-        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic)
+        try:
+            gate_policy = SendGatePolicy(
+                timezone=read_setting("timezone", "Europe/Athens"),
+                quiet_start_hour=read_setting("quiet_start_hour", 23),
+                quiet_end_hour=read_setting("quiet_end_hour", 8),
+            )
+        except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
+            raise SetupNeeded("invalid_gate_policy") from exc
+        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy)
         config.links()
         return config
 
@@ -115,7 +124,7 @@ class Companion:
             with BridgeStore(bridge_path, astakos_client=memory) as store:
                 reader = AutonomousCoexistenceReader(autonomous_path)
                 runner = DeliveryRunner(
-                    store, memory, SendGate(store, autonomous_reader=reader),
+                    store, memory, SendGate(store, policy=self.gate_policy, autonomous_reader=reader),
                     NotificationRenderer(), self.recipient_authorizer(links),
                     live_delivery_enabled=False,
                 )

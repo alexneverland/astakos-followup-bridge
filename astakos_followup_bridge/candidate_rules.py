@@ -54,7 +54,7 @@ SCHEDULE_FIELDS = (
     ("eta", "reschedule_eta", 0),
 )
 SAFE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-CLASSIFIER_VERSION = "deterministic_v1"
+CLASSIFIER_VERSION = "deterministic_v2"
 DEFAULT_EVENT_RECHECK_CUTOFF = "20:00"
 EVENT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 EVENT_CUTOFF = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -102,6 +102,7 @@ class Decision:
     binding: dict | None = None
     episode: str = ""
     semantic: str = ""
+    event_policy_expiry: str | None = None
 
 
 def source_veto(value):
@@ -153,59 +154,94 @@ def _wall_instant(day, clock, zone):
     return min((dt for dt in possible if dt.astimezone(zone).replace(tzinfo=None) == wall), default=None)
 
 
-def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until):
+def _day_start_instant(day, zone):
+    """Return the first UTC instant whose local calendar date in zone is day."""
+    midnight = _wall_instant(day, time.min, zone)
+    if midnight is not None:
+        return midnight
+    day_utc = datetime.combine(day, time.min, timezone.utc)
+    lo = int((day_utc - timedelta(hours=18)).timestamp())
+    hi = int((day_utc + timedelta(hours=18)).timestamp())
+    if (datetime.fromtimestamp(lo, timezone.utc).astimezone(zone).date() >= day
+            or datetime.fromtimestamp(hi, timezone.utc).astimezone(zone).date() < day):
+        return None
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if datetime.fromtimestamp(mid, timezone.utc).astimezone(zone).date() >= day:
+            hi = mid
+        else:
+            lo = mid + 1
+    found = datetime.fromtimestamp(lo, timezone.utc)
+    return found if found.astimezone(zone).date() == day else None
+
+
+def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, gate_policy=None):
     # The Send Gate module imports the store, which imports this module via authz.
     from .gate import SendGatePolicy, resolve_gate_tzinfo
 
     now = now.astimezone(timezone.utc)
     if valid_until is not None and valid_until <= now:
-        return "stale", "time_passed", None
-    gate = SendGatePolicy()
+        return "stale", "time_passed", None, None
+    gate = gate_policy if gate_policy is not None else SendGatePolicy()
     if zone_name is None:
         zone_name = gate.timezone
     if not isinstance(zone_name, str) or not isinstance(cutoff, str) or not EVENT_CUTOFF.fullmatch(cutoff):
-        return "proposed", "clarify_time", None
+        return "proposed", "clarify_time", None, None
     try:
         day = date.fromisoformat(value)
         zone = resolve_gate_tzinfo(zone_name)
-        event_limit = _wall_instant(day, time.min, zone)
+        event_limit = _day_start_instant(day, zone)
         cap = _wall_instant(day - timedelta(days=1), time.fromisoformat(cutoff), zone)
         local_day = now.astimezone(zone).date()
     except (ValueError, OverflowError):
-        return "proposed", "clarify_time", None
+        return "proposed", "clarify_time", None, None
     if day < local_day:
-        return "stale", "time_passed", None
+        return "stale", "time_passed", None, None
     if event_limit is None or cap is None or (fact.get("valid_until") and valid_until is None):
-        return "proposed", "clarify_time", None
+        return "proposed", "clarify_time", None, None
     if hours is None:
-        return "proposed", "missing_schedule", None
+        return "proposed", "missing_schedule", None, None
     observed = _instant(fact.get("observed_at"))
     if observed is None or observed > now:
-        return "proposed", "invalid_observation_time", None
+        return "proposed", "invalid_observation_time", None, None
 
     limit = min(event_limit, valid_until) if valid_until is not None else event_limit
     target = max(now, min(observed + timedelta(hours=hours), cap))
     if target >= limit:
-        return "proposed", "no_pre_event_window", None
+        return "proposed", "no_pre_event_window", None, None
 
+    expiry_iso = event_limit.isoformat()
     # Search on the UTC timeline so repeated or skipped wall hours cannot delay past the event date.
     minute = timedelta(minutes=1)
+    if now <= cap:
+        forward_end = min(limit, target + timedelta(hours=48))
+        schedule = target
+        while schedule <= cap and schedule < forward_end and gate.is_quiet_hour(schedule)[0]:
+            schedule = schedule.replace(second=0, microsecond=0) + minute
+        if schedule <= cap and schedule < forward_end and not gate.is_quiet_hour(schedule)[0]:
+            return "eligible", "event_policy_recheck", schedule.isoformat(), expiry_iso
+        # A configured cutoff in quiet hours still allows an earlier pre-cutoff window.
+        before_min = max(now, target - timedelta(hours=48))
+        before = target.replace(second=0, microsecond=0) - minute
+        while before >= before_min and gate.is_quiet_hour(before)[0]:
+            before -= minute
+        if before >= before_min and not gate.is_quiet_hour(before)[0]:
+            return "eligible", "event_policy_recheck", before.isoformat(), expiry_iso
+        if before_min < target and not gate.is_quiet_hour(before_min)[0]:
+            return "eligible", "event_policy_recheck", before_min.isoformat(), expiry_iso
+        return "proposed", "no_pre_event_window", None, None
+
+    # Cutoff has already passed: preserve next allowed pre-event window before the event date.
     schedule = target
     search_end = min(limit, target + timedelta(hours=48))
     while schedule < search_end and gate.is_quiet_hour(schedule)[0]:
         schedule = schedule.replace(second=0, microsecond=0) + minute
-    if schedule < search_end:
-        return "eligible", "event_policy_recheck", schedule.isoformat()
-    # A configured cutoff in evening quiet hours can still leave time earlier that evening.
-    before = target.replace(second=0, microsecond=0) - minute
-    while before >= max(now, target - timedelta(hours=48)) and gate.is_quiet_hour(before)[0]:
-        before -= minute
-    if before >= max(now, target - timedelta(hours=48)):
-        return "eligible", "event_policy_recheck", before.isoformat()
-    return "proposed", "no_pre_event_window", None
+    if schedule < search_end and not gate.is_quiet_hour(schedule)[0]:
+        return "eligible", "event_policy_recheck", schedule.isoformat(), expiry_iso
+    return "proposed", "no_pre_event_window", None, None
 
 
-def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF):
+def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
     """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
     if fact.get("source_veto"):
         return Decision("rejected", "source_veto")
@@ -262,13 +298,19 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
     if (prefix == "followup_v1." and len(present) == 1 and present[0][0] == "start_at"
             and isinstance(start_date, str) and EVENT_DATE.fullmatch(start_date)):
         zone_name = data.get("timezone", structured.get("timezone"))
-        outcome, reason, next_at = _date_recheck(
+        outcome, reason, next_at, policy_expiry = _date_recheck(
             fact, start_date, zone_name, event_recheck_cutoff, recheck_hours.get(category), now, valid_until,
+            gate_policy=gate_policy,
+        )
+        gate_key = (
+            [gate_policy.timezone, gate_policy.quiet_start_hour, gate_policy.quiet_end_hour]
+            if gate_policy is not None else None
         )
         return Decision(outcome, reason, category, trigger, next_at=next_at, episode=episode,
                         schedule_policy="event_policy_recheck" if next_at else "",
                         semantic=fingerprint([category, status, start_date, zone_name, event_recheck_cutoff,
-                                              recheck_hours.get(category), next_at]))
+                                              recheck_hours.get(category), next_at, policy_expiry, gate_key]),
+                        event_policy_expiry=policy_expiry)
     if present:
         field, rule, offset, value = present[0]
         anchor = _instant(value)

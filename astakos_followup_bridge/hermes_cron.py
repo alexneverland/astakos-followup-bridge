@@ -136,6 +136,7 @@ def execute(mode: str, expected_home: Path, model=None):
             processor = CandidateProcessor(
                 config, access, store, runner.astakos_client,
                 policy_loader=lambda: runtime_config(expected_home),
+                gate_policy=runner.gate.policy,
             )
             try:
                 processor.tick()

@@ -143,7 +143,7 @@ def run_tool(operation, args, config, ctx, store, runner):
 
 def run_command(raw_args, config, ctx, store, reconciler, runner):
     args = raw_args.split()
-    candidates = CandidateProcessor(config, ctx, store, runner.astakos_client)
+    candidates = CandidateProcessor(config, ctx, store, runner.astakos_client, gate_policy=runner.gate.policy)
     if args in (["auto"], ["auto", "status"]):
         return candidates.diagnostics()
     if args == ["auto", "off"]:
