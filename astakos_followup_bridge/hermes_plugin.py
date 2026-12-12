@@ -152,11 +152,12 @@ def run_tool(operation, args, config, ctx, store, runner):
 
 def run_command(raw_args, config, ctx, store, reconciler, runner):
     args = raw_args.split()
-    if args in (["live", "on"], ["live", "off"]):
-        return config.set_live(store, ctx, enabled=args[1] == "on")
+    if args in (["live", "on"], ["live", "off"], ["live", "continuous"]):
+        return config.set_live(store, ctx, enabled=args[1] != "off", continuous=args[1] == "continuous")
     if args == ["live", "status"]:
         return {**config.live_status(store),
-                "live_delivery_enabled": config.live_delivery_enabled}
+                "live_delivery_enabled": config.live_delivery_enabled,
+                "continuous_delivery_enabled": config.continuous_delivery_enabled}
     if len(args) == 2 and args[0] in {"mute", "unmute"} and args[1] in CATEGORIES:
         return {"muted_categories": sorted(store.set_category_mute(
             ctx.profile_id, ctx.owner_user_id, args[1], muted=args[0] == "mute",
@@ -240,7 +241,7 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
                 expected_state_version=row["state_version"], respect_active_lease=True,
                 event_type="UNCERTAIN_CLOSED_IN_SHADOW",
             ))
-    return {"usage": "/bridge auto [status|off|enable detect|enable create|enable enroll] · /bridge live on|off|status · mute|unmute CATEGORY · cancel|resolve ID · "
+    return {"usage": "/bridge auto [status|off|enable detect|enable create|enable enroll] · /bridge live on|continuous|off|status · mute|unmute CATEGORY · cancel|resolve ID · "
                      "/bridge [status|diagnostics|preview [ID]] · enroll ID · unenroll ID · rebind ID [FACT] · "
                      "restore ID (reverify|cancel|rebind FACT) · uncertain ID (cancel|close)"}
 

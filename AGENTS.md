@@ -44,6 +44,7 @@
 
 - Require both the profile ceiling and explicit consent from the linked Telegram DM. Check the current consent and policy again immediately before transport.
 - Consume the review generation once via CAS, then use M3 reservations, attempts, receipts and quarantine. Keep Autonomous cooldown diagnostic and cron output local. See [M6 live delivery](docs/M6_LIVE_DELIVERY.md).
+- Standing delivery remains an explicit separate owner opt-in with a disabled-by-default continuous ceiling. Rotate its grant nonce at the final checkpoint CAS; never reuse an old review grant or loosen quiet hours, owner cooldown, per-item send limits, reservations or uncertain-delivery fencing.
 
 ## Verification
 

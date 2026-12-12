@@ -38,6 +38,7 @@ class Companion:
     automatic: AutomaticPolicy = field(default_factory=AutomaticPolicy)
     gate_policy: SendGatePolicy = field(default_factory=SendGatePolicy)
     live_delivery_enabled: bool = False
+    continuous_delivery_enabled: bool = False
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -47,10 +48,12 @@ class Companion:
         language = read_setting("language", "el")
         cron_enabled = read_setting("cron_enabled", False)
         live = read_setting("live_delivery_enabled", False)
+        continuous = read_setting("continuous_delivery_enabled", False)
         if (
             read_setting("shadow_mode", True) is not True
             or type(live) is not bool
-            or (live and channel != "telegram")
+            or type(continuous) is not bool
+            or ((live or continuous) and channel != "telegram")
             or type(cron_enabled) is not bool
             or not all(isinstance(value, str) and value and value == value.strip()
                        and len(value) <= 160 and not contains_secret(value)
@@ -72,7 +75,7 @@ class Companion:
             )
         except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
             raise SetupNeeded("invalid_gate_policy") from exc
-        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live)
+        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live, continuous)
         config.links()
         return config
 
@@ -126,6 +129,10 @@ class Companion:
 
     def _live_policy(self) -> str:
         policy = (self.recipient, self.language, self.gate_policy, self.automatic)
+        # Keep legacy pilot grants compatible, but enabling continuous mode
+        # changes the consent fingerprint and requires explicit owner activation.
+        if self.continuous_delivery_enabled:
+            policy += ("continuous-ceiling-v1",)
         return hashlib.sha256(repr(policy).encode()).hexdigest()
 
     def _live_permit(self, store: BridgeStore) -> str:
@@ -133,41 +140,59 @@ class Companion:
             return ""
         value = store.get_kv(self._live_key()) or ""
         fields = value.split(":")
-        if len(fields) == 3 and fields[0] == self._live_policy() and fields[2] in {"0", "1"}:
+        modes = {"0", "1", "continuous"} if self.continuous_delivery_enabled else {"0", "1"}
+        if len(fields) == 3 and fields[0] == self._live_policy() and fields[2] in modes:
             return value
         return ""
 
     def live_grant(self, store: BridgeStore) -> str:
         permit = self._live_permit(store)
-        return permit if permit.endswith(":1") else ""
+        return permit if permit.endswith((":1", ":continuous")) else ""
 
-    def consume_pilot_send(self, store: BridgeStore, grant: str, *, checkpoint: tuple[str, str]) -> bool:
+    def authorize_dispatch(self, store: BridgeStore, grant: str, *, checkpoint: tuple[str, str]) -> bool:
+        """Fence every final dispatch against the current consent and review generation."""
         if not grant or self.live_grant(store) != grant:
             return False
+        if grant.endswith(":continuous"):
+            # Rotate the nonce, not the standing authorization. An old review
+            # cannot reuse its grant even if its checkpoint has not settled.
+            replacement = self._live_policy() + ":" + uuid4().hex + ":continuous"
+        else:
+            replacement = grant[:-1] + "0"
         return store.compare_and_set_kv(
-            self._live_key(), grant, grant[:-1] + "0", expected_checkpoint=checkpoint,
+            self._live_key(), grant, replacement, expected_checkpoint=checkpoint,
         )
 
     def live_status(self, store: BridgeStore) -> dict:
         permit = self._live_permit(store)
-        remaining = int(permit.endswith(":1"))
-        return {"mode": "live" if remaining else "shadow", "pilot_remaining_dms": remaining,
+        continuous = permit.endswith(":continuous")
+        remaining = None if continuous else int(permit.endswith(":1"))
+        return {"mode": "live" if continuous or remaining else "shadow",
+                "continuous": continuous, "pilot_remaining_dms": remaining,
                 "pilot_exhausted": permit.endswith(":0")}
 
-    def set_live(self, store: BridgeStore, ctx: BridgeAccessContext, *, enabled: bool) -> dict:
+    def set_live(self, store: BridgeStore, ctx: BridgeAccessContext, *, enabled: bool, continuous: bool = False) -> dict:
         expected = self.interactive_context("telegram", "dm", self.recipient, ctx.gateway_session_key, self.recipient)
         if ctx != expected:
             raise PermissionError("unauthorized")
         if enabled and not (self.live_delivery_enabled and self.cron_enabled):
             return {"status": "live_ceiling_disabled"}
+        if enabled and continuous and not self.continuous_delivery_enabled:
+            return {"status": "continuous_ceiling_disabled"}
         old = store.get_kv(self._live_key())
-        if enabled and (permit := self._live_permit(store)):
-            return {"status": "live" if permit.endswith(":1") else "pilot_exhausted"}
         if not enabled:
             store.set_kv(self._live_key(), "off")
             return {"status": "shadow"}
-        token = self._live_policy() + ":" + uuid4().hex + ":1"
-        return {"status": "live" if store.compare_and_set_kv(self._live_key(), old, token) else "retry"}
+        permit = self._live_permit(store)
+        if permit.endswith(":continuous"):
+            return {"status": "live", "continuous": True}
+        if permit and not continuous:
+            return {"status": "live" if permit.endswith(":1") else "pilot_exhausted"}
+        mode = "continuous" if continuous else "1"
+        token = self._live_policy() + ":" + uuid4().hex + ":" + mode
+        if not store.compare_and_set_kv(self._live_key(), old, token):
+            return {"status": "retry"}
+        return {"status": "live", "continuous": True} if continuous else {"status": "live"}
 
     @contextmanager
     def open(self):

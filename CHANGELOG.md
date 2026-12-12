@@ -2,6 +2,13 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev10] - Standing live delivery opt-in (2026-12-12)
+
+- Preserve the one-DM pilot and shadow defaults. Add a separate disabled-by-default continuous_delivery_enabled ceiling and explicit /bridge live continuous consent from the verified linked Telegram DM. Ordinary /bridge live on remains a pilot unless already continuously authorized.
+- Bind standing consent to the configured owner, recipient and policy. Rotate its dispatch nonce atomically against the reviewed generation at the final pre-RPC barrier rather than exhausting the standing authorization. Preserve the current grant and epoch checks, one-send automatic item limit, quiet hours, 90-minute Bridge cooldown, owner reservation, CAS, receipt and uncertain-delivery quarantine.
+- /bridge live off revokes either mode. Operator ceilings block sends while disabled; explicitly revoke before re-enabling if consent should not resume.
+- Add isolated multi-tick/restart, opt-in and foreign-owner, stale-checkpoint, kill-switch and uncertain-delivery tests. No schema migration, historical backfill, provider change or automatic production activation.
+
 ## [0.1.0.dev9] - Terminal lifecycle continuity (2026-12-12)
 
 - Follow a bounded, reciprocal single-parent revision chain when multiple confirmed updates occur between candidate ticks. Episode-key aliases alone cannot authorize closure; ambiguous lineage still requires review.
