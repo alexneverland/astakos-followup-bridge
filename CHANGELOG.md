@@ -2,6 +2,12 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev6] — M6 live delivery pilot (2026-12-12)
+
+- Route fresh review SEND decisions through M3 reservations, final source and authorization checks, receipts, and uncertain-delivery quarantine.
+- Default to shadow. The profile ceiling and linked Telegram owner's explicit activation permit one outbound DM attempt, consumed atomically before transport.
+- Apply an independent Bridge cooldown and retain Autonomous overlap diagnostics. Prefix Bridge notifications with `Astakos ·`.
+
 ## [0.1.0.dev5] — Event-aware recheck hardening (2026-12-11)
 
 - Reconcile managed M5 follow-up schedules, `needs_recheck` holds, and `expired` transitions atomically inside candidate transactions when source dates or validity change (preserving CAS, lease, and restore guards).

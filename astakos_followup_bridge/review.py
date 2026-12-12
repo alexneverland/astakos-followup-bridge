@@ -1,4 +1,4 @@
-"""Durable shadow reviews on top of the deterministic Bridge delivery barriers."""
+"""Fenced reviews and live dispatch through the existing Bridge delivery barriers."""
 
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -9,12 +9,12 @@ from typing import Any
 
 from .candidates import current_grant, reviewable_candidate_ids
 from .companion import public_item
-from .delivery import PreSendVerifier
 from .gate import SendGate
 from .secrets import contains_secret
 
 BACKOFF_SECONDS = (300, 900, 3600)
 REVIEW_LEASE_SECONDS = 120
+LIVE_WORKER_PREFIX = "bridge-live-"
 ACTIONS = {"send", "snooze", "skip", "suggest_close", "propose_resolution"}
 PROPOSALS = {"confirm_outcome", "check_schedule", "review_dependency"}
 HELD_REASONS = {
@@ -196,6 +196,16 @@ class ReviewQueue:
         report = self.reconciler.reconcile(ctx=self.scoped_context(self.rows()), now=now)
         if report.errors:
             return "held recheck"
+        reservation = self.store.get_owner_delivery_reservation(
+            profile_id=self.ctx.profile_id, owner_user_id=self.ctx.owner_user_id,
+        )
+        if (reservation and reservation["status"] == "dispatched"
+                and reservation["worker_id"].startswith(LIVE_WORKER_PREFIX)
+                and reservation["lease_until_utc"] <= now.astimezone(timezone.utc).isoformat()):
+            self.store.reclaim_expired_leases(
+                now=now, defer_dispatched_reservations=True,
+                recover_live_dispatch=(self.ctx.profile_id, self.ctx.owner_user_id),
+            )
         if self.pending_legacy_dispatch():
             return "held uncertain"
         for _ in range(8):
@@ -208,23 +218,25 @@ class ReviewQueue:
                 batch = None
             rows = self.rows()
             versions = {fid: item_versions(row) for fid, row in rows.items()}
+            live = self.runner.live_delivery_enabled and self.config.live_grant(self.store)
             state["items"] = {
                 fid: item for fid, item in state["items"].items()
                 if fid in versions and versions[fid][0] == item["version"]
+                and not (live and item["outcome"] == "would_send")
             }
             if batch and self.valid_batch(batch, versions, now):
                 return self.signal(batch)
             state["batch"] = None
             results = self.shadow(now, self.candidates(state, rows, timestamp))
             bucket = timestamp // 300
-            if (record_comparison and state.get("autonomous_hold_bucket") != bucket
-                    and "held_cooldown:cooldown_active:autonomous" in results.held_followup_ids.values()):
+            if record_comparison and state.get("autonomous_hold_bucket") != bucket:
                 observed = self.autonomous_hold_counts(now, rows, results, state)
-                state["autonomous_hold_bucket"] = bucket
-                state["autonomous_held_item_ticks"] = state.get("autonomous_held_item_ticks", 0) + observed["held_due"]
-                state["autonomous_otherwise_eligible_item_ticks"] = (
-                    state.get("autonomous_otherwise_eligible_item_ticks", 0) + observed["otherwise_eligible"]
-                )
+                if observed["held_due"]:
+                    state["autonomous_hold_bucket"] = bucket
+                    state["autonomous_held_item_ticks"] = state.get("autonomous_held_item_ticks", 0) + observed["held_due"]
+                    state["autonomous_otherwise_eligible_item_ticks"] = (
+                        state.get("autonomous_otherwise_eligible_item_ticks", 0) + observed["otherwise_eligible"]
+                    )
             ids = sorted(results.would_send_followup_ids)
             if ids:
                 state["generation"] += 1
@@ -274,16 +286,22 @@ class ReviewQueue:
 
     def autonomous_hold_counts(self, now, rows, report, state):
         gate, runner = self.runner.gate, self.runner
+        snapshot = report.autonomous_snapshot
+        if (snapshot.status != "ok" or snapshot.last_send_ts is None
+                or now.timestamp() - snapshot.last_send_ts >= gate.policy.cooldown_minutes * 60):
+            return {"held_due": 0, "checked": 0, "otherwise_eligible": 0}
         eligible = self.candidates(state, rows, int(now.timestamp()))
-        held = [fid for fid in report.due_followup_ids if fid in eligible and
-                report.held_followup_ids.get(fid) == "held_cooldown:cooldown_active:autonomous"]
-        audit_gate = SendGate(self.store, policy=replace(gate.policy, respect_autonomous_cooldown=False))
-        verifier = PreSendVerifier(self.store, runner.astakos_client, audit_gate, runner.recipient_authorizer)
+        audit_gate = SendGate(self.store, policy=replace(gate.policy, respect_autonomous_cooldown=True))
         ctx = self.scoped_context(rows)
-        inspected = sorted(held)[:50]
+        inspected = sorted(eligible.intersection(report.due_followup_ids))[:50]
+        held = [fid for fid in inspected if audit_gate.evaluate_followup(
+            rows[fid], ctx=ctx, now=now, autonomous_snap=snapshot,
+        ).reason == "cooldown_active:autonomous"]
         return {
             "held_due": len(held), "checked": len(inspected),
-            "otherwise_eligible": sum(verifier.verify(fid, ctx=ctx, now=now, require_lease=False).ok for fid in inspected),
+            "otherwise_eligible": sum(runner.verifier.verify(
+                fid, ctx=ctx, now=now, require_lease=False,
+            ).ok for fid in held),
         }
 
     def digest(self, batch=None):
@@ -351,6 +369,9 @@ class ReviewQueue:
         versions = {fid: item_versions(row) for fid, row in self.rows().items()}
         if not self.valid_batch(batch, versions, now):
             return "stale"
+        live_grant = self.config.live_grant(self.store) if self.runner.live_delivery_enabled else ""
+        decision_context = self.current_context()
+        approved = {}
         batch["started_at"] = int(now.timestamp())
         state["review_claims"] = state.get("review_claims", 0) + 1
         if not self.commit(raw, state, batch["versions"]):
@@ -412,16 +433,32 @@ class ReviewQueue:
                         result = "reviewed"
                         for fid, decision in decisions.items():
                             action = decision["action"]
+                            checks = state["items"].get(fid, {}).get("checks", 0)
+                            ready = None
+                            outcome = action
+                            if action == "snooze":
+                                ready = int(now.timestamp()) + 60 * decision["minutes"]
+                            elif action == "skip" and live_grant:
+                                ready = int(now.timestamp()) + 86400 * min(2 ** min(checks, 3), 7)
+                                checks = min(checks + 1, 3)
+                            elif action == "send":
+                                outcome = "would_send"
+                                if live_grant:
+                                    approved[fid] = batch["versions"][fid][1]
+                                    outcome = "send_consumed"
                             item = {
                                 "version": batch["versions"][fid][0], "failures": 0,
-                                "ready": int(now.timestamp()) + 60 * decision["minutes"]
-                                if action == "snooze" else None,
-                                "outcome": "would_send" if action == "send" else action,
+                                "ready": ready, "outcome": outcome,
                             }
+                            if checks:
+                                item["checks"] = checks
                             if action == "propose_resolution":
                                 item["proposal"] = decision["proposal"]
                             state["items"][fid] = item
-                        state["batch"] = None
+                        if approved:
+                            batch["dispatch_ids"] = sorted(approved)
+                        else:
+                            state["batch"] = None
                     else:
                         result = "stale"
         except Exception:
@@ -432,4 +469,61 @@ class ReviewQueue:
         if result != "reviewed":
             self.fail(state, now_ts, result)
         expected = batch["versions"] if result == "reviewed" else None
-        return result if self.commit(claimed, state, expected) else "fenced"
+        if not self.commit(claimed, state, expected):
+            return "fenced"
+        if result == "reviewed" and approved:
+            return self.dispatch(state, approved, live_grant, decision_context)
+        return result
+
+    def dispatch(self, state, approved, live_grant, decision_context):
+        """A CAS-consumed generation permits one bounded M3 dispatch in this process."""
+        batch = state["batch"]
+        consumed = canonical(state)
+        status = "dispatch_unavailable"
+        sent = ()
+        try:
+            rows = self.rows()
+            ctx = self.scoped_context({fid: rows[fid] for fid in approved})
+            managed = {fid for fid in approved if rows[fid]["condition"].get("bridge_m5_grant")}
+
+            def fresh(consume):
+                if (not self.policy_loader or not ctx.scheduled_review_only
+                        or ctx.verified_channel != "telegram"
+                        or self.clock().timestamp() >= batch["started_at"] + REVIEW_LEASE_SECONDS):
+                    return False
+                current = self.policy_loader()
+                if current != self.config or self.store.get_kv(self.key) != consumed:
+                    return False
+                current.links()
+                if managed and (self.suspend_automatic
+                        or not decision_context.candidate_grant
+                        or ctx.candidate_grant != decision_context.candidate_grant
+                        or current_grant(current, self.store) != decision_context.candidate_grant
+                        or not managed.issubset(reviewable_candidate_ids(current, self.store))):
+                    return False
+                if consume:
+                    return current.consume_pilot_send(self.store, live_grant, checkpoint=(self.key, consumed))
+                return current.live_grant(self.store) == live_grant
+
+            report = self.runner.deliver_batch(
+                ctx=ctx, worker_id=f"{LIVE_WORKER_PREFIX}{batch['generation']}",
+                approved_versions=approved, dispatch_allowed=fresh,
+                language=self.config.language, lease_seconds=180, now=self.clock,
+            )
+            status = report.status
+            sent = report.followup_ids if status == "sent" else ()
+        except Exception:
+            pass  # Existing M3 leases and quarantine handle interrupted dispatches.
+
+        for fid in approved:
+            item = state["items"][fid]
+            item["outcome"] = "sent" if fid in sent else (
+                "send_deferred" if status == "sent" else status
+            )
+            # Only known non-delivery can get another model decision. An ambiguous
+            # result stays quarantined by M3 and never retries this generation.
+            if item["outcome"] in {"send_deferred", "aborted_pre_send", "noop", "refused"}:
+                item["ready"] = int(self.clock().timestamp()) + BACKOFF_SECONDS[0]
+        state["batch"] = None
+        self.commit(consumed, state)
+        return status

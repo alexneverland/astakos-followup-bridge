@@ -19,7 +19,7 @@ from astakos_followup_bridge.companion import Companion
 from astakos_followup_bridge.gate import SendGatePolicy
 from astakos_followup_bridge.hermes_cron import execute
 from astakos_followup_bridge.hermes_plugin import run_command
-from astakos_followup_bridge.review import ReviewQueue
+from astakos_followup_bridge.review import ReviewQueue, canonical
 from tests.test_delivery_m3 import (
     AstakosAccessContext, AstakosStore, _MockTransport, _SyntheticEmbedder,
     _create_synthetic_autonomous_db,
@@ -495,13 +495,70 @@ class M5CandidateTests(unittest.TestCase):
         before = path.read_bytes()
         with p.open() as (worker, store, reconciler, runner):
             queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
-            self.assertEqual(queue.wake(record_comparison=True), "held cooling")
-            self.assertEqual(queue.wake(record_comparison=True), "held cooling")
+            signal = queue.wake(record_comparison=True)
+            self.assertTrue(signal.startswith("review ids "))
+            self.assertEqual(queue.wake(record_comparison=True), signal)
             self.assertEqual(queue.digest()["autonomous_snapshot"]["held_item_ticks"], 1)
             self.assertEqual(queue.digest()["autonomous_snapshot"]["cooldown_comparison"],
                              {"held_due": 1, "checked": 1, "otherwise_eligible": 1})
             self.assertEqual(runner.transport.calls, [])
         self.assertEqual(path.read_bytes(), before)
+
+    def test_live_m5_revocation_after_claim_blocks_dispatch(self):
+        p = self.profile
+        p.enable()
+        p.add("automatic_live")
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, reconciler, runner):
+            self.assertEqual(run_command("live on", p.config, p.owner, store, reconciler, runner),
+                             {"status": "live"})
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            [row] = p.rows()
+            fid = row["id"]
+            mark = store.mark_owner_reservation_dispatched
+
+            def revoke(**kwargs):
+                result = mark(**kwargs)
+                run_command("auto off", p.config, p.owner, store, reconciler, runner)
+                return result
+
+            with patch.object(store, "mark_owner_reservation_dispatched", side_effect=revoke):
+                self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})),
+                                 "aborted_pre_send")
+            self.assertEqual(runner.transport.calls, [])
+            self.assertEqual(store.get_followup(fid, ctx=p.owner)["sends_count"], 0)
+
+    def test_live_m5_item_cannot_send_again_after_pilot_rearm(self):
+        p = self.profile
+        p.enable()
+        p.add("automatic_single_send")
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            self.assertEqual(p.config.set_live(store, p.owner, enabled=True), {"status": "live"})
+        [row] = p.rows()
+        fid = row["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(90)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=False)
+            p.config.set_live(store, p.owner, enabled=True)
+            result = store.transition_status(
+                fid, "active", ctx=p.owner, actor="tester", next_eval_at_utc=p.now.isoformat(), now=p.now,
+            )
+            self.assertEqual(result["status"], "transitioned")
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
+            self.assertEqual(queue.shadow(p.now).held_followup_ids[fid], "max_sends_reached:max_sends_reached")
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
 
     def test_automatic_m4_review_recovers_timeout_and_malformed_results(self):
         from astakos_followup_bridge.review import ReviewText

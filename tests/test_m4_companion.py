@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
@@ -10,12 +11,14 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+from threading import Event
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from astakos_followup_bridge import BridgeAccessContext
 from astakos_followup_bridge.companion import Companion, PLUGIN_ID, SetupNeeded
+from astakos_followup_bridge.delivery import HermesCliTransport, ParsedTransportResult
 from astakos_followup_bridge.hermes_cron import (
     _reconcile_windows_venv_overlay, execute, hermes_model, provision, script_main,
 )
@@ -53,7 +56,7 @@ class M4CompanionTests(unittest.TestCase):
     def advance(self, minutes):
         self.now += timedelta(minutes=minutes)
 
-    def create(self, slot="package", enroll=True, applicable_channel=None, dependency=None):
+    def create(self, slot="package", enroll=True, applicable_channel=None, dependency=None, condition=None):
         fact = self.memory.add_fact(
             f"Private source transcript for {slot}", ctx=self.memory_scope, slot_key=slot,
             entity="SSD", attribute="status", visibility="user_private",
@@ -63,7 +66,7 @@ class M4CompanionTests(unittest.TestCase):
             row = store.create_followup(
                 ctx=self.owner, fact_id=fact["id"], next_eval_at=self.now.isoformat(),
                 delivery_channel="telegram", title="Παραλαβή SSD από courier", trigger_kind="waiting_external",
-                dependency_followup_id=dependency, now=self.now,
+                dependency_followup_id=dependency, condition=condition, now=self.now,
             )
             self.assertEqual(row["status"], "created", row)
             if enroll:
@@ -75,7 +78,183 @@ class M4CompanionTests(unittest.TestCase):
     def queue(self):
         with self.config.open() as (store, reconciler, runner):
             runner.transport = _MockTransport()
-            yield ReviewQueue(self.config, self.config.cron_context(), store, reconciler, runner, lambda: self.now)
+            yield ReviewQueue(self.config, self.config.cron_context(), store, reconciler, runner, lambda: self.now,
+                              policy_loader=lambda: self.config)
+
+    def enable_live(self):
+        self.config = replace(self.config, live_delivery_enabled=True)
+        with self.config.open() as (store, reconciler, runner):
+            self.assertEqual(run_command("live on", self.config, self.owner, store, reconciler, runner),
+                             {"status": "live"})
+
+    def test_live_tick_sends_only_approved_ids_despite_autonomous_cooldown(self):
+        _, approved = self.create(slot="approved")
+        _, skipped = self.create(slot="skipped")
+        self.enable_live()
+        auto = self.home / "plugin-data" / "hermes-autonomous"
+        auto.mkdir()
+        _create_synthetic_autonomous_db(auto / "followups.db", last_send=self.now.timestamp(),
+                                        active_subjects=["Παραλαβή SSD από courier"])
+        model = Mock(return_value=canonical({approved: {"action": "send"}, skipped: {"action": "skip"}}))
+        with (
+            patch("astakos_followup_bridge.hermes_cron.runtime_config", return_value=self.config),
+            patch("astakos_followup_bridge.review.datetime", wraps=datetime) as clock,
+            patch.object(HermesCliTransport, "send", return_value=ParsedTransportResult(
+                outcome="sent", message_id="tg_test_42",
+            )) as send,
+        ):
+            clock.now.return_value = self.now
+            self.assertEqual(execute("tick", self.home, model=model), {"wakeAgent": False})
+            self.assertEqual(execute("tick", self.home, model=model), {"wakeAgent": False})
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["target"], "telegram:555000111")
+            self.assertTrue(send.call_args.kwargs["message"].startswith("Astakos · "))
+        model.assert_called_once()
+        with self.queue() as queue:
+            row = queue.store.get_followup(approved, ctx=self.owner)
+            self.assertEqual((row["sends_count"], row["last_sent_msg_id"]), (1, "tg_test_42"))
+            self.assertEqual(queue.store.get_delivery_attempts(skipped, ctx=self.owner), [])
+            self.assertEqual(queue.store.get_last_send_ts(self.owner.profile_id, self.owner.owner_user_id),
+                             self.now.timestamp())
+            _, state = queue.read()
+            self.assertEqual(state["items"][skipped]["ready"], int(self.now.timestamp()) + 86400)
+            self.assertEqual(self.config.set_live(queue.store, self.owner, enabled=True),
+                             {"status": "pilot_exhausted"})
+        self.advance(90)
+        _, later = self.create(slot="later")
+        with self.queue() as queue:
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({later: {"action": "send"}})),
+                             "reviewed")
+            self.assertEqual(queue.runner.transport.calls, [])
+
+    def test_live_requires_owner_grant_and_denies_foreign_owner(self):
+        _, fid = self.create()
+        self.config = replace(self.config, live_delivery_enabled=True)
+        with self.queue() as queue:
+            foreign = replace(self.owner, owner_user_id="owner_2")
+            with self.assertRaises(PermissionError):
+                self.config.set_live(queue.store, foreign, enabled=True)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})),
+                             "reviewed")
+            self.assertEqual(queue.runner.transport.calls, [])
+
+    def test_live_dispatch_rechecks_kill_switch_source_and_expiry_after_claim(self):
+        self.enable_live()
+        for scenario in ("revoked", "source_changed", "expired"):
+            with self.subTest(scenario=scenario):
+                expiry = (self.now + timedelta(seconds=1)).isoformat() if scenario == "expired" else None
+                fact_id, fid = self.create(slot=scenario, condition={"event_policy_expiry": expiry} if expiry else None)
+                with self.queue() as queue:
+                    mark = queue.store.mark_owner_reservation_dispatched
+
+                    def interrupt(**kwargs):
+                        result = mark(**kwargs)
+                        if scenario == "revoked":
+                            self.config.set_live(queue.store, self.owner, enabled=False)
+                        elif scenario == "source_changed":
+                            updated = self.memory.update_fact(
+                                "Synthetic source revision changed", ctx=self.memory_scope,
+                                replaces_id=fact_id, now=self.now,
+                            )
+                            self.assertEqual(updated["status"], "updated")
+                        else:
+                            self.now += timedelta(seconds=2)
+                        return result
+
+                    with patch.object(queue.store, "mark_owner_reservation_dispatched", side_effect=interrupt):
+                        self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})),
+                                         "aborted_pre_send")
+                    self.assertEqual(queue.runner.transport.calls, [])
+                    [attempt] = queue.store.get_delivery_attempts(fid, ctx=self.owner)
+                    self.assertEqual(attempt["status"], "failed")
+                    self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["sends_count"], 0)
+                    run_command(f"cancel {fid}", self.config, self.owner, queue.store, queue.reconciler, queue.runner)
+                if scenario == "revoked":
+                    self.enable_live()
+
+    def test_concurrent_live_review_consumes_once_and_quarantines_uncertain_transport(self):
+        _, fid = self.create()
+        self.enable_live()
+        entered, finish = Event(), Event()
+        def model(_):
+            entered.set()
+            self.assertTrue(finish.wait(5))
+            return canonical({fid: {"action": "send"}})
+
+        with self.queue() as first, self.queue() as second, ThreadPoolExecutor(max_workers=1) as pool:
+            first.runner.transport = _MockTransport(lambda _: ParsedTransportResult(
+                outcome="uncertain", error_code="timeout",
+            ))
+            signal = first.wake()
+            running = pool.submit(first.review, signal, model)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(second.review(second.wake(), Mock(side_effect=AssertionError)), "idle")
+            finally:
+                finish.set()
+            self.assertEqual(running.result(timeout=5), "uncertain")
+            self.assertEqual(len(first.runner.transport.calls), 1)
+            self.assertEqual(second.runner.transport.calls, [])
+            self.assertEqual(second.store.get_followup(fid, ctx=self.owner)["status"], "uncertain_sent")
+            self.assertEqual(second.review(signal, Mock(side_effect=AssertionError)), "idle")
+            self.assertTrue(self.config.live_status(second.store)["pilot_exhausted"])
+
+    def test_kill_switch_abort_can_receive_a_fresh_review_after_rearm(self):
+        _, fid = self.create()
+        self.enable_live()
+        with self.queue() as queue:
+            signal = queue.wake()
+            mark = queue.store.mark_owner_reservation_dispatched
+
+            def kill_before_transport(**kwargs):
+                result = mark(**kwargs)
+                self.config.set_live(queue.store, self.owner, enabled=False)
+                return result
+
+            model = Mock(return_value=canonical({fid: {"action": "send"}}))
+            with patch.object(queue.store, "mark_owner_reservation_dispatched", side_effect=kill_before_transport):
+                self.assertEqual(queue.review(signal, model), "aborted_pre_send")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.assertEqual(self.config.set_live(queue.store, self.owner, enabled=True), {"status": "live"})
+            self.advance(5)
+            fresh = queue.wake()
+            self.assertNotEqual(fresh, signal)
+            self.assertEqual(queue.review(signal, model), "idle")
+            self.assertEqual(queue.review(fresh, model), "sent")
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(len(queue.runner.transport.calls), 1)
+
+    def test_live_respects_bridge_cooldown_and_quiet_hours(self):
+        self.now = self.now.replace(hour=21)  # 23:00 in Athens
+        _, fid = self.create()
+        self.enable_live()
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "held night")
+            self.advance(9 * 60)  # 08:00 local
+            queue.store.set_last_send_ts(self.owner.profile_id, self.owner.owner_user_id, self.now.timestamp())
+            self.assertEqual(queue.wake(), "held cooling")
+            self.advance(90)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+
+    def test_live_followup_change_after_consumption_fences_lease(self):
+        _, fid = self.create()
+        self.enable_live()
+        with self.queue() as queue:
+            claim = queue.store.claim_due_followup
+
+            def change_schedule(*args, **kwargs):
+                result = queue.store.transition_status(
+                    fid, "active", ctx=self.owner, actor="tester",
+                    deadline_utc=(self.now + timedelta(hours=4)).isoformat(), now=self.now,
+                )
+                self.assertEqual(result["status"], "transitioned")
+                return claim(*args, **kwargs)
+
+            with patch.object(queue.store, "claim_due_followup", side_effect=change_schedule):
+                self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})),
+                                 "aborted_pre_send")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.assertEqual(queue.store.get_delivery_attempts(fid, ctx=self.owner), [])
 
     def test_interactive_tools_create_view_update_resolve_and_cancel(self):
         from astakos_followup_bridge.hermes_plugin import validate_args
@@ -386,8 +565,6 @@ class M4CompanionTests(unittest.TestCase):
                                         active_subjects=["Παραλαβή SSD από courier"])
         original = path.read_bytes()
         with self.queue() as queue:
-            self.assertEqual(queue.wake(), "held cooling")
-            self.advance(90)
             model = Mock(return_value=canonical({fid: {"action": "skip"}}))
             self.assertEqual(queue.review(queue.wake(), model), "reviewed")
             sent = json.loads(model.call_args.args[0])
@@ -428,7 +605,7 @@ class M4CompanionTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(PermissionError):
                 self.config.interactive_context(*args)
         with self.assertRaises(SetupNeeded):
-            Companion.load(self.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+            Companion.load(self.home, {**SETTINGS, "live_delivery_enabled": "true"}.get)
         _, fid = self.create()
         with self.config.open() as (store, _, runner):
             foreign = BridgeAccessContext(self.owner.profile_id, "owner_2", "telegram")

@@ -2074,6 +2074,7 @@ class BridgeStore:
         lease_seconds: int = 120,
         channel: Optional[str] = None,
         now: Optional[datetime] = None,
+        expected_state_version: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Atomically acquire a Windows-safe SQLite lease on a specific due active follow-up."""
         clean_worker = str(worker_id or "").strip()
@@ -2096,6 +2097,8 @@ class BridgeStore:
             ok, auth_err = can_access_followup(ctx, d, channel=channel)
             if not ok:
                 return {"status": "not_claimed", "reason": auth_err}
+            if expected_state_version is not None and d["state_version"] != expected_state_version:
+                return {"status": "not_claimed", "reason": "stale_state_version"}
             if d["status"] != "active":
                 return {"status": "not_claimed", "reason": f"not_active:{d['status']}"}
             if d["next_eval_at_utc"] > now_iso:
@@ -2334,6 +2337,7 @@ class BridgeStore:
 
     def reclaim_expired_leases(
         self, *, now: Optional[datetime] = None, defer_dispatched_reservations: bool = False,
+        recover_live_dispatch: Optional[Tuple[str, str]] = None,
     ) -> int:
         now_dt = now or datetime.now(timezone.utc)
         if now_dt.tzinfo is None:
@@ -2397,7 +2401,9 @@ class BridgeStore:
             ).fetchall()
             for rrow in expired_res:
                 if defer_dispatched_reservations and rrow["status"] == "dispatched":
-                    continue
+                    identity = (rrow["profile_id"], rrow["owner_user_id"])
+                    if identity != recover_live_dispatch or not rrow["worker_id"].startswith("bridge-live-"):
+                        continue
                 new_st = "quarantined" if str(rrow["status"]) == "dispatched" else "released"
                 conn.execute(
                     """
@@ -3069,6 +3075,7 @@ class BridgeStore:
     def compare_and_set_kv(
         self, key: str, expected: Optional[str], value: str, *,
         expected_followup_versions: Optional[Mapping[str, int]] = None,
+        expected_checkpoint: Optional[Tuple[str, str]] = None,
     ) -> bool:
         """Atomically publish a Bridge state checkpoint if its stored value still matches."""
         if not key or contains_secret(key) or contains_secret(value):
@@ -3078,6 +3085,10 @@ class BridgeStore:
             row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
             if (row["v"] if row is not None else None) != expected:
                 return False
+            if expected_checkpoint is not None:
+                checkpoint = conn.execute("SELECT v FROM kv WHERE k = ?", (expected_checkpoint[0],)).fetchone()
+                if checkpoint is None or checkpoint["v"] != expected_checkpoint[1]:
+                    return False
             for fid, version in (expected_followup_versions or {}).items():
                 fu = conn.execute("SELECT state_version FROM followups WHERE id = ?", (fid,)).fetchone()
                 if fu is None or fu["state_version"] != version:

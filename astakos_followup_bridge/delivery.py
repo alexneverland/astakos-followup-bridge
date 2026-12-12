@@ -194,7 +194,7 @@ def resolve_hermes_executable(
     venv_dirs = (
         list(trusted_venv_scripts)
         if trusted_venv_scripts is not None
-        else [Path(sys.executable).resolve().parent]
+        else [Path(sys.executable).resolve().parent, Path(sys.prefix).resolve() / "Scripts"]
     )
     for directory in venv_dirs:
         if not isinstance(directory, Path):
@@ -934,7 +934,9 @@ class DeliveryRunner:
         open_rows = self._list_all_open_followups(ctx)
         if candidate_ids is not None:
             open_rows = [row for row in open_rows if row["id"] in candidate_ids]
-        batch_dec: BatchGateDecision = self.gate.evaluate_batch(open_rows, ctx=ctx, now=now_dt)
+        batch_dec: BatchGateDecision = self.gate.evaluate_batch(
+            open_rows, ctx=ctx, now=now_dt, autonomous_diagnostics=True,
+        )
         by_id = {str(r["id"]): r for r in open_rows}
 
         due_ids: List[str] = []
@@ -1594,15 +1596,30 @@ class DeliveryRunner:
         language: Optional[str] = None,
         lease_seconds: int = 120,
         now: Optional[Union[datetime, Callable[[], datetime]]] = None,
+        approved_versions: Optional[Mapping[str, int]] = None,
+        dispatch_allowed: Optional[Callable[[bool], bool]] = None,
     ) -> DeliveryReport:
         """Select, reserve, lease, bounded-render, final-verify, and deliver up to max_batch_size items."""
         if not self.live_delivery_enabled:
             return DeliveryReport(status="refused", reason="live_delivery_disabled")
 
+        def authorized(*, consume: bool = False) -> bool:
+            if dispatch_allowed is None:
+                return approved_versions is None
+            try:
+                return dispatch_allowed(consume)
+            except Exception:
+                return False
+
+        if not authorized():
+            return DeliveryReport(status="refused", reason="review_authorization_changed")
+
         t_start = self._now(now)
-        self.store.reclaim_expired_leases(now=t_start)
+        self.store.reclaim_expired_leases(now=t_start, defer_dispatched_reservations=approved_versions is not None)
 
         open_rows = self._list_all_open_followups(ctx)
+        if approved_versions is not None:
+            open_rows = [row for row in open_rows if row["id"] in approved_versions]
         batch_dec = self.gate.evaluate_batch(open_rows, ctx=ctx, now=t_start)
         if not batch_dec.eligible_ids:
             reason = "no_eligible_followups"
@@ -1653,6 +1670,7 @@ class DeliveryRunner:
                 worker_id=worker_id,
                 lease_seconds=lease_seconds,
                 now=t_step,
+                expected_state_version=approved_versions.get(fid) if approved_versions is not None else None,
             )
             if claim.get("status") != "claimed":
                 aborted_reasons.append(f"{fid}:{claim.get('reason')}")
@@ -1660,6 +1678,8 @@ class DeliveryRunner:
             lease_gen = int(claim["lease_generation"])
             fu_claimed = self.store.get_followup(fid, ctx=ctx)
             state_ver = int(fu_claimed.get("state_version") or 1) if fu_claimed else None
+            if approved_versions is not None:
+                state_ver = approved_versions[fid] + 1
 
             chk = self.verifier.verify(
                 fid,
@@ -1891,6 +1911,8 @@ class DeliveryRunner:
             target_override=target_override,
             now_dt=t_dispatch,
         )
+        if disp_ok and not authorized(consume=True):
+            disp_ok, disp_reason = False, "review_authorization_changed"
         if not disp_ok:
             t_abort = self._now(now)
             self._abort_claimed_attempts_pre_dispatch(

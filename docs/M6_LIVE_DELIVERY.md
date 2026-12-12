@@ -1,0 +1,22 @@
+# M6 live delivery
+
+The configured Hermes profile keeps cron output local. An approved SEND from the existing review may call the M3 transport separately. Only the linked owner’s personal Telegram DM is eligible.
+
+| Active Autonomous v0.7.2 | Bridge |
+|---|---|
+| Personal Telegram DM, groups off, Europe/Athens | Same configured DM, verified against Astakos owner links. Europe/Athens default. |
+| Quiet 23:00–08:00, cooldown 90 minutes | Same hours and interval. The Bridge journal supplies its own cooldown. Autonomous overlap and counterfactual holds are diagnostic. |
+| One DM, up to 3 topics and 6 nonblank lines. The review prompt asks for short owner-language messages. 1,200 characters is the stored-text cap. | Same topic and line limits, isolated by verified destination and fact scope. A deterministic Greek/English summary starts with `Astakos ·` and enforces a 1,200-character outbound cap. |
+| Send schedules a revisit after 24 hours. Silent checks back off 1, 2, 4 and 7 days, or use a specified snooze. Repeated notifications need new information. | Live skips use 1, 2, 4 and 7 days. Review snooze remains 15 minutes to 24 hours. An automatic item sends at most once. Confirmed source closure is reconciled. |
+| Feedback in a 30-day window mutes the motivation category after one annoyed or three ignored. Later conversation supplies accepted, useless and other feedback. | Owner commands mute/unmute Bridge categories and resolve/cancel items. Review has authorized fact evidence and a preview. Automatic conversation-feedback scoring, timed auto-mutes and repeat reminders are outside this pipeline. |
+
+Review consumes SEND once with the existing generation and row-version CAS. The M3 runner only considers the approved IDs and rechecks the reviewed row on lease acquisition. Immediately before transport it revalidates the source revision, event-policy expiry, dependency, reservation, recipient, current owner link, live permission, and any M5 grant and enrollment. An uncertain RPC result is quarantined. Turning live off blocks subsequent dispatches. A Telegram RPC already in flight may still complete.
+
+The pilot permits one outbound DM attempt per activation. The final dispatch CAS spends it against the current review generation. A failed or uncertain transport still spends the attempt. After exhaustion, `live on` alone leaves the pilot in shadow. Starting another pilot requires `live off` then `live on` from the linked DM.
+
+## Enable or stop after approved installation
+
+1. In the linked Telegram DM, cancel any identified active test item with `/bridge cancel ID`. Its history stays available.
+2. In the intended Hermes profile run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled true`. Leave `shadow_mode: true` to retain local cron output.
+3. From the linked DM run `/bridge live on`, then `/bridge live status`.
+4. To stop dispatch, run `/bridge live off`. For an operator-level stop, run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled false`. Use `/bridge mute CATEGORY` and `/bridge unmute CATEGORY` for narrower controls. Use `/bridge resolve ID` to close an item after an owner-confirmed outcome.

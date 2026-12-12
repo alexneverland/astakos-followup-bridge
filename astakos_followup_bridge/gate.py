@@ -473,7 +473,8 @@ class SendGate:
             )
 
         # Shared Bridge + read-only Autonomous cooldown
-        if self.policy.autonomous_fail_mode == "fail_closed" and auto_snap.status == "read_error":
+        if (self.policy.respect_autonomous_cooldown
+                and self.policy.autonomous_fail_mode == "fail_closed" and auto_snap.status == "read_error"):
             return _dec(
                 "held_cooldown",
                 f"autonomous_read_error_fail_closed:{auto_snap.error}",
@@ -513,9 +514,13 @@ class SendGate:
         *,
         ctx: BridgeAccessContext,
         now: Optional[datetime] = None,
+        autonomous_diagnostics: bool = False,
     ) -> BatchGateDecision:
         now_dt = _norm_utc_dt(now)
-        auto_snap = self._read_autonomous(None)
+        auto_snap = (
+            self.autonomous_reader.read_snapshot() if autonomous_diagnostics and self.autonomous_reader
+            else self._read_autonomous(None)
+        )
         sorted_rows = sorted(
             followups,
             key=lambda r: (
