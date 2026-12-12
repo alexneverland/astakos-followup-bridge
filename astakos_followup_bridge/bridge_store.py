@@ -109,6 +109,14 @@ def normalize_utc_iso(value: str, *, tz_name: str = "UTC") -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+def schedule_after_hard_deadline(next_eval: str, deadline: Optional[str],
+                                 trigger_kind: str, condition: Mapping[str, Any]) -> bool:
+    """Reject an evaluation that the hard-expiry gate would immediately expire."""
+    return bool(deadline and datetime.fromisoformat(next_eval) >= datetime.fromisoformat(deadline)
+                and not (trigger_kind == "deadline_no_reply"
+                         and condition.get("send_on_deadline_passed") is True))
+
+
 def content_sha256(content: str) -> str:
     return hashlib.sha256((content or "").encode("utf-8")).hexdigest()
 
@@ -919,6 +927,9 @@ class BridgeStore:
         except (ValueError, TypeError):
             return {"status": "rejected", "reason": "invalid_schedule_or_condition"}
 
+        if schedule_after_hard_deadline(next_eval_utc, deadline_utc, trigger_kind, cond_obj):
+            return {"status": "rejected", "reason": "evaluation_at_or_after_deadline"}
+
         verified_primary = verifier.get_authorized_fact(
             root_fact_id,
             ctx,
@@ -1637,6 +1648,14 @@ class BridgeStore:
             schedule_changed = (
                 eff_next_eval != cur["next_eval_at_utc"] or eff_deadline != cur["deadline_utc"]
             )
+            # Owner edits and enrollment must not perpetuate an impossible schedule.
+            # Do not impede cancellation, unenrollment, or internal lifecycle recovery.
+            if (new_status in OPEN_STATUSES and (
+                    (schedule_changed and eff_event == "OWNER_SCHEDULE_CHANGED") or scheduled_review is True
+                ) and schedule_after_hard_deadline(
+                    eff_next_eval, eff_deadline, cur["trigger_kind"], json.loads(cur["condition_json"])
+                )):
+                return {"status": "rejected", "reason": "evaluation_at_or_after_deadline"}
             enroll_cond = json.loads(cur["condition_json"]) if scheduled_review is not None else {}
             enrollment_changed = scheduled_review is not None and (
                 enroll_cond.get("bridge_m4_review") is True
