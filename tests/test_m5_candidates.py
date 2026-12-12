@@ -755,6 +755,50 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(runner.transport.calls, [])
         self.assertEqual(path.read_bytes(), before)
 
+    def test_continuous_two_automatic_items_across_ticks_and_restart(self):
+        p = self.profile
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True,
+                                           "continuous_delivery_enabled": True}.get)
+        p.enable()
+        p.add("standing_first")
+        p.tick()
+        p.advance(5)
+        with p.open(interactive=True) as (_, store, rec, runner):
+            self.assertEqual(run_command("live continuous", p.config, p.owner, store, rec, runner),
+                             {"status": "live", "continuous": True})
+        [first] = p.rows()
+        fid = first["id"]
+        with p.open() as (worker, store, rec, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, rec, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            grant = p.config.live_grant(store)
+            signal = queue.wake()
+            self.assertEqual(queue.review(signal, lambda _: canonical({fid: {"action": "send"}})), "sent")
+            self.assertEqual(len(runner.transport.calls), 1)
+            self.assertTrue(p.config.live_status(store)["continuous"])
+            self.assertNotEqual(p.config.live_grant(store), grant)
+            self.assertEqual(queue.review(signal, Mock(side_effect=AssertionError)), "idle")
+        p.add("standing_second", {"delivery": {"status": "in_transit", "check_at": p.now.isoformat()}})
+        p.tick()
+        other = next(row["id"] for row in p.rows() if row["id"] != fid)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True,
+                                           "continuous_delivery_enabled": True}.get)
+        with p.open() as (worker, store, rec, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, rec, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.wake(), "held cooling")
+            self.assertEqual(runner.transport.calls, [])
+            p.advance(90)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({other: {"action": "send"}})),
+                             "sent")
+            self.assertEqual(len(runner.transport.calls), 1)
+            self.assertEqual(store.get_followup(fid, ctx=p.owner)["sends_count"], 1)
+            self.assertEqual(store.get_followup(other, ctx=p.owner)["sends_count"], 1)
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
+            self.assertEqual(len(store.get_delivery_attempts(other, ctx=p.owner)), 1)
+            self.assertTrue(p.config.live_status(store)["continuous"])
+            self.assertFalse(queue.shadow(p.now).would_send_followup_ids)
+
     def test_live_m5_revocation_after_claim_blocks_dispatch(self):
         p = self.profile
         p.enable()

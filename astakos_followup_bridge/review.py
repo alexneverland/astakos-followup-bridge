@@ -502,7 +502,7 @@ class ReviewQueue:
                         or not managed.issubset(reviewable_candidate_ids(current, self.store))):
                     return False
                 if consume:
-                    return current.consume_pilot_send(self.store, live_grant, checkpoint=(self.key, consumed))
+                    return current.authorize_dispatch(self.store, live_grant, checkpoint=(self.key, consumed))
                 return current.live_grant(self.store) == live_grant
 
             report = self.runner.deliver_batch(

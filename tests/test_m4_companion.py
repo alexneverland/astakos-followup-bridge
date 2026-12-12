@@ -87,6 +87,101 @@ class M4CompanionTests(unittest.TestCase):
             self.assertEqual(run_command("live on", self.config, self.owner, store, reconciler, runner),
                              {"status": "live"})
 
+    def test_continuous_requires_separate_ceiling_and_owner_activation(self):
+        self.enable_live()
+        with self.queue() as queue:
+            old_grant = self.config.live_grant(queue.store)
+            self.assertEqual(run_command("live continuous", self.config, self.owner,
+                                         queue.store, queue.reconciler, queue.runner),
+                             {"status": "continuous_ceiling_disabled"})
+            self.assertEqual(self.config.live_grant(queue.store), old_grant)
+        self.config = replace(self.config, continuous_delivery_enabled=True)
+        with self.queue() as queue:
+            self.assertFalse(self.config.live_grant(queue.store))
+            with self.assertRaises(PermissionError):
+                self.config.set_live(queue.store, replace(self.owner, owner_user_id="owner_2"),
+                                     enabled=True, continuous=True)
+            self.assertEqual(run_command("live on", self.config, self.owner,
+                                         queue.store, queue.reconciler, queue.runner), {"status": "live"})
+            self.assertFalse(self.config.live_status(queue.store)["continuous"])
+            self.assertEqual(run_command("live continuous", self.config, self.owner,
+                                         queue.store, queue.reconciler, queue.runner),
+                             {"status": "live", "continuous": True})
+            grant = self.config.live_grant(queue.store)
+            self.assertEqual(run_command("live continuous", self.config, self.owner,
+                                         queue.store, queue.reconciler, queue.runner),
+                             {"status": "live", "continuous": True})
+            self.assertEqual(self.config.live_grant(queue.store), grant)
+            self.assertTrue(self.config.live_status(queue.store)["continuous"])
+            self.assertIsNone(self.config.live_status(queue.store)["pilot_remaining_dms"])
+            self.assertFalse(replace(self.config, continuous_delivery_enabled=False).live_grant(queue.store))
+            self.assertFalse(replace(self.config, live_delivery_enabled=False).live_grant(queue.store))
+            self.assertFalse(replace(self.config, cron_enabled=False).live_grant(queue.store))
+            self.assertFalse(replace(self.config, language="en").live_grant(queue.store))
+            self.assertEqual(run_command("live off", self.config, self.owner,
+                                         queue.store, queue.reconciler, queue.runner), {"status": "shadow"})
+            self.assertFalse(self.config.live_grant(queue.store))
+            self.assertEqual(run_command("live on", self.config, self.owner,
+                                         queue.store, queue.reconciler, queue.runner), {"status": "live"})
+            self.assertFalse(self.config.live_status(queue.store)["continuous"])
+        with self.assertRaises(SetupNeeded):
+            Companion.load(self.home, {**SETTINGS, "continuous_delivery_enabled": "true"}.get)
+
+    def test_continuous_dispatch_rotates_grant_and_fences_old_checkpoint(self):
+        self.config = replace(self.config, live_delivery_enabled=True, continuous_delivery_enabled=True)
+        with self.queue() as queue:
+            self.config.set_live(queue.store, self.owner, enabled=True, continuous=True)
+            grant = self.config.live_grant(queue.store)
+            queue.store.set_kv("synthetic_checkpoint", "generation1")
+            self.assertFalse(self.config.authorize_dispatch(queue.store, grant,
+                             checkpoint=("synthetic_checkpoint", "stale")))
+            self.assertEqual(self.config.live_grant(queue.store), grant)
+            self.assertTrue(self.config.authorize_dispatch(queue.store, grant,
+                            checkpoint=("synthetic_checkpoint", "generation1")))
+            next_grant = self.config.live_grant(queue.store)
+            self.assertTrue(next_grant)
+            self.assertNotEqual(next_grant, grant)
+            self.assertFalse(self.config.authorize_dispatch(queue.store, grant,
+                             checkpoint=("synthetic_checkpoint", "generation1")))
+            self.config.set_live(queue.store, self.owner, enabled=False)
+            self.assertFalse(self.config.authorize_dispatch(queue.store, next_grant,
+                             checkpoint=("synthetic_checkpoint", "generation1")))
+
+    def test_continuous_kill_switch_after_claim_blocks_real_dispatch(self):
+        _, fid = self.create()
+        self.config = replace(self.config, live_delivery_enabled=True, continuous_delivery_enabled=True)
+        with self.queue() as queue:
+            self.config.set_live(queue.store, self.owner, enabled=True, continuous=True)
+        with self.queue() as queue:
+            mark = queue.store.mark_owner_reservation_dispatched
+            def revoke(**kwargs):
+                result = mark(**kwargs)
+                self.config.set_live(queue.store, self.owner, enabled=False)
+                return result
+            with patch.object(queue.store, "mark_owner_reservation_dispatched", side_effect=revoke):
+                self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})),
+                                 "aborted_pre_send")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["sends_count"], 0)
+
+    def test_continuous_uncertain_transport_quarantines_item_not_grant(self):
+        _, fid = self.create()
+        self.config = replace(self.config, live_delivery_enabled=True, continuous_delivery_enabled=True)
+        with self.queue() as queue:
+            self.config.set_live(queue.store, self.owner, enabled=True, continuous=True)
+        with self.queue() as queue:
+            queue.runner.transport = _MockTransport(lambda _: ParsedTransportResult(
+                outcome="uncertain", error_code="timeout"))
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})),
+                             "uncertain")
+            self.assertEqual(len(queue.runner.transport.calls), 1)
+            self.assertEqual(queue.store.get_followup(fid, ctx=self.owner)["status"], "uncertain_sent")
+            self.assertTrue(self.config.live_status(queue.store)["continuous"])
+        self.advance(90)
+        with self.queue() as queue:
+            self.assertFalse(queue.shadow(self.now).would_send_followup_ids)
+            self.assertEqual(len(queue.store.get_delivery_attempts(fid, ctx=self.owner)), 1)
+
     def test_live_tick_sends_only_approved_ids_despite_autonomous_cooldown(self):
         _, approved = self.create(slot="approved")
         _, skipped = self.create(slot="skipped")

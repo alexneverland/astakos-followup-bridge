@@ -1,4 +1,4 @@
-# M6 live delivery
+# M6 pilot and standing live delivery
 
 The configured Hermes profile keeps cron output local. An approved SEND from the existing review may call the M3 transport separately. Only the linked owner’s personal Telegram DM is eligible.
 
@@ -14,9 +14,17 @@ Review consumes SEND once with the existing generation and row-version CAS. The 
 
 The pilot permits one outbound DM attempt per activation. The final dispatch CAS spends it against the current review generation. A failed or uncertain transport still spends the attempt. After exhaustion, `live on` alone leaves the pilot in shadow. Starting another pilot requires `live off` then `live on` from the linked DM.
 
+## Standing live mode (dev10+)
+
+The successful one-DM pilot can be followed by a separate standing authorization. The profile must explicitly set both `live_delivery_enabled: true` and `continuous_delivery_enabled: true`. From the linked owner DM, `/bridge live continuous` grants future eligible dispatches. A prior pilot grant does not silently become standing consent; setting the new ceiling changes the policy fingerprint. `/bridge live on` still starts a one-attempt pilot when no current standing grant exists. Repeating the standing command is idempotent.
+
+Every final transport attempt still requires a fresh review generation, current row versions, valid owner and source scope, owner reservation, quiet hours and Bridge cooldown. The final CAS rotates the standing token rather than exhausting it, fencing replay of the captured grant. Automatic items still have `max_sends=1`. Failed or uncertain delivery retains the existing M3 handling; an ambiguous attempt is quarantined and is not automatically resent. Independent later eligible items may be reviewed without a new grant. No additional recipients, channels or new model calls are introduced solely by the standing authorization. Autonomous remains independent.
+
+`/bridge live status` reports `continuous: true`, `mode: live`, and `pilot_remaining_dms: null` for standing mode. `/bridge live off` revokes consent. Turning either operator ceiling off blocks dispatch while disabled; to permanently revoke before later re-enabling settings, also use `/bridge live off`. The final pre-RPC race is unchanged: an already authorized/in-flight RPC may still complete. Old releases do not recognize a standing token.
+
 ## Enable or stop after approved installation
 
 1. In the linked Telegram DM, cancel any identified active test item with `/bridge cancel ID`. Its history stays available.
 2. In the intended Hermes profile run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled true`. Leave `shadow_mode: true` to retain local cron output.
-3. From the linked DM run `/bridge live on`, then `/bridge live status`.
+3. From the linked DM run `/bridge live on`, then `/bridge live status`, for a one-DM pilot. After a successful pilot and separate approval, run `hermes config set plugins.entries.astakos-followup-bridge.settings.continuous_delivery_enabled true` and `/bridge live continuous`, then verify `/bridge live status`.
 4. To stop dispatch, run `/bridge live off`. For an operator-level stop, run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled false`. Use `/bridge mute CATEGORY` and `/bridge unmute CATEGORY` for narrower controls. Use `/bridge resolve ID` to close an item after an owner-confirmed outcome.
