@@ -1,4 +1,4 @@
-# Astakos Follow-up Bridge (`v0.1.0.dev8`)
+# Astakos Follow-up Bridge (`v0.1.0.dev9`)
 
 Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.5` through `v0.2.0-beta.8`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
 
@@ -8,7 +8,7 @@ The self-contained Hermes companion defaults to shadow mode (`live_delivery_enab
 
 See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), [installation and rollback guide](docs/M4_ROLLOUT.md), [M5 architecture](docs/M5_ARCHITECTURE.md), and [M5 benchmark](docs/M5_BENCHMARK.md).
 
-### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev8`)
+### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev9`)
 
 - **Zero-LLM deterministic candidate detection (`candidate_rules.py`, `candidates.py`)**: Incrementally processes committed Astakos `curator_log` entries, supporting explicit category objects, `event.requires_preparation`, and `Astakos Memory v0.2.0-beta.5` through `v0.2.0-beta.8` optional `structured_value.followup_v1` envelopes across Greek, Greeklish, and English without extra LLM calls.
 - **Explicit opt-in & fail-closed authorization**: Detection, creation, and enrollment ceilings default to `false` and require a one-time grant from the linked Telegram DM (`/bridge auto enable detect|create|enroll`) bound to policy epoch and owner links; `/bridge auto off` or policy changes (including quiet hours / timezone) revoke immediately.

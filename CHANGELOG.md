@@ -2,6 +2,13 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev9] - Terminal lifecycle continuity (2026-12-12)
+
+- Follow a bounded, reciprocal single-parent revision chain when multiple confirmed updates occur between candidate ticks. Episode-key aliases alone cannot authorize closure; ambiguous lineage still requires review.
+- Atomically bind the latest confirmed terminal fact and close the existing managed follow-up without requiring an obsolete scheduling field. Preserve owner scope, policy epoch, restore holds, CAS, lease fences and uncertain-delivery quarantine.
+- On upgrade, resume a bounded sweep of already tracked cases to recover a managed needs_recheck binding whose current terminal evidence has verified lineage. No historical discovery, policy changes, schema migration or live delivery activation.
+- Add isolated multi-revision completion, cancellation, recovery, duplicate-alias and restore-hold regressions.
+
 ## [0.1.0.dev8] - Manual and automatic routing contract (2026-12-12)
 
 - Reject manual creation by default while a valid automatic creation/enrollment grant and cron are active. A deliberately requested manual_override preserves the existing manually managed, unenrolled route; the flag does not change owner grants.

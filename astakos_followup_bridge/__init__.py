@@ -88,7 +88,7 @@ from .structured_rules import (
     validate_condition_rules,
 )
 
-__version__ = "0.1.0.dev8"
+__version__ = "0.1.0.dev9"
 
 __all__ = [
     "ALL_KNOWN_VISIBILITIES",
