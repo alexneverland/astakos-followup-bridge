@@ -1,6 +1,6 @@
 # M4 shadow installation and rollback
 
-The procedures below are for an approved installation. The M4 working tree is a review candidate.
+Historical M4 procedures below describe the shadow foundation; for current dev10 setup, see [Installation](INSTALLATION.md) and [M6 consent](M6_LIVE_DELIVERY.md).
 
 ## Installation
 
@@ -25,7 +25,7 @@ The profile selected by the cron subprocess must match the one containing the sc
 - `/bridge rebind ID` lists authorized split candidates. `/bridge rebind ID FACT` resolves a known candidate. Use `/bridge restore ID reverify`, `/bridge restore ID rebind FACT`, or `/bridge restore ID cancel` for a restore hold.
 - `/bridge uncertain ID cancel` cancels a quarantined item. `/bridge uncertain ID close` records the owner-directed close without asserting a receipt. A historical dispatched owner reservation keeps the shadow review held until that reservation is settled in a later authorized recovery. Shadow recovery defers any M3 step that would set a real owner cooldown.
 - `would_send`, `skip`, `suggest_close`, and `propose_resolution` are shadow outcomes. The proposal type describes an operator action such as confirming the outcome, checking the schedule, or reviewing a dependency. Only the linked user or deterministic structured reconciliation can close a follow-up. A model snooze sets an evaluation hold in the review ledger. It leaves the follow-up's source schedule available for deterministic rescheduling.
-- Hermes Autonomous continues on its own schedule. The Bridge reads its local cooldown and reports topic overlap as a boolean per item. Autonomous subject strings are excluded from model inputs and operator logs. Treat overlap as a hint. Before any future live rollout, approve either a single live sender or a common atomic send lock. M4 has no setting that enables live delivery.
+- Hermes Autonomous continues on its own schedule. The Bridge reads its local cooldown and reports topic overlap as a boolean per item. Autonomous subject strings are excluded from model inputs and operator logs. Treat overlap as a hint. M4 itself has no live setting. Current M6 uses a separate owner-authorized live grant and the Bridge's own delivery journal; Autonomous remains independent, so cross-system overlap can occur.
 
 ## Rollback
 
@@ -38,4 +38,4 @@ The profile selected by the cron subprocess must match the one containing the sc
 1. Confirm Astakos Memory is upgraded to `v0.2.0-beta.5`, no Bridge tick is currently running, and take an online/offline backup of `plugins/astakos-followup-bridge`, `scripts/bridge-*.py`, `config.yaml`, `cron/jobs.json`, and `plugin-data/astakos-followup-bridge/bridge.db` (keep the `0.1.0.dev2` snapshot for v5 rollback).
 2. Keep automatic M5 flags (`automatic_detection`, `automatic_creation`, `automatic_enrollment`, `automatic_include_unscoped`) `false` in `config.yaml`. Copy the staged `0.1.0.dev3` self-contained plugin files (`integration/hermes/astakos-followup-bridge`, all `astakos_followup_bridge/*.py` including `candidate_rules.py` and `candidates.py`, and `integration/hermes/scripts/bridge-*.py`) into `$ProfileHome`.
 3. Verify `& $HermesCli plugins doctor astakos-followup-bridge`, `ZoneInfo("Europe/Athens")` in `$HermesPython`, and `bridge.db` schema v6 migration (`PRAGMA quick_check = ok`) plus shadow diagnostics (`/bridge diagnostics`) before opting in via `/bridge auto enable detect|create|enroll`.
-4. To roll back automatic behavior alone without downgrading schema v6, run `/bridge auto off` in the linked Telegram DM and set the four M5 flags back to `false`. To roll back to `0.1.0.dev2` (v5), pause the Bridge cron job, restore the backed-up `plugin-dev2` files and pre-upgrade `bridge.db` snapshot (preserving any v6 journal copy separately), and verify `/bridge diagnostics` and both cron jobs (`cf4208cdaf3a` and `1f112b00c858`).
+4. To roll back automatic behavior alone without downgrading schema v6, run `/bridge auto off` in the linked Telegram DM and set the four M5 flags back to `false`. To roll back to `0.1.0.dev2` (v5), pause the Bridge cron job, restore the backed-up `plugin-dev2` files and pre-upgrade `bridge.db` snapshot (preserving any v6 journal copy separately), and verify `/bridge diagnostics` and the recorded Bridge and Autonomous cron job IDs.

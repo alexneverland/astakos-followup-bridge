@@ -1,0 +1,13 @@
+name: astakos-followup-bridge
+version: "0.1.0.dev10"
+description: "Owner-authorized Astakos follow-ups, shadow by default."
+provides_commands:
+  - bridge
+provides_tools:
+  - bridge_create
+  - bridge_view
+  - bridge_update
+  - bridge_resolve
+  - bridge_cancel
+python_dependencies:
+  - "tzdata>=2024.1; sys_platform == 'win32'"

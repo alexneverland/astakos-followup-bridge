@@ -1,6 +1,40 @@
 # Astakos Follow-up Bridge (`v0.1.0.dev10`)
 
-Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.5` through `v0.2.0-beta.8`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
+**Remember what matters. Follow up when it matters.**
+
+Independent companion plugin connecting [Astakos Memory](https://github.com/alexneverland/astakos-memory) with structured, owner-authorized follow-up workflows in **Hermes Agent**.
+
+[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Status: pre-release](https://img.shields.io/badge/status-dev10-orange.svg)](CHANGELOG.md)
+[![Hermes community plugin](https://img.shields.io/badge/Hermes-community_plugin-6f42c1.svg)](docs/M4_ROLLOUT.md)
+
+**What it does:** When you tell your agent you are waiting for a reply or delivery, the Bridge can turn an eligible curated fact into an open follow-up. If the date changes, the same follow-up can be reconciled. If you confirm completion, it can close. With explicit consent, eligible reviews can produce a private Telegram check-in.
+
+> Example (fictional): “I'm waiting for a confirmation for the Atlas workshop. Check with me on Friday at 15:00.” Later: “It has moved to Monday.” Finally: “The confirmation arrived.” One tracked episode, not three unrelated reminders.
+
+```mermaid
+flowchart LR
+    A["Natural conversation"] --> B["Astakos Memory: curated fact"]
+    B --> C["Bridge: structured candidate"]
+    C --> D["Scheduled review"]
+    D --> E{"Owner consent and delivery gates"}
+    E -->|Eligible SEND| F["Private Telegram check-in"]
+    E -->|Hold or skip| G["Local review state"]
+    B --> H["Updated or completed fact"]
+    H --> C
+```
+
+Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live delivery](docs/M6_LIVE_DELIVERY.md) · [Security](SECURITY.md) · [Latest pre-release](https://github.com/alexneverland/astakos-followup-bridge/releases/tag/v0.1.0.dev10)
+
+Independent community pre-release. Not an official Nous Research product or an approved Marketplace listing. Live pilot verified on the maintainer's Hermes installation; continuous-mode dispatch was tested with mock transports. Real-world multi-send reliability remains under observation.
+
+## Before you install
+
+- Requires a compatible Hermes installation and Astakos Memory beta.5–beta.8 (beta.8 recommended). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.
+- Reads authorized structured facts and curator log entries from the Memory database; reads Autonomous state for overlap diagnostics if available. Writes its own local Bridge SQLite journal.
+- Eligible due previews may be sent to the configured Hermes inference provider. A live, explicitly consented SEND uses the Hermes CLI to deliver a bounded message to the verified owner's Telegram DM. Network delivery is not exactly-once; ambiguous outcomes are held rather than automatically retried.
+- The manual setup installs local script launchers and provisions a paused cron job; it does not install a daemon or start sending on its own. No external credential files are read directly by Bridge code; the current cron adapter delegates profile environment loading to Hermes. Current pre-releases use some internal Hermes APIs and are not yet catalog-ready.
+
 
 ## Current status
 
@@ -25,7 +59,7 @@ Implemented through M3.1:
 - `astakos_followup_bridge/authz_bridge.py`: fail-closed owner/profile/channel authorization matching Astakos Memory boundaries, `owner-links.json` policy loader, and thread-safe strictly read-only `AstakosReadOnlyClient` (`schema_version == 3`) returning structured JSON fingerprints.
 - `astakos_followup_bridge/structured_rules.py`: deterministic, zero-LLM structured binding & dependency rule validator/evaluator (`datetime`, `date`, `number`, `status`).
 - `astakos_followup_bridge/reconciler.py`: deterministic `Reconciler` syncing Bridge follow-ups with Astakos `curator_log`, structured drift, semantic lineage continuity (`UPDATE`, transitive chains, `MERGE`, `SPLIT_UPDATE`), temporal validity, persistent backup restore protection, structured rescheduling inside `resolve_rebind_review()`, and lifecycle activation guards.
-- `astakos_followup_bridge/gate.py`: deterministic `SendGate`, `SendGatePolicy` (`Europe/Athens` DST-aware even without `tzdata` on Windows, `23:00–08:00` quiet hours, `90m` cooldown, batch cap `3`, category muting), and strictly read-only `AutonomousCoexistenceReader` (`kv.last_send` + active subjects).
+- `astakos_followup_bridge/gate.py`: deterministic `SendGate`, `SendGatePolicy` (`Europe/Athens` DST-aware; named zones require `tzdata` on Windows when system IANA data is unavailable, `23:00–08:00` quiet hours, `90m` cooldown, batch cap `3`, category muting), and strictly read-only `AutonomousCoexistenceReader` (`kv.last_send` + active subjects).
 - `astakos_followup_bridge/renderer.py`: deterministic `NotificationRenderer` defaulting to natural toned Greek (`el`) with configurable English (`en`), zero silent truncation (`render()` rejects overflows; `render_bounded()` fits largest prefix matching exact `followup_ids`), secret screening, and non-assertive check-in phrasing.
 - `astakos_followup_bridge/delivery.py`: multi-stage `PreSendVerifier` (pre-render, pre-claim, and post-claim final dispatch verification immediately before `transport.send()` with `expected_attempt_id` ownership verification), `RecipientAuthorizer` (DM-only, owner-link cross-check), `resolve_hermes_executable()`, strict `validate_transport_message_id()` + `parse_hermes_send_result()`, `HermesCliTransport` (disabled by default), `DeliveryRunner` (with `owner_delivery_reservations`, `abort_pre_dispatch_attempt()` pre-RPC cleanup, and explicit `late_evidence_failed`), and mandatory `run_shadow()` mode aligned with `render_bounded()`.
 - `astakos_followup_bridge/secrets.py`: defense-in-depth secret detection & `redact_secrets()` (including Telegram bot token redaction on transport errors).
@@ -51,3 +85,7 @@ After M2.1 (Structured Binding + Rescheduling):
 - **No external exactly-once delivery guarantee & residual pre-RPC race window**: `hermes send --json` invokes external messaging APIs (`telegram`, etc.). Even though `DeliveryRunner` re-runs the full post-claim dispatch barrier (`_verify_ready_for_dispatch()`) after `claim_delivery_attempt()` and `mark_owner_reservation_dispatched()` immediately before invoking transport—aborting proven pre-dispatch mutations safely via `abort_pre_dispatch_attempt()`—SQLite WAL reads across separate DBs and external network RPCs cannot form an atomic distributed transaction, leaving a narrow unavoidable race window between the last live read and the external RPC. Network resets/timeouts after transmission may also deliver a message without a synchronous receipt; the Bridge marks such attempts `uncertain_sent`, refuses automatic resend, and preserves late-arriving receipts in immutable `delivery_receipt_evidence`.
 - **Independent delivery**. The Bridge applies its own cooldown. It reads Autonomous state for overlap diagnostics. Similar notifications can arrive from both systems.
 - **M4 shadow rollout**. Historical dispatched reservations halt review pending authorized recovery. Live delivery requires separate approved pilot or standing-mode consent.
+
+## Development and documentation
+
+See [AGENTS.md](AGENTS.md) for invariants and test commands, [Contributing](.github/CONTRIBUTING.md) for contributions, [Security](SECURITY.md) for private vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for release history. The tests use fictional data and mock transports; no real messages are sent. Licensed under [MIT](LICENSE).
