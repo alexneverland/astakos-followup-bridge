@@ -25,8 +25,8 @@
 
 ## M4 Hermes integration
 
-- M4 is shadow-only. Keep both cron delivery lanes local and the provisioned job paused. Use the existing Hermes scheduler and host inference facade.
-- Scheduled reviews require a verified owner link and explicit direct-command enrollment. Give the model the verified preview and minimal descriptors for the claimed generation. Review outcomes never call a transport.
+- The historical M4 milestone is shadow-only. Current releases keep both cron delivery lanes local, provision paused, and use the Hermes scheduler and host inference facade; only explicit M6 authorization may enable separate transport.
+- Scheduled reviews require a verified owner link and explicit direct-command enrollment. Give the model the verified preview and minimal descriptors for the claimed generation. Shadow review outcomes never call a transport; live review must pass M6 authorization and M3 delivery fences.
 - Preserve the Bridge journal when a worker crashes. Fence model completion with a generation and lifecycle versions. Keep retry times internal and monitor stdout canonical.
 - Defer legacy owner dispatch recovery that would set a real cooldown. Preserve existing Astakos Memory and Hermes Autonomous data and settings during development and testing.
 
@@ -59,3 +59,7 @@ git diff --check
 ```
 
 Use synthetic storage and mocked inference and transports. Keep work on its feature branch pending independent review. Installation requires separate approval.
+
+## Distribution
+
+The repository-root plugin.yaml and __init__.py mirror the existing manual integration entrypoint and manifest. Keep both pairs identical and validate the root in an isolated Hermes environment. The root candidate is not a one-click catalog release: launcher provisioning, public API migration and clean dependency validation remain separate gates. CI pins the Memory beta.8 commit and runs the offline synthetic suite on Linux and Windows; Hermes-only tests still require a separately prepared host.
