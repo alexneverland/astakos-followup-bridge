@@ -792,6 +792,8 @@ class M3SendGateAndDeliveryTests(unittest.TestCase):
         # PATH takes precedence over venv when present
         path_exe = fake_path_dir / "hermes.exe"
         path_exe.write_text("", encoding="utf-8")
+        # POSIX shutil.which requires the fixture to be executable.
+        path_exe.chmod(0o700)
         exe_path, err_path = resolve_hermes_executable(path_env=str(fake_path_dir), trusted_venv_scripts=[fake_venv_dir])
         self.assertEqual(exe_path, path_exe.resolve())
         self.assertEqual(err_path, "")
