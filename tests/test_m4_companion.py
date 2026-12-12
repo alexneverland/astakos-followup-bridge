@@ -199,6 +199,31 @@ class M4CompanionTests(unittest.TestCase):
             self.assertEqual(second.review(signal, Mock(side_effect=AssertionError)), "idle")
             self.assertTrue(self.config.live_status(second.store)["pilot_exhausted"])
 
+    def test_kill_switch_abort_can_receive_a_fresh_review_after_rearm(self):
+        _, fid = self.create()
+        self.enable_live()
+        with self.queue() as queue:
+            signal = queue.wake()
+            mark = queue.store.mark_owner_reservation_dispatched
+
+            def kill_before_transport(**kwargs):
+                result = mark(**kwargs)
+                self.config.set_live(queue.store, self.owner, enabled=False)
+                return result
+
+            model = Mock(return_value=canonical({fid: {"action": "send"}}))
+            with patch.object(queue.store, "mark_owner_reservation_dispatched", side_effect=kill_before_transport):
+                self.assertEqual(queue.review(signal, model), "aborted_pre_send")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.assertEqual(self.config.set_live(queue.store, self.owner, enabled=True), {"status": "live"})
+            self.advance(5)
+            fresh = queue.wake()
+            self.assertNotEqual(fresh, signal)
+            self.assertEqual(queue.review(signal, model), "idle")
+            self.assertEqual(queue.review(fresh, model), "sent")
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(len(queue.runner.transport.calls), 1)
+
     def test_live_respects_bridge_cooldown_and_quiet_hours(self):
         self.now = self.now.replace(hour=21)  # 23:00 in Athens
         _, fid = self.create()

@@ -520,7 +520,9 @@ class ReviewQueue:
             item["outcome"] = "sent" if fid in sent else (
                 "send_deferred" if status == "sent" else status
             )
-            if item["outcome"] == "send_deferred":
+            # Only known non-delivery can get another model decision. An ambiguous
+            # result stays quarantined by M3 and never retries this generation.
+            if item["outcome"] in {"send_deferred", "aborted_pre_send", "noop", "refused"}:
                 item["ready"] = int(self.clock().timestamp()) + BACKOFF_SECONDS[0]
         state["batch"] = None
         self.commit(consumed, state)
