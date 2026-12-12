@@ -17,6 +17,7 @@ CHANGE_ACTIONS = {"ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET", "ARCHIVE",
 NON_AUTO_ACTIVATE_STATUSES = frozenset({"proposed", "blocked", "needs_recheck", "needs_rebind_review"})
 PAGE_SIZE = 50
 SWEEP_SIZE = 25
+TERMINAL_LINEAGE_REPAIR = 1
 
 
 @dataclass(frozen=True)
@@ -191,7 +192,8 @@ class CandidateProcessor:
                 grant = _state_grant(self.config, state)
                 scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
                 head, _, _ = self.memory.candidate_changes(scope, 0, limit=1)
-                state.update(cursor=head[0], sequence=head[1], anchor=head[2], sweep="")
+                state.update(cursor=head[0], sequence=head[1], anchor=head[2], sweep="",
+                             terminal_lineage_repair=TERMINAL_LINEAGE_REPAIR)
             _write_state(conn, self.key, state)
             return {"status": "enabled" if level else "disabled", "level": level, "epoch": epoch}
 
@@ -321,6 +323,11 @@ class CandidateProcessor:
                 if action in CHANGE_ACTIONS and _tracked_id(fact_id):
                     self._consume(conn, scope, state, action, fact_id, now)
             self._reclassify_upgraded(conn, scope, state, now)
+            if state.get("terminal_lineage_repair") != TERMINAL_LINEAGE_REPAIR:
+                # Resume a bounded sweep of already tracked cases after upgrading.
+                state["terminal_lineage_repair"] = TERMINAL_LINEAGE_REPAIR
+                state["sweep"] = ""
+                state["sweep_pending"] = True
             if head[1] != orig_seq:
                 state["sweep"] = ""
                 state["sweep_pending"] = True
@@ -402,30 +409,33 @@ class CandidateProcessor:
             latest is None
             or int(latest["revision"]) != int(fact_revision)
             or latest["status"] != "active"
-            or classify(
-                latest, self.config.automatic.recheck_hours, now,
-                event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
-                gate_policy=self.gate_policy,
-            ).status != "resolved"
+            or not is_interval_current(latest["valid_from"], latest["valid_until"], now)
         ):
             raise RuntimeError("candidate_close_deferred")
-        result = self.store.transition_status(
-            followup["id"], action,
-            ctx=fu_ctx,
-            actor="m5_policy", respect_active_lease=True,
-            expected_state_version=followup["state_version"], event_type="CANDIDATE_CONFIRMED_END",
-            _candidate_transaction=conn, now=now,
+        # Bind the terminal evidence and close in one fenced transaction. No
+        # scheduling field is required on a user-confirmed terminal envelope.
+        decision = classify(
+            latest, self.config.automatic.recheck_hours, now,
+            event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
+            gate_policy=self.gate_policy,
         )
-        if result.get("reason") == "orphaned_attempt_marked_uncertain":
-            raise _OrphanedAttemptDeferred(
-                followup["id"],
-                str(followup["status"]),
-                int(followup["state_version"]),
-                scope.grant,
-            )
-        if result.get("status") != "transitioned":
-            # Leaving the cursor unchanged allows an active lease or transient fence to clear.
+        if (decision.status != "resolved"
+                or action != ("completed" if decision.reason == "confirmed_completion" else "cancelled")):
             raise RuntimeError("candidate_close_deferred")
+        fu_ctx = replace(fu_ctx, scheduled_fact_ids=frozenset({fact_id}))
+        result = self.store.rebind_followup(
+            followup["id"], fact_id, ctx=fu_ctx, actor="m5_policy",
+            new_status=action, event_type="CANDIDATE_CONFIRMED_END",
+            reason=decision.reason, respect_active_lease=True,
+            expected_bound_fact_id=followup["bound_fact_id"],
+            expected_bound_revision=int(followup["bound_revision"]),
+            expected_status=followup["status"],
+            expected_state_version=int(followup["state_version"]),
+            expected_target_revision=int(fact_revision),
+            expected_target_structured_sha256=latest["structured_sha256"],
+            astakos_client=self.memory, _candidate_transaction=conn, now=now,
+        )
+        self._handle_tx_result(result, followup, scope)
         return True
 
     def _resolve_parents(self, conn, scope, fact, now):
@@ -437,7 +447,8 @@ class CandidateProcessor:
             if case is None:
                 continue
             parent = self._fact(scope, parent_id)
-            if parent and fact_id in parent["children"] and parent["status"] == "superseded":
+            if (parent and fact_id in parent["children"] and parent["status"] == "superseded"
+                    and (case["source_fact_id"] == parent_id or case["reason"] == "ambiguous_lineage")):
                 parents[case["id"]] = case
         if len(parents) > 1 or len(fact["parents"]) > PAGE_SIZE or (len(fact["parents"]) > 1 and bool(parents)):
             for parent in parents.values():
@@ -446,6 +457,31 @@ class CandidateProcessor:
             if parents:
                 self._link(conn, sorted(parents)[0], fact_id)
             return None, True
+        if not parents and len(fact["parents"]) == 1:
+            # Several UPDATEs may commit before the next tick. Walk only a
+            # reciprocal, unbranched, owner-readable chain; never infer
+            # ancestry from an episode-key dedup link.
+            child = fact
+            seen = {fact_id}
+            for _ in range(PAGE_SIZE):
+                if len(child["parents"]) != 1:
+                    break
+                parent_id = _tracked_id(child["parents"][0])
+                if not parent_id or parent_id in seen:
+                    break
+                seen.add(parent_id)
+                parent = self._fact(scope, parent_id)
+                if (parent is None or parent["status"] != "superseded"
+                        or parent["children"] != [child["id"]]
+                        or int(parent["revision"]) >= int(child["revision"])
+                        or parent["verification_state"] != "user_confirmed"
+                        or parent.get("source_veto")):
+                    break
+                case = self._case(conn, parent_id)
+                if case is not None and case["source_fact_id"] == parent_id:
+                    parents[case["id"]] = case
+                    break
+                child = parent
         return parents, False
 
     def _handle_tx_result(self, result, bound, scope):
@@ -882,6 +918,36 @@ class CandidateProcessor:
             return "accepted", "existing_followup", result.get("existing_id")
         return "stale", "binding_rejected", None
 
+    def _repair_terminal_binding(self, conn, scope, state, case, bound, now):
+        """Recover a previously held managed item, never create or re-enroll."""
+        if (case["policy_epoch"] != state["epoch"]
+                or case["decision"] not in {"accepted", "enrolled"}
+                or case["reason"] == "ambiguous_lineage"
+                or bound["status"] != "needs_recheck"
+                or bound["bound_fact_id"] == case["source_fact_id"]
+                or json.loads(bound["condition_json"]).get("bridge_m5_grant") != scope.grant):
+            return
+        fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]}))
+        if (not can_access_followup(fu_ctx, dict(bound))[0]
+                or self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx)):
+            return
+        target = self._fact(scope, bound["bound_fact_id"])
+        if (target is None or target["status"] != "active"
+                or int(target["revision"]) != int(bound["bound_revision"])
+                or target["structured_sha256"] != bound["bound_structured_sha256"]
+                or not is_interval_current(target["valid_from"], target["valid_until"], now)):
+            return
+        decision = classify(
+            target, self.config.automatic.recheck_hours, now,
+            event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
+            gate_policy=self.gate_policy,
+        )
+        if decision.status != "resolved":
+            return
+        parents, ambiguous = self._resolve_parents(conn, scope, target, now)
+        if not ambiguous and set(parents) == {case["id"]}:
+            self._consider(conn, scope, state, case, target, now)
+
     def _sweep(self, conn, scope, state, now):
         rows = conn.execute(
             """SELECT * FROM candidate_cases WHERE scope=? AND id>? AND decision NOT IN ('revoked','suppressed')
@@ -893,9 +959,11 @@ class CandidateProcessor:
                 self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
                 continue
             if case["followup_id"]:
-                bound = conn.execute("SELECT status FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+                bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
                 if bound and bound["status"] == "cancelled":
                     self._save_state(conn, case, "suppressed", "owner_cancelled", now)
+                elif bound and fact["status"] == "superseded":
+                    self._repair_terminal_binding(conn, scope, state, case, bound, now)
         state["sweep_pending"] = len(rows) == SWEEP_SIZE
         state["sweep"] = rows[-1]["id"] if state["sweep_pending"] else ""
 

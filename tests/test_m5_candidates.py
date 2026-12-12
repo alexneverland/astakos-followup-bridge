@@ -482,6 +482,118 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(p.rows()[0]["status"], "completed")
         self.assertEqual(p.cases()[0]["reason"], "confirmed_completion")
 
+    def _terminal_chain(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "confirmation", "status": "waiting", "episode_key": "terminal_chain",
+               "start_at": "2026-12-24", "eta": "2026-12-21T10:00:00+02:00",
+               "check_at": "2026-12-22T15:00:00+02:00"}
+        first = p.add("terminal_chain", {"followup_v1": env})
+        p.tick()
+        [row] = p.rows()
+        p.advance(1)
+        second = p.update(first, "terminal_chain", {"followup_v1": {
+            **env, "check_at": "2026-12-23T17:00:00+02:00"}})
+        p.tick()
+        p.advance(1)
+        terminal = {"category": "confirmation", "episode_key": "terminal_chain"}
+        third = p.update(second, "terminal_chain", {"followup_v1": {**terminal, "status": "resolved"}})
+        fourth = p.update(third, "terminal_chain", {"followup_v1": {**terminal, "status": "confirmed"}})
+        return row["id"], second, fourth
+
+    def test_two_terminal_revisions_between_ticks_close_same_followup(self):
+        p = self.profile
+        followup_id, _, latest = self._terminal_chain()
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual((row["id"], row["status"], row["bound_fact_id"], row["bound_revision"]),
+                         (followup_id, "completed", latest, 4))
+        [case] = p.cases()
+        self.assertEqual((case["source_fact_id"], case["decision"], case["reason"]),
+                         (latest, "suppressed", "confirmed_completion"))
+        self.assertEqual(row["sends_count"], 0)
+        self.assertEqual(p.tick(), 0)
+        self.assertEqual(len(p.rows()), 1)
+        with p.open() as (worker, store, reconciler, runner):
+            self.assertEqual(ReviewQueue(p.config, worker.ctx, store, reconciler, runner,
+                                         lambda: p.now).wake(), "quiet")
+            self.assertEqual(runner.transport.calls, [])
+
+    def test_upgrade_recovers_already_held_terminal_chain_without_backfill(self):
+        p = self.profile
+        followup_id, second, latest = self._terminal_chain()
+        # Emulate dev8: the intermediary was never linked, final fact was
+        # only an episode dedup hit; generic reconcile then held the binding.
+        with patch.object(CandidateProcessor, "_resolve_parents", return_value=({}, False)), patch.object(
+            CandidateProcessor, "_repair_terminal_binding", return_value=None,
+        ):
+            p.tick()
+        with p.open() as (worker, store, reconciler, runner):
+            ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now).wake()
+            row = store.get_followup(followup_id, ctx=p.owner)
+            self.assertEqual((row["status"], row["bound_fact_id"]), ("needs_recheck", latest))
+            state = json.loads(store.get_kv(worker.key))
+            state.pop("terminal_lineage_repair", None)
+            store.set_kv(worker.key, json.dumps(state))
+        self.assertEqual(p.cases()[0]["source_fact_id"], second)
+        self.assertEqual(p.tick(), 0)
+        [row] = p.rows()
+        self.assertEqual((row["id"], row["status"], row["bound_fact_id"]),
+                         (followup_id, "completed", latest))
+        self.assertEqual(p.cases()[0]["reason"], "confirmed_completion")
+        self.assertEqual(p.tick(), 0)
+
+    def test_terminal_chain_does_not_override_restore_hold(self):
+        p = self.profile
+        followup_id, _, _ = self._terminal_chain()
+        with p.open() as (_, store, _, _):
+            row = store.get_followup(followup_id, ctx=p.owner)
+            result = store.transition_status(
+                followup_id, "needs_recheck", ctx=p.owner, actor="reconciler",
+                event_type="ASTAKOS_RESTORE_DETECTED", reason="astakos_mutation_sequence_regressed",
+                now=p.now,
+            )
+            self.assertEqual(result["status"], "transitioned")
+        p.tick()
+        with p.open() as (_, store, _, _):
+            self.assertTrue(store.has_pending_restore_divergence(followup_id, ctx=p.owner))
+            self.assertEqual(store.get_followup(followup_id, ctx=p.owner)["status"], "needs_recheck")
+
+    def test_terminal_chain_cancellation_without_check_at(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "reply", "status": "waiting", "episode_key": "cancel_chain",
+               "check_at": "2026-12-22T15:00:00+02:00"}
+        first = p.add("cancel_chain", {"followup_v1": env})
+        p.tick()
+        [row] = p.rows()
+        p.advance(1)
+        second = p.update(first, "cancel_chain", {"followup_v1": {**env, "status": "pending"}})
+        latest = p.update(second, "cancel_chain", {"followup_v1": {
+            "category": "reply", "episode_key": "cancel_chain", "status": "cancelled"}})
+        p.tick()
+        [closed] = p.rows()
+        self.assertEqual((closed["id"], closed["bound_fact_id"], closed["status"]),
+                         (row["id"], latest, "cancelled"))
+        self.assertEqual(p.cases()[0]["reason"], "confirmed_cancellation")
+
+    def test_independent_episode_duplicate_cannot_close_tracked_lineage(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "confirmation", "status": "waiting", "episode_key": "same_key",
+               "check_at": "2026-12-22T15:00:00+02:00"}
+        original = p.add("tracked", env)
+        p.tick()
+        duplicate = p.add("independent", env)
+        p.tick()
+        p.advance(1)
+        p.update(duplicate, "independent", {"followup_v1": {
+            "category": "confirmation", "episode_key": "same_key", "status": "confirmed"}})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual((row["bound_fact_id"], row["status"]), (original, "active"))
+        self.assertEqual(p.cases()[0]["source_fact_id"], original)
+
     def test_forget_clears_metadata_and_never_reviews(self):
         p = self.profile
         p.enable()
