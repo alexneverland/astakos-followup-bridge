@@ -84,6 +84,7 @@ class NotificationRenderer:
         max_lines: int = 6,
         max_chars: int = 1200,
         custom_templates: Optional[Mapping[str, Mapping[str, str]]] = None,
+        prefix: str = "",
     ) -> None:
         self.default_language = self._normalize_lang(default_language)
         if type(max_lines) is not int or max_lines < 1:
@@ -92,6 +93,7 @@ class NotificationRenderer:
             raise ValueError("max_chars must be >= 40")
         self.max_lines = max_lines
         self.max_chars = max_chars
+        self.prefix = prefix
         self.templates: Dict[str, Dict[str, str]] = {
             k: dict(v) for k, v in _TEMPLATES.items()
         }
@@ -171,6 +173,7 @@ class NotificationRenderer:
                 lines.append(raw_tpl.format(label=label).strip())
             text = "\n".join(lines)
 
+        text = self.prefix + text
         if contains_secret(text):
             raise ValueError("secret_detected")
         non_empty_lines = [ln for ln in text.splitlines() if ln.strip()]

@@ -1,4 +1,4 @@
-# Astakos Follow-up Bridge v0.1.0.dev5 (compatible with Astakos Memory v0.2.0-beta.5 and v0.2.0-beta.6)
+# Astakos Follow-up Bridge v0.1.0.dev6 (compatible with Astakos Memory v0.2.0-beta.5 and v0.2.0-beta.6)
 # Merge these keys into the selected Hermes profile after approval.
 # Keep existing plugins.enabled entries and existing plugin settings.
 plugins:
@@ -12,6 +12,8 @@ plugins:
         recipient: "<LINKED_DIRECT_CHAT_ID>"
         language: el
         shadow_mode: true
+        # Live ceiling for the verified Telegram DM only. The linked owner must
+        # also run /bridge live on. /bridge live off revokes immediately.
         live_delivery_enabled: false
         cron_enabled: false
         # M5 ceilings. Enable in profile, then grant once from the linked Telegram DM.

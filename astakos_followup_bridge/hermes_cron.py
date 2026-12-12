@@ -109,7 +109,8 @@ def hermes_model(home: Path, data: str) -> str:
         'For "snooze" include integer "minutes" from 15 through 1440. '
         'For "propose_resolution" include "proposal": "confirm_outcome", "check_schedule", or "review_dependency". '
         'Include only the fields required by the chosen action. '
-        'Use send for a useful check-in, snooze or skip for overlap or low value. Return JSON only.'
+        'Use send for a useful check-in, snooze or skip for low value. '
+        'An Autonomous topic overlap is diagnostic and is insufficient on its own to skip. Return JSON only.'
     )
     try:
         result = llm.complete(
@@ -124,7 +125,7 @@ def hermes_model(home: Path, data: str) -> str:
 
 
 def execute(mode: str, expected_home: Path, model=None):
-    """No cron job sends output to a chat. Digest is a separate, local operator command."""
+    """Keep scheduler output local. A fresh live SEND uses the separate M3 transport."""
     config = runtime_config(expected_home)
     access = config.cron_context()
     with config.open() as (store, reconciler, runner):
@@ -152,6 +153,8 @@ def execute(mode: str, expected_home: Path, model=None):
             raise ValueError("invalid_mode")
         if signal.startswith(("review ids ", "retry ids ")):
             queue.review(signal, model if model is not None else lambda data: hermes_model(config.home, data))
+        if config.live_grant(store):
+            return {"wakeAgent": False, "mode": "live"}
         return {"wakeAgent": False}
 
 
@@ -171,7 +174,6 @@ def script_main(mode: str, script_file: str) -> None:
         except Exception:
             result = {"mode": "unavailable"}
     if mode == "tick":
-        # No delivery even on first fire, bad configuration, or unexpected failure.
         result = {"wakeAgent": False, "bridge": result.get("mode", "shadow")}
     print(result if isinstance(result, str) else canonical(result))
 

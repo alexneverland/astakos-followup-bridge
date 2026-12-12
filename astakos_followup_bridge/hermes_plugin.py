@@ -4,7 +4,7 @@ from dataclasses import replace
 import re
 import threading
 
-from .candidates import CandidateProcessor, LEVELS
+from .candidates import CATEGORIES, CandidateProcessor, LEVELS
 from .bridge_store import (
     OPEN_STATUSES, TRIGGER_KINDS, TimezoneDatabaseUnavailableError, normalize_utc_iso, validate_timezone,
 )
@@ -143,6 +143,15 @@ def run_tool(operation, args, config, ctx, store, runner):
 
 def run_command(raw_args, config, ctx, store, reconciler, runner):
     args = raw_args.split()
+    if args in (["live", "on"], ["live", "off"]):
+        return config.set_live(store, ctx, enabled=args[1] == "on")
+    if args == ["live", "status"]:
+        return {**config.live_status(store),
+                "live_delivery_enabled": config.live_delivery_enabled}
+    if len(args) == 2 and args[0] in {"mute", "unmute"} and args[1] in CATEGORIES:
+        return {"muted_categories": sorted(store.set_category_mute(
+            ctx.profile_id, ctx.owner_user_id, args[1], muted=args[0] == "mute",
+        ))}
     candidates = CandidateProcessor(config, ctx, store, runner.astakos_client, gate_policy=runner.gate.policy)
     if args in (["auto"], ["auto", "status"]):
         return candidates.diagnostics()
@@ -158,7 +167,8 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
         scoped = replace(ctx, scheduled_review_only=True)
         queue = ReviewQueue(config, scoped, store, reconciler, runner)
         digest = queue.digest()
-        digest.update(mode="shadow", cron_enabled=config.cron_enabled, schema=store.get_schema_version())
+        digest.update(mode="live" if config.live_grant(store) else "shadow",
+                      cron_enabled=config.cron_enabled, schema=store.get_schema_version())
         if args == ["diagnostics"]:
             digest["automatic"] = candidates.diagnostics()
             digest["db_check"] = store.quick_check()
@@ -178,6 +188,8 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
         return {"preview": preview, "mode": "shadow"}
     if len(args) >= 2 and ID.fullmatch(args[1]) and not contains_secret(args[1]):
         command, fid, *options = args
+        if command in {"cancel", "resolve"} and not options:
+            return run_tool(command, {"id": fid}, config, ctx, store, runner)
         row = store.get_followup(fid, ctx=ctx)
         if row is None:
             return {"status": "not_found"}
@@ -219,7 +231,8 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
                 expected_state_version=row["state_version"], respect_active_lease=True,
                 event_type="UNCERTAIN_CLOSED_IN_SHADOW",
             ))
-    return {"usage": "/bridge auto [status|off|enable detect|enable create|enable enroll] · /bridge [status|diagnostics|preview [ID]] · enroll ID · unenroll ID · rebind ID [FACT] · "
+    return {"usage": "/bridge auto [status|off|enable detect|enable create|enable enroll] · /bridge live on|off|status · mute|unmute CATEGORY · cancel|resolve ID · "
+                     "/bridge [status|diagnostics|preview [ID]] · enroll ID · unenroll ID · rebind ID [FACT] · "
                      "restore ID (reverify|cancel|rebind FACT) · uncertain ID (cancel|close)"}
 
 
@@ -289,4 +302,4 @@ def register(ctx):
             },
         }
         ctx.register_tool(name, PLUGIN_ID, schema, handler_for(operation), default_platforms=CHANNELS)
-    ctx.register_command("bridge", command, description="Manage Bridge shadow follow-ups", args_hint="[action]")
+    ctx.register_command("bridge", command, description="Manage Astakos follow-ups and live delivery", args_hint="[action]")

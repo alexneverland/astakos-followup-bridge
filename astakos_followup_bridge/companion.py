@@ -1,9 +1,11 @@
 """Profile-scoped resources and authorization for the Hermes companion."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import hashlib
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .authz_bridge import (
     AstakosReadOnlyClient, BridgeAccessContext, OwnerLinkPolicy, canonical_profile_id,
@@ -22,7 +24,7 @@ CHANNELS = ("telegram", "whatsapp")
 
 
 class SetupNeeded(ValueError):
-    """The profile has no valid shadow configuration."""
+    """The profile has no valid Bridge configuration."""
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class Companion:
     cron_enabled: bool
     automatic: AutomaticPolicy = field(default_factory=AutomaticPolicy)
     gate_policy: SendGatePolicy = field(default_factory=SendGatePolicy)
+    live_delivery_enabled: bool = False
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -43,9 +46,11 @@ class Companion:
         recipient = read_setting("recipient", "")
         language = read_setting("language", "el")
         cron_enabled = read_setting("cron_enabled", False)
+        live = read_setting("live_delivery_enabled", False)
         if (
             read_setting("shadow_mode", True) is not True
-            or read_setting("live_delivery_enabled", False) is not False
+            or type(live) is not bool
+            or (live and channel != "telegram")
             or type(cron_enabled) is not bool
             or not all(isinstance(value, str) and value and value == value.strip()
                        and len(value) <= 160 and not contains_secret(value)
@@ -63,10 +68,11 @@ class Companion:
                 timezone=read_setting("timezone", "Europe/Athens"),
                 quiet_start_hour=read_setting("quiet_start_hour", 23),
                 quiet_end_hour=read_setting("quiet_end_hour", 8),
+                respect_autonomous_cooldown=False,
             )
         except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
             raise SetupNeeded("invalid_gate_policy") from exc
-        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy)
+        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live)
         config.links()
         return config
 
@@ -114,6 +120,55 @@ class Companion:
             self.profile_id, self.owner, self.channel, self.channel, scheduled_review_only=True,
         )
 
+    def _live_key(self) -> str:
+        identity = (self.profile_id, self.owner, self.channel)
+        return "m6_live:" + hashlib.sha256(repr(identity).encode()).hexdigest()
+
+    def _live_policy(self) -> str:
+        policy = (self.recipient, self.language, self.gate_policy, self.automatic)
+        return hashlib.sha256(repr(policy).encode()).hexdigest()
+
+    def _live_permit(self, store: BridgeStore) -> str:
+        if not (self.live_delivery_enabled and self.cron_enabled and self.channel == "telegram"):
+            return ""
+        value = store.get_kv(self._live_key()) or ""
+        fields = value.split(":")
+        if len(fields) == 3 and fields[0] == self._live_policy() and fields[2] in {"0", "1"}:
+            return value
+        return ""
+
+    def live_grant(self, store: BridgeStore) -> str:
+        permit = self._live_permit(store)
+        return permit if permit.endswith(":1") else ""
+
+    def consume_pilot_send(self, store: BridgeStore, grant: str, *, checkpoint: tuple[str, str]) -> bool:
+        if not grant or self.live_grant(store) != grant:
+            return False
+        return store.compare_and_set_kv(
+            self._live_key(), grant, grant[:-1] + "0", expected_checkpoint=checkpoint,
+        )
+
+    def live_status(self, store: BridgeStore) -> dict:
+        permit = self._live_permit(store)
+        remaining = int(permit.endswith(":1"))
+        return {"mode": "live" if remaining else "shadow", "pilot_remaining_dms": remaining,
+                "pilot_exhausted": permit.endswith(":0")}
+
+    def set_live(self, store: BridgeStore, ctx: BridgeAccessContext, *, enabled: bool) -> dict:
+        expected = self.interactive_context("telegram", "dm", self.recipient, ctx.gateway_session_key, self.recipient)
+        if ctx != expected:
+            raise PermissionError("unauthorized")
+        if enabled and not (self.live_delivery_enabled and self.cron_enabled):
+            return {"status": "live_ceiling_disabled"}
+        old = store.get_kv(self._live_key())
+        if enabled and (permit := self._live_permit(store)):
+            return {"status": "live" if permit.endswith(":1") else "pilot_exhausted"}
+        if not enabled:
+            store.set_kv(self._live_key(), "off")
+            return {"status": "shadow"}
+        token = self._live_policy() + ":" + uuid4().hex + ":1"
+        return {"status": "live" if store.compare_and_set_kv(self._live_key(), old, token) else "retry"}
+
     @contextmanager
     def open(self):
         links = self.links()
@@ -125,8 +180,8 @@ class Companion:
                 reader = AutonomousCoexistenceReader(autonomous_path)
                 runner = DeliveryRunner(
                     store, memory, SendGate(store, policy=self.gate_policy, autonomous_reader=reader),
-                    NotificationRenderer(), self.recipient_authorizer(links),
-                    live_delivery_enabled=False,
+                    NotificationRenderer(prefix="Astakos · "), self.recipient_authorizer(links),
+                    live_delivery_enabled=bool(self.live_grant(store)),
                 )
                 yield store, Reconciler(store, memory), runner
 

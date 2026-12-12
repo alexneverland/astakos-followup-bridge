@@ -1,10 +1,10 @@
-# Astakos Follow-up Bridge (`v0.1.0.dev5`)
+# Astakos Follow-up Bridge (`v0.1.0.dev6`)
 
 Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.5` and `v0.2.0-beta.6`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
 
 ## Current status
 
-M4 + M5 (`0.1.0.dev5`) provide a self-contained Hermes companion plugin in shadow mode (`live_delivery_enabled: false`) designed to run alongside **Hermes Autonomous (`v0.7.2`)**. Owner-authorized follow-ups can be created via `/bridge` tools or automatically detected from committed Astakos `curator_log` changes with explicit owner consent (`/bridge auto enable detect|create|enroll`), without adding any extra LLM classification calls.
+The self-contained Hermes companion defaults to shadow mode (`live_delivery_enabled: false`). The [M6 pilot](docs/M6_LIVE_DELIVERY.md) allows one outbound DM attempt per explicit owner activation. Owner-authorized follow-ups use `/bridge` tools or committed Astakos `curator_log` changes with explicit consent (`/bridge auto enable detect|create|enroll`). Bridge and **Hermes Autonomous (`v0.7.2`)** run in parallel.
 
 See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), [installation and rollback guide](docs/M4_ROLLOUT.md), [M5 architecture](docs/M5_ARCHITECTURE.md), and [M5 benchmark](docs/M5_BENCHMARK.md).
 
@@ -48,5 +48,5 @@ After M2.1 (Structured Binding + Rescheduling):
 - **No free-text date/time extraction in the deterministic layer**: if a configured `structured_value` field is missing or malformed during either automatic reconciliation or manual `resolve_rebind_review()`, the follow-up stays `needs_recheck` instead of guessing from prose or blindly returning to `active`.
 - **Named IANA timezones on Windows require `tzdata`**: if a Python runtime lacks `tzdata` (e.g. bare system Python on Windows), explicit offsets or `UTC` work natively while named zones like `Europe/Athens` require installing `tzdata`.
 - **No external exactly-once delivery guarantee & residual pre-RPC race window**: `hermes send --json` invokes external messaging APIs (`telegram`, etc.). Even though `DeliveryRunner` re-runs the full post-claim dispatch barrier (`_verify_ready_for_dispatch()`) after `claim_delivery_attempt()` and `mark_owner_reservation_dispatched()` immediately before invoking transport—aborting proven pre-dispatch mutations safely via `abort_pre_dispatch_attempt()`—SQLite WAL reads across separate DBs and external network RPCs cannot form an atomic distributed transaction, leaving a narrow unavoidable race window between the last live read and the external RPC. Network resets/timeouts after transmission may also deliver a message without a synchronous receipt; the Bridge marks such attempts `uncertain_sent`, refuses automatic resend, and preserves late-arriving receipts in immutable `delivery_receipt_evidence`.
-- **Autonomous `kv.last_send` read is non-atomic across DBs**: reading Autonomous `followups.db` `?mode=ro` enforces best-effort cooldown avoidance without cross-process locking; simultaneous live sending requires shared lock coordination during M4 rollout (`docs/M4_INTEGRATION_CONTRACT.md`).
+- **Independent delivery**. The Bridge applies its own cooldown. It reads Autonomous state for overlap diagnostics. Similar notifications can arrive from both systems.
 - **M4 shadow rollout**. Historical dispatched reservations halt review pending authorized recovery. Live delivery requires a separate approved pilot.

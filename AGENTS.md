@@ -36,7 +36,12 @@
 - Restrict candidate discovery to committed hints and bounded, structured projections. Keep raw fact prose and Curator log reasons out of candidate state and diagnostics.
 - Persist candidate changes, automatic enrollment and cursor advancement atomically in Bridge SQLite. Use synthetic beta.5 and beta.6 envelope replay and exercise the real Hermes integration with mocked inference.
 - For a strict date-only `followup_v1.start_at`, store only a permitted policy recheck before the event date alongside a policy-only `event_policy_expiry` boundary enforced in `SendGate` and `PreSendVerifier`. Bound pre-cutoff quiet-hour searches by the cutoff using active `SendGatePolicy` quiet hours, handle skipped local midnights safely, atomically reconcile/hold managed follow-ups on source changes, and reclassify only tracked cases under `deterministic_v2` without backfill.
-- Preserve the Windows bootstrap workaround and delivery barriers. Live activation belongs to the separately approved pilot.
+- Preserve the Windows bootstrap workaround and delivery barriers.
+
+## M6 live delivery
+
+- Require both the profile ceiling and explicit consent from the linked Telegram DM. Check the current consent and policy again immediately before transport.
+- Consume the review generation once via CAS, then use M3 reservations, attempts, receipts and quarantine. Keep Autonomous cooldown diagnostic and cron output local. See [M6 live delivery](docs/M6_LIVE_DELIVERY.md).
 
 ## Verification
 
