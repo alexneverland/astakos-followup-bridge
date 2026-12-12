@@ -2,6 +2,12 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev7] - Mixed follow-up anchors (2026-12-12)
+
+- Accept precise recheck/ETA anchors alongside a date-only event without inventing an event time. Prefer an explicit recheck to ETA; ambiguous or out-of-window schedules remain proposals.
+- Keep the policy-only event boundary, source validity, and pre-send gates intact. Reclassify tracked candidates under deterministic_v3 without historical backfill.
+- Allow the isolated test suite to select a Memory checkout through ASTAKOS_MEMORY_REPO; verify compatibility with beta.7. No database migration or live delivery activation.
+
 ## [0.1.0.dev6] — M6 live delivery pilot (2026-12-12)
 
 - Route fresh review SEND decisions through M3 reservations, final source and authorization checks, receipts, and uncertain-delivery quarantine.

@@ -54,7 +54,7 @@ SCHEDULE_FIELDS = (
     ("eta", "reschedule_eta", 0),
 )
 SAFE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-CLASSIFIER_VERSION = "deterministic_v2"
+CLASSIFIER_VERSION = "deterministic_v3"
 DEFAULT_EVENT_RECHECK_CUTOFF = "20:00"
 EVENT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 EVENT_CUTOFF = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -311,6 +311,58 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                         semantic=fingerprint([category, status, start_date, zone_name, event_recheck_cutoff,
                                               recheck_hours.get(category), next_at, policy_expiry, gate_key]),
                         event_policy_expiry=policy_expiry)
+    # A precise recheck/ETA and a date-only event are distinct anchors.
+    # Preserve the event's conservative policy boundary; never silently turn a
+    # date-only recheck into an earlier, policy-generated notification.
+    if (prefix == "followup_v1." and len(present) >= 2
+            and isinstance(start_date, str) and EVENT_DATE.fullmatch(start_date)):
+        checks = [entry for entry in present if entry[0] in {"check_at", "recheck_at"}]
+        etas = [entry for entry in present if entry[0] == "eta"]
+        fields = {entry[0] for entry in present}
+        if (fields <= {"start_at", "check_at", "recheck_at", "eta"}
+                and "start_at" in fields and len(checks) <= 1 and (checks or etas)):
+            # An explicit recheck wins over an expected arrival/reply time.
+            # Do not silently schedule an imprecise secondary anchor or conflicting aliases.
+            if any(_instant(entry[3]) is None for entry in checks + etas):
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            checks = checks or etas
+            from .gate import SendGatePolicy, resolve_gate_tzinfo
+
+            field, rule, offset, value = checks[0]
+            anchor = _instant(value)
+            zone_name = data.get("timezone", structured.get("timezone"))
+            gate = gate_policy if gate_policy is not None else SendGatePolicy()
+            if zone_name is None:
+                zone_name = gate.timezone
+            if not isinstance(zone_name, str):
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            try:
+                zone = resolve_gate_tzinfo(zone_name)
+                day = date.fromisoformat(start_date)
+                event_limit = _day_start_instant(day, zone)
+            except (ValueError, TypeError, OverflowError):
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            if ((valid_until is not None and valid_until <= now)
+                    or day < now.astimezone(zone).date()):
+                return Decision("stale", "time_passed", category, trigger, episode=episode)
+            if (anchor is None or event_limit is None
+                    or (fact.get("valid_until") and valid_until is None)):
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            schedule = max(now, anchor + timedelta(minutes=offset))
+            if schedule >= event_limit:
+                return Decision("proposed", "no_pre_event_window", category, trigger, episode=episode)
+            if valid_until is not None and schedule >= valid_until:
+                return Decision("proposed", "outside_fact_validity", category, trigger, episode=episode)
+            binding = {
+                "field_path": prefix + field, "rule": rule, "value_type": "datetime",
+                "timezone": "UTC", "reminder_offset_minutes": offset,
+            }
+            expiry_iso = event_limit.isoformat()
+            return Decision("eligible", "explicit_schedule", category, trigger,
+                            next_at=schedule.isoformat(), schedule_policy="explicit",
+                            binding=binding, episode=episode,
+                            semantic=fingerprint([category, status, prefix + field, anchor.isoformat(), expiry_iso]),
+                            event_policy_expiry=expiry_iso)
     if present:
         field, rule, offset, value = present[0]
         anchor = _instant(value)
