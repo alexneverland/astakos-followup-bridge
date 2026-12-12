@@ -62,6 +62,63 @@ class DateOnlySchedulingTests(unittest.TestCase):
         self.assertIsNone(capped.binding)
         self.assertEqual(self.decision("2026-03-30", now).next_at, "2026-03-28T10:00:00+00:00")
 
+    def test_precise_recheck_with_date_only_event_keeps_event_boundary(self):
+        def decision(check, *, field="check_at", start="2026-03-27", zone="Europe/Athens", valid_until=None):
+            fact = {
+                "structured": project_structure({"timezone": zone, "followup_v1": {
+                    "category": "reply", "status": "pending", "start_at": start, field: check,
+                }}),
+                "markers": [], "verification_state": "user_confirmed",
+                "observed_at": "2026-03-26T12:00:00+02:00", "valid_until": valid_until,
+            }
+            return classify(fact, {"reply": 48}, datetime.fromisoformat("2026-03-26T12:00:00+02:00"))
+        for field in ("check_at", "recheck_at", "eta"):
+            with self.subTest(field=field):
+                result = decision("2026-03-26T19:00:00+02:00", field=field)
+                self.assertEqual((result.status, result.next_at, result.event_policy_expiry),
+                                 ("eligible", "2026-03-26T17:00:00+00:00", "2026-03-26T22:00:00+00:00"))
+                self.assertIsNone(result.deadline)
+                self.assertEqual(result.binding["field_path"], "followup_v1." + field)
+        # A partial explicit recheck is not consent to an earlier policy check.
+        ambiguous = decision("2026-03-27")
+        self.assertEqual((ambiguous.status, ambiguous.reason, ambiguous.next_at),
+                         ("proposed", "clarify_time", None))
+        late = decision("2026-03-27T10:00:00+02:00")
+        self.assertEqual((late.status, late.reason, late.next_at),
+                         ("proposed", "no_pre_event_window", None))
+        invalid = decision("2026-03-26T19:00:00+02:00", zone="unknown")
+        self.assertEqual((invalid.status, invalid.reason), ("proposed", "clarify_time"))
+        expired = decision("2026-03-26T19:00:00+02:00", valid_until="2026-03-26T11:00:00+02:00")
+        self.assertEqual((expired.status, expired.reason), ("stale", "time_passed"))
+        bounded = decision("2026-03-26T19:00:00+02:00", valid_until="2026-03-26T18:00:00+02:00")
+        self.assertEqual((bounded.status, bounded.reason), ("proposed", "outside_fact_validity"))
+
+    def test_date_only_event_with_eta_and_explicit_recheck_prefers_recheck(self):
+        def decision(**anchors):
+            fact = {
+                "structured": project_structure({"timezone": "Europe/Athens", "followup_v1": {
+                    "category": "reply", "status": "pending", "start_at": "2026-03-27", **anchors,
+                }}),
+                "markers": [], "verification_state": "user_confirmed",
+                "observed_at": "2026-03-26T12:00:00+02:00", "valid_until": None,
+            }
+            return classify(fact, {"reply": 48}, datetime.fromisoformat("2026-03-26T12:00:00+02:00"))
+        eta = "2026-03-26T16:00:00+02:00"
+        check = "2026-03-26T16:30:00+02:00"
+        result = decision(eta=eta, check_at=check)
+        self.assertEqual((result.status, result.next_at, result.event_policy_expiry),
+                         ("eligible", "2026-03-26T14:30:00+00:00", "2026-03-26T22:00:00+00:00"))
+        self.assertEqual(result.binding["field_path"], "followup_v1.check_at")
+        for anchors in ({"eta": eta, "check_at": "2026-03-26"},
+                        {"eta": "2026-03-26", "check_at": check},
+                        {"check_at": check, "recheck_at": eta}):
+            ambiguous = decision(**anchors)
+            self.assertEqual((ambiguous.status, ambiguous.reason, ambiguous.next_at),
+                             ("proposed", "clarify_time", None))
+        late = decision(eta=eta, check_at="2026-03-27T10:00:00+02:00")
+        self.assertEqual((late.status, late.reason, late.next_at),
+                         ("proposed", "no_pre_event_window", None))
+
     def test_passed_cutoff_uses_remaining_window_or_keeps_proposal(self):
         event = "2026-03-27"
         self.assertEqual(self.decision(event, "2026-03-26T21:15:00+02:00").next_at,
@@ -216,6 +273,33 @@ class M5CandidateTests(unittest.TestCase):
         self.assertNotIn("binding", row["condition"])
         [case] = p.cases()
         self.assertEqual(case["schedule_policy"], "event_policy_recheck")
+
+    def test_mixed_anchors_enroll_and_hold_after_out_of_window_update(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "reply", "status": "pending", "episode_key": "mixed_reply",
+               "start_at": "2026-12-12", "eta": "2026-12-11T18:00:00+02:00",
+               "check_at": "2026-12-11T19:00:00+02:00"}
+        first = p.add("mixed_reply", {"followup_v1": env})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["bound_fact_id"], first)
+        self.assertEqual(row["next_eval_at_utc"], "2026-12-11T17:00:00+00:00")
+        self.assertEqual(row["condition"]["event_policy_expiry"], "2026-12-11T22:00:00+00:00")
+        self.assertIsNone(row["deadline_utc"])
+        self.assertEqual(row["condition"]["binding"]["field_path"], "followup_v1.check_at")
+        p.advance(1)
+        second = p.update(first, "mixed_reply", {"followup_v1": {
+            **env, "check_at": "2026-12-12T10:00:00+02:00",
+        }})
+        p.tick()
+        [held] = p.rows()
+        self.assertEqual(held["id"], row["id"])
+        self.assertEqual(held["bound_fact_id"], second)
+        self.assertEqual(held["status"], "needs_recheck")
+        self.assertEqual(p.cases()[0]["reason"], "no_pre_event_window")
+        with p.open() as (_, _, _, runner):
+            self.assertFalse(runner.verifier.verify(held["id"], ctx=p.owner, now=p.now, require_lease=False).ok)
 
     def test_explicit_opt_in_starts_at_head_and_enrolls_without_model_or_transport(self):
         p = self.profile

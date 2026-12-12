@@ -31,9 +31,13 @@ from astakos_followup_bridge.bridge_store import (
     _tzdb_available,
 )
 
-ASTAKOS_BETA4_ROOT = Path(r"C:\Users\PC\astakos-memory-phase1")
-if str(ASTAKOS_BETA4_ROOT) not in sys.path:
-    sys.path.insert(0, str(ASTAKOS_BETA4_ROOT))
+from os import environ
+
+# Test an explicitly selected Memory checkout, or the installed dependency.
+if environ.get("ASTAKOS_MEMORY_REPO"):
+    memory_root = str(Path(environ["ASTAKOS_MEMORY_REPO"]).resolve())
+    if memory_root not in sys.path:
+        sys.path.insert(0, memory_root)
 
 from astakos_memory.authz import AccessContext as AstakosAccessContext  # type: ignore[import-not-found]
 from astakos_memory.store import AstakosStore  # type: ignore[import-not-found]

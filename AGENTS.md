@@ -35,7 +35,7 @@
 - Keep opt-in ceilings off by default. A verified owner grant, source/channel scope and policy epoch must authorize auto creation and enrollment.
 - Restrict candidate discovery to committed hints and bounded, structured projections. Keep raw fact prose and Curator log reasons out of candidate state and diagnostics.
 - Persist candidate changes, automatic enrollment and cursor advancement atomically in Bridge SQLite. Use synthetic beta.5 and beta.6 envelope replay and exercise the real Hermes integration with mocked inference.
-- For a strict date-only `followup_v1.start_at`, store only a permitted policy recheck before the event date alongside a policy-only `event_policy_expiry` boundary enforced in `SendGate` and `PreSendVerifier`. Bound pre-cutoff quiet-hour searches by the cutoff using active `SendGatePolicy` quiet hours, handle skipped local midnights safely, atomically reconcile/hold managed follow-ups on source changes, and reclassify only tracked cases under `deterministic_v2` without backfill.
+- For a strict date-only `followup_v1.start_at`, store a permitted policy recheck or a precise explicit recheck/ETA before the event date alongside a policy-only `event_policy_expiry` boundary enforced in `SendGate` and `PreSendVerifier`. Bound pre-cutoff quiet-hour searches by the cutoff using active `SendGatePolicy` quiet hours, handle skipped local midnights safely, atomically reconcile/hold managed follow-ups on source changes, and reclassify only tracked cases under `deterministic_v3` without backfill. Prefer an explicit recheck to ETA; ambiguous secondary anchors must remain proposals.
 - Preserve the Windows bootstrap workaround and delivery barriers.
 
 ## M6 live delivery
@@ -45,7 +45,7 @@
 
 ## Verification
 
-Run the full unittest suite on system Python 3.14.10 and on the Python 3.14.9 venv of the **running** Hermes gateway. Discover the venv from the gateway process. Run the actual Hermes API cases under the Hermes interpreter with `BRIDGE_TEST_HERMES=1` and `HERMES_HOME` set to a disposable home before importing Hermes.
+Set `ASTAKOS_MEMORY_REPO` to an isolated compatible Memory checkout or install that dependency in the test environment. Resolve the declared Windows tzdata dependency before testing. Run the full unittest suite on system Python 3.14.10 and on the Python 3.14.9 venv of the **running** Hermes gateway. Discover the venv from the gateway process. Run the actual Hermes API cases under the Hermes interpreter with `BRIDGE_TEST_HERMES=1` and `HERMES_HOME` set to a disposable home before importing Hermes.
 
 ```powershell
 & $SystemPython -B -m unittest discover -s tests -p "test_*.py" -v
