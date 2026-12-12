@@ -1,6 +1,6 @@
-# Astakos Follow-up Bridge (`v0.1.0.dev7`)
+# Astakos Follow-up Bridge (`v0.1.0.dev8`)
 
-Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.5` through `v0.2.0-beta.7`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
+Independent companion plugin connecting **Astakos Memory (`v0.2.0-beta.5` through `v0.2.0-beta.8`)** with structured, fail-closed follow-up workflows in **Hermes Agent**.
 
 ## Current status
 
@@ -8,9 +8,9 @@ The self-contained Hermes companion defaults to shadow mode (`live_delivery_enab
 
 See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), [installation and rollback guide](docs/M4_ROLLOUT.md), [M5 architecture](docs/M5_ARCHITECTURE.md), and [M5 benchmark](docs/M5_BENCHMARK.md).
 
-### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev7`)
+### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev8`)
 
-- **Zero-LLM deterministic candidate detection (`candidate_rules.py`, `candidates.py`)**: Incrementally processes committed Astakos `curator_log` entries, supporting explicit category objects, `event.requires_preparation`, and `Astakos Memory v0.2.0-beta.5` through `v0.2.0-beta.7` optional `structured_value.followup_v1` envelopes across Greek, Greeklish, and English without extra LLM calls.
+- **Zero-LLM deterministic candidate detection (`candidate_rules.py`, `candidates.py`)**: Incrementally processes committed Astakos `curator_log` entries, supporting explicit category objects, `event.requires_preparation`, and `Astakos Memory v0.2.0-beta.5` through `v0.2.0-beta.8` optional `structured_value.followup_v1` envelopes across Greek, Greeklish, and English without extra LLM calls.
 - **Explicit opt-in & fail-closed authorization**: Detection, creation, and enrollment ceilings default to `false` and require a one-time grant from the linked Telegram DM (`/bridge auto enable detect|create|enroll`) bound to policy epoch and owner links; `/bridge auto off` or policy changes (including quiet hours / timezone) revoke immediately.
 - **Date-aware rechecks & event-boundary hardening**: For a pending envelope with a date-only `followup_v1.start_at`, `automatic_event_recheck_cutoff` defaults to `20:00` on the preceding day in the event timezone (handling skipped local midnights safely). Scheduling respects the active `SendGatePolicy` quiet hours and bounds pre-cutoff search by the cutoff while preserving post-cutoff pre-event windows. Updates atomically reconcile or hold managed follow-ups, store a policy-only `event_policy_expiry` checked by `SendGate` and `PreSendVerifier`, and re-evaluate tracked older-classifier proposals via `deterministic_v3` without backfill.
 - **Lineage, dedup & restore safety**: Atomic v5→v6 SQLite migration (`candidate_cases`, `candidate_fact_links`), durable cursor & mutation-sequence checks, lineage-aware updates, cancellation/dismissal tombstones, `FORGET`/purge handling, and restore divergence holds.

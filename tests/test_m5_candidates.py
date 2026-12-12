@@ -18,7 +18,7 @@ from astakos_followup_bridge.candidates import CandidateProcessor, current_grant
 from astakos_followup_bridge.companion import Companion
 from astakos_followup_bridge.gate import SendGatePolicy
 from astakos_followup_bridge.hermes_cron import execute
-from astakos_followup_bridge.hermes_plugin import run_command
+from astakos_followup_bridge.hermes_plugin import run_command, run_tool, validate_args
 from astakos_followup_bridge.review import ReviewQueue, canonical
 from tests.test_delivery_m3 import (
     AstakosAccessContext, AstakosStore, _MockTransport, _SyntheticEmbedder,
@@ -300,6 +300,61 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(p.cases()[0]["reason"], "no_pre_event_window")
         with p.open() as (_, _, _, runner):
             self.assertFalse(runner.verifier.verify(held["id"], ctx=p.owner, now=p.now, require_lease=False).ok)
+
+    def test_auto_grant_routes_explicit_request_through_single_enrolled_lifecycle(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "confirmation", "status": "waiting", "episode_key": "test_confirmation",
+               "start_at": "2026-12-20", "eta": "2026-12-17T10:00:00+02:00",
+               "check_at": "2026-12-18T15:00:00+02:00"}
+        fact = p.add("test_confirmation", {"followup_v1": env})
+        args = {"fact_id": fact, "title": "Synthetic confirmation", "trigger_kind": "waiting_external",
+                "next_eval_at": env["check_at"], "deadline": env["eta"]}
+        with p.open(interactive=True) as (_, store, _, runner):
+            validate_args("create", args)
+            result = run_tool("create", args, p.config, p.owner, store, runner)
+            self.assertEqual(result, {"status": "rejected", "reason": "automatic_creation_active"})
+            with self.assertRaises(ValueError):
+                validate_args("create", {**args, "manual_override": "true"})
+            result = run_tool("create", {**args, "manual_override": True}, p.config, p.owner, store, runner)
+            self.assertEqual(result["reason"], "evaluation_at_or_after_deadline")
+        self.assertEqual(p.rows(), [])
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["bound_fact_id"], fact)
+        self.assertEqual(row["next_eval_at_utc"], "2026-12-18T13:00:00+00:00")
+        self.assertIsNone(row["deadline_utc"])
+        self.assertEqual(row["condition"]["event_policy_expiry"], "2026-12-19T22:00:00+00:00")
+        self.assertEqual(row["condition"]["binding"]["field_path"], "followup_v1.check_at")
+        self.assertIs(row["condition"]["bridge_m4_review"], True)
+        self.assertEqual(p.cases()[0]["decision"], "enrolled")
+        with p.open(interactive=True) as (_, store, _, runner):
+            result = run_tool("create", {k: v for k, v in args.items() if k != "deadline"},
+                              p.config, p.owner, store, runner)
+            self.assertEqual(result["reason"], "automatic_creation_active")
+        self.assertEqual(len(p.rows()), 1)
+
+    def test_manual_override_and_detection_only_preserve_manual_tools(self):
+        p = self.profile
+        p.enable("detect")
+        first = p.add("manual_detect_only", {})
+        def manual(fact, **extra):
+            with p.open(interactive=True) as (_, store, _, runner):
+                args = {"fact_id": fact, "title": "Synthetic manual check",
+                        "trigger_kind": "waiting_external",
+                        "next_eval_at": "2026-12-18T15:00:00+02:00", **extra}
+                validate_args("create", args)
+                return run_tool("create", args, p.config, p.owner, store, runner)
+        self.assertEqual(manual(first)["status"], "created")
+        p.enable("enroll")
+        second = p.add("manual_override", {})
+        self.assertEqual(manual(second)["reason"], "automatic_creation_active")
+        created = manual(second, manual_override=True)
+        self.assertEqual(created["status"], "created")
+        self.assertIs(created["scheduled_review"], False)
+        with p.open() as (_, store, _, _):
+            row = store.get_followup(created["id"], ctx=p.owner)
+            self.assertIsNot(row["condition"].get("bridge_m4_review"), True)
 
     def test_explicit_opt_in_starts_at_head_and_enrolls_without_model_or_transport(self):
         p = self.profile

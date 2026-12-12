@@ -121,6 +121,14 @@ def current_grant(config, store):
     return _state_grant(config, state)
 
 
+def automatic_creation_authorized(config, store):
+    """Read the actual owner grant, not just the configured automatic ceiling."""
+    if not config.cron_enabled:
+        return False
+    state = json.loads(store.get_kv(_consent_key(config)) or "{}")
+    return bool(_state_grant(config, state) and state.get("level", 0) >= LEVELS["create"])
+
+
 def _state_grant(config, state):
     if (
         config.channel != "telegram" or state.get("restore_hold") or state.get("signature") != _signature(config)

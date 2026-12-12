@@ -2,6 +2,13 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev8] - Manual and automatic routing contract (2026-12-12)
+
+- Reject manual creation by default while a valid automatic creation/enrollment grant and cron are active. A deliberately requested manual_override preserves the existing manually managed, unenrolled route; the flag does not change owner grants.
+- Reject evaluation at or after a hard deadline on creation, owner schedule edits, and enrollment, preserving the existing explicit deadline-no-reply exception and terminal/unenroll paths.
+- Clarify that expected arrival/reply is ETA, not a hard deadline. Manual create reports scheduled_review=false. Add isolated regression tests replaying the three time anchors, the auto grant, and the manual fallback.
+- No schema migration, historical backfill, provider change, or live delivery activation. Matching Memory beta.8 guidance still needs a fresh live conversation test.
+
 ## [0.1.0.dev7] - Mixed follow-up anchors (2026-12-12)
 
 - Accept precise recheck/ETA anchors alongside a date-only event without inventing an event time. Prefer an explicit recheck to ETA; ambiguous or out-of-window schedules remain proposals.

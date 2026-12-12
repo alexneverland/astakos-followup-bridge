@@ -4,7 +4,7 @@ from dataclasses import replace
 import re
 import threading
 
-from .candidates import CATEGORIES, CandidateProcessor, LEVELS
+from .candidates import CATEGORIES, CandidateProcessor, LEVELS, automatic_creation_authorized
 from .bridge_store import (
     OPEN_STATUSES, TRIGGER_KINDS, TimezoneDatabaseUnavailableError, normalize_utc_iso, validate_timezone,
 )
@@ -19,20 +19,24 @@ PROFILE_OWNER = "bridge_owner"
 ID = re.compile(r"[A-Za-z0-9._:-]{1,160}")
 FIELDS = {
     "id": {"type": "string", "maxLength": 160},
-    "fact_id": {"type": "string", "maxLength": 160},
+    "fact_id": {"type": "string", "maxLength": 160, "description": "ID of an existing authorized fact; never create a parallel plain memory just to obtain this ID."},
     "title": {"type": "string", "maxLength": 300},
     "trigger_kind": {"enum": sorted(TRIGGER_KINDS)},
-    "next_eval_at": {"type": "string", "maxLength": 40, "description": "ISO 8601, preferably with an offset."},
-    "deadline": {"type": "string", "maxLength": 40, "description": "ISO 8601, preferably with an offset."},
+    "next_eval_at": {"type": "string", "maxLength": 40, "description": "Explicit recheck time, ISO 8601 with offset."},
+    "deadline": {"type": "string", "maxLength": 40, "description": "Optional hard expiry, strictly after the recheck. Never use an expected reply/arrival (ETA) or event date as a deadline."},
+    "manual_override": {"type": "boolean", "description": "True only when the owner explicitly requests a manually managed follow-up instead of the automatic lifecycle. Never infer this from an ordinary request to check later."},
     "clear_deadline": {"type": "boolean"},
     "condition": {"type": "object", "description": "Optional deterministic binding and dependency rules."},
     "dependency_followup_id": {"type": "string", "maxLength": 160},
     "dependency_fact_id": {"type": "string", "maxLength": 160},
 }
 TOOLS = {
-    "create": ("Create a follow-up for a known fact at an ISO date/time.",
+    "create": ("Manual expert operation for an existing fact, not ordinary pending items or requests to check later. "
+               "When automatic creation is authorized, let the Memory curator write one followup_v1 fact and Bridge enroll according to the owner grant. "
+               "Do not create a plain event or a duplicate memory to call this tool. Manual creation does not enroll scheduled review. "
+               "Only use manual_override when the owner explicitly asks for manual management.",
                ("fact_id", "title", "trigger_kind", "next_eval_at"),
-               ("deadline", "condition", "dependency_followup_id", "dependency_fact_id")),
+               ("deadline", "condition", "dependency_followup_id", "dependency_fact_id", "manual_override")),
     "view": ("View authorized follow-ups or one follow-up by ID.", (), ("id",)),
     "update": ("Change an open follow-up's evaluation time or deadline.", ("id",),
                ("next_eval_at", "deadline", "clear_deadline")),
@@ -86,7 +90,7 @@ def validate_args(operation, args):
             if (type(value) is not dict or not value.keys() <= {"binding", "dependency", "category"}
                     or len(canonical(value)) > 8192):
                 raise ValueError("invalid_condition")
-        elif key == "clear_deadline":
+        elif key in {"clear_deadline", "manual_override"}:
             if type(value) is not bool:
                 raise ValueError("invalid_arguments")
         elif not isinstance(value, str) or not value.strip() or len(value) > field.get("maxLength", 64):
@@ -106,6 +110,8 @@ def run_tool(operation, args, config, ctx, store, runner):
     except ValueError:
         return {"status": "invalid_schedule"}
     if operation == "create":
+        if automatic_creation_authorized(config, store) and args.get("manual_override") is not True:
+            return {"status": "rejected", "reason": "automatic_creation_active"}
         try:
             storage_zone = validate_timezone("Europe/Athens")
         except TimezoneDatabaseUnavailableError:
@@ -118,7 +124,10 @@ def run_tool(operation, args, config, ctx, store, runner):
             dependency_followup_id=args.get("dependency_followup_id"),
             dependency_fact_id=args.get("dependency_fact_id"), actor=PROFILE_OWNER,
         )
-        return safe_result(result)
+        response = safe_result(result)
+        if result.get("status") == "created":
+            response["scheduled_review"] = False
+        return response
     fid = args.get("id")
     if operation == "view" and fid is None:
         return {"followups": [

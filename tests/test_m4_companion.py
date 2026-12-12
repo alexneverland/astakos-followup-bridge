@@ -284,6 +284,35 @@ class M4CompanionTests(unittest.TestCase):
                 self.assertIsNone(store.get_followup(fid, ctx=self.owner)["deadline_utc"])
                 self.assertEqual(tool(close, {"id": fid})["new_status"], expected)
 
+    def test_manual_schedule_rejects_eta_as_expiry_and_reports_unenrolled(self):
+        fact = self.memory.add_fact(
+            "Synthetic confirmation", ctx=self.memory_scope, slot_key="test_schedule",
+            visibility="user_private", now=self.now - timedelta(hours=1),
+        )
+        with self.config.open() as (store, _, runner):
+            def tool(operation, args):
+                return run_tool(operation, args, self.config, self.owner, store, runner)
+            args = {"fact_id": fact["id"], "title": "Synthetic confirmation",
+                    "trigger_kind": "waiting_external",
+                    "next_eval_at": "2026-12-18T15:00:00+02:00"}
+            for invalid in ("2026-12-17T10:00:00+02:00", "2026-12-18T13:00:00+00:00"):
+                result = tool("create", {**args, "deadline": invalid})
+                self.assertEqual(result, {"status": "rejected", "reason": "evaluation_at_or_after_deadline"})
+            self.assertEqual(store.list_followups(ctx=self.owner), [])
+            created = tool("create", args)
+            self.assertEqual(created["status"], "created")
+            self.assertIs(created["scheduled_review"], False)
+            fid = created["id"]
+            original = store.get_followup(fid, ctx=self.owner)
+            result = tool("update", {"id": fid, "deadline": "2026-12-17T10:00:00+02:00"})
+            self.assertEqual(result, {"status": "rejected", "reason": "evaluation_at_or_after_deadline"})
+            self.assertEqual(store.get_followup(fid, ctx=self.owner), original)
+            result = tool("update", {"id": fid, "deadline": "2026-12-20T00:00:00+02:00"})
+            self.assertEqual(result["status"], "transitioned")
+            result = tool("update", {"id": fid, "next_eval_at": "2026-12-21T00:00:00+02:00"})
+            self.assertEqual(result["reason"], "evaluation_at_or_after_deadline")
+            self.assertEqual(tool("cancel", {"id": fid})["new_status"], "cancelled")
+
     def test_model_resolution_proposal_is_typed_and_advisory(self):
         _, fid = self.create()
         with self.queue() as queue:
