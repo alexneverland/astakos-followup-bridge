@@ -12,7 +12,7 @@ class NotificationDetailsTests(unittest.TestCase):
                     "notification_title": "Παραλαβή βιβλίων", "start_at": "2026-12-11T08:35:00+00:00"}
         self.snap = {"verification_state": "user_confirmed", "owner_user_id": "test-owner",
                      "structured_value": {"followup_v1": self.env}, "content": "RAW PRIVATE PROSE"}
-        self.renderer = NotificationRenderer(prefix="Astakos · ")
+        self.renderer = NotificationRenderer(prefix="Astakos · ", show_notification_details=True)
 
     def project(self):
         return verified_notification_details(self.item, self.snap, timezone_name="Europe/Athens")
@@ -95,3 +95,13 @@ class NotificationDetailsTests(unittest.TestCase):
             if result:
                 self.assertEqual(result.followup_ids, baseline.followup_ids)
                 self.assertLessEqual(result.char_count, cap)
+
+    def test_details_are_opt_in_even_for_valid_sensitive_title(self):
+        item = {**self.item, "_notification_title": "Private medical appointment",
+                "_notification_event": "11/12/2026, 10:35"}
+        for setting in (False, "true", 1, None):
+            result = NotificationRenderer(show_notification_details=setting).render([item])
+            self.assertNotIn("Private medical appointment", result.text)
+            self.assertNotIn("10:35", result.text)
+        result = NotificationRenderer(show_notification_details=True).render([item])
+        self.assertIn("Private medical appointment", result.text)

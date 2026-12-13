@@ -836,7 +836,7 @@ class M5CandidateTests(unittest.TestCase):
         }})
         p.tick()
         p.advance(5)
-        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True, "show_notification_details": True}.get)
         with p.open(interactive=True) as (_, store, _, _):
             self.assertEqual(p.config.set_live(store, p.owner, enabled=True), {"status": "live"})
         [row] = p.rows()

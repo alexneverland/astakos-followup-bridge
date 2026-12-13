@@ -127,6 +127,21 @@ class M4CompanionTests(unittest.TestCase):
         with self.assertRaises(SetupNeeded):
             Companion.load(self.home, {**SETTINGS, "continuous_delivery_enabled": "true"}.get)
 
+    def test_notification_details_opt_in_requires_new_live_grant(self):
+        self.enable_live()
+        with self.queue() as queue:
+            old_grant = self.config.live_grant(queue.store)
+            self.assertTrue(old_grant)
+            self.assertFalse(queue.runner.renderer.show_notification_details)
+            enabled = replace(self.config, show_notification_details=True)
+            self.assertFalse(enabled.live_grant(queue.store))
+            self.assertEqual(enabled.set_live(queue.store, self.owner, enabled=True), {"status":"live"})
+            self.assertTrue(enabled.live_grant(queue.store))
+            self.assertNotEqual(enabled.live_grant(queue.store), old_grant)
+            self.assertFalse(self.config.live_grant(queue.store))
+        with self.assertRaises(SetupNeeded):
+            Companion.load(self.home, {**SETTINGS, "show_notification_details":"true"}.get)
+
     def test_continuous_dispatch_rotates_grant_and_fences_old_checkpoint(self):
         self.config = replace(self.config, live_delivery_enabled=True, continuous_delivery_enabled=True)
         with self.queue() as queue:

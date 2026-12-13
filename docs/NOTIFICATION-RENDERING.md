@@ -1,5 +1,7 @@
 # Display-only notification details
 
+Rich subject and event-time display is **off by default**. Set the profile's show_notification_details: true only after the linked owner understands that the model-generated title may include sensitive personal information and can appear on devices, lock screens, in Telegram history and in the bounded local sent summary. This setting is restricted to Telegram. A new live grant is required when the setting changes. Without opt-in, the generic existing message is rendered even when the optional fields are present. Do not treat lexical validation as a privacy classifier.
+
 After all existing pre-send authorization, revision, hash, temporal, dependency
 and send-gate checks, managed M5 follow-ups may acquire a transient display-only
 subject from the verified bound fact's optional `followup_v1.notification_title`.

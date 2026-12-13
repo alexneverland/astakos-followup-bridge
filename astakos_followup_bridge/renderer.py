@@ -172,6 +172,7 @@ class NotificationRenderer:
         max_chars: int = 1200,
         custom_templates: Optional[Mapping[str, Mapping[str, str]]] = None,
         prefix: str = "",
+        show_notification_details: bool = False,
     ) -> None:
         self.default_language = self._normalize_lang(default_language)
         if type(max_lines) is not int or max_lines < 1:
@@ -181,6 +182,7 @@ class NotificationRenderer:
         self.max_lines = max_lines
         self.max_chars = max_chars
         self.prefix = prefix
+        self.show_notification_details = show_notification_details is True
         self.templates: Dict[str, Dict[str, str]] = {
             k: dict(v) for k, v in _TEMPLATES.items()
         }
@@ -222,7 +224,7 @@ class NotificationRenderer:
         generic = [{k: v for k, v in item.items()
                     if k not in {"_notification_title", "_notification_event"}} for item in items]
         baseline = self._render_once(generic, language=language, max_lines=max_lines, max_chars=max_chars)
-        if not any("_notification_title" in item or "_notification_event" in item for item in items):
+        if not self.show_notification_details or not any("_notification_title" in item or "_notification_event" in item for item in items):
             return baseline
         try:
             return self._render_once(items, language=language, max_lines=max_lines, max_chars=max_chars)

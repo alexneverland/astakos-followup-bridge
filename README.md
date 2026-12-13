@@ -42,6 +42,8 @@ The self-contained Hermes companion defaults to shadow mode (`live_delivery_enab
 
 See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), [installation and rollback guide](docs/M4_ROLLOUT.md), [M5 architecture](docs/M5_ARCHITECTURE.md), and [M5 benchmark](docs/M5_BENCHMARK.md).
 
+Optional [notification details](docs/NOTIFICATION-RENDERING.md) are disabled by default; enabling them can reveal sensitive subjects/times in the linked Telegram DM and requires fresh live consent.
+
 ### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev11`)
 
 - **Zero-LLM deterministic candidate detection (`candidate_rules.py`, `candidates.py`)**: Incrementally processes committed Astakos `curator_log` entries, supporting explicit category objects, `event.requires_preparation`, and `Astakos Memory v0.2.0-beta.5` through `v0.2.0-beta.9` optional `structured_value.followup_v1` envelopes across Greek, Greeklish, and English without extra LLM calls.
