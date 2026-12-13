@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
+import re
+import unicodedata
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .secrets import contains_secret
+from .candidate_rules import CATEGORIES, PENDING, NON_ASSERTIONS, token
+from .gate import resolve_gate_tzinfo
 
 
 @dataclass(frozen=True)
@@ -22,22 +27,22 @@ class RenderedNotification:
 
 _TEMPLATES: Dict[str, Dict[str, str]] = {
     "el": {
-        "batch_header": "Εκκρεμότητες προς επιβεβαίωση:",
-        "deadline_no_reply": "Είχες θέσει προθεσμία για «{label}». Έχει κλείσει ή παραμένει σε εκκρεμότητα;",
-        "waiting_external": "Αναμενόταν εξέλιξη για «{label}». Υπάρχει νεότερο ή παραμένει ανοιχτό;",
-        "dependency_gate": "Ανοίγει το θέμα «{label}». Να προχωρήσουμε ή έχει αλλάξει κάτι;",
-        "scheduled_recheck": "Είχες προγραμματίσει έλεγχο για «{label}». Ισχύει ακόμη ή ολοκληρώθηκε;",
-        "bullet_deadline_no_reply": "• {label} — Έληξε η προθεσμία· έχει κλείσει ή εκκρεμεί ακόμη;",
+        "batch_header": "Μερικές εκκρεμότητες για έλεγχο:",
+        "deadline_no_reply": "Ένας έλεγχος για «{label}». Το τακτοποίησες ή εκκρεμεί;",
+        "waiting_external": "Έχεις κάποιο νεότερο για «{label}» ή περιμένεις ακόμη;",
+        "dependency_gate": "Μπορούμε να προχωρήσουμε με «{label}» ή έχει αλλάξει κάτι;",
+        "scheduled_recheck": "Μια υπενθύμιση για «{label}». Ισχύει ακόμη ή το τακτοποίησες;",
+        "bullet_deadline_no_reply": "• {label} — Τακτοποιήθηκε ή εκκρεμεί;",
         "bullet_waiting_external": "• {label} — Υπάρχει εξέλιξη ή παραμένει σε αναμονή;",
         "bullet_dependency_gate": "• {label} — Άνοιξε το επόμενο βήμα· προχωράμε;",
-        "bullet_scheduled_recheck": "• {label} — Προγραμματισμένος έλεγχος· ισχύει ακόμη;",
+        "bullet_scheduled_recheck": "• {label} — Ισχύει ακόμη ή άλλαξε κάτι;",
     },
     "en": {
         "batch_header": "Follow-ups to check in on:",
         "deadline_no_reply": "You had a deadline for \"{label}\". Has it been completed, or is it still pending?",
         "waiting_external": "Checking on \"{label}\". Is there any update, or is it still waiting?",
         "dependency_gate": "\"{label}\" is now unblocked. Should we proceed, or has anything changed?",
-        "scheduled_recheck": "You scheduled a check-in for \"{label}\". Is it still active or already resolved?",
+        "scheduled_recheck": "A quick check-in on \"{label}\". Is it still pending or resolved?",
         "bullet_deadline_no_reply": "• {label} — Deadline check: completed or still pending?",
         "bullet_waiting_external": "• {label} — Any update yet, or still waiting?",
         "bullet_dependency_gate": "• {label} — Now unblocked; still relevant?",
@@ -58,6 +63,79 @@ def _clean_single_line(text: str, *, max_len: int) -> str:
     return f"{cut}…"
 
 
+def clean_notification_title(value: Any) -> Optional[str]:
+    """Accept only a short display subject, not raw prose or an instruction."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 96:
+        return None
+    if any(not (unicodedata.category(c)[0] in "LMN" or c in " .,-–—()'’+") for c in value):
+        return None
+    title = " ".join(value.split())
+    if not title or not any(c.isalpha() for c in title) or contains_secret(title):
+        return None
+    if re.search(r"[A-Za-z0-9_-]{24,}|[0-9]{6,}", title):
+        return None
+    if re.search(r"\b(?:www\.|[a-z0-9-]+\.(?:com|net|org|io|ai|gr|gov|edu)\b)", title, re.I):
+        return None
+    folded = "".join(c for c in unicodedata.normalize("NFKD", title.casefold())
+                     if not unicodedata.combining(c)).replace("ς", "σ")
+    if re.search(r"\b(?:ignore|disregard|system prompt|password|api key|token|secret|"
+                 r"αγνοησε|παρακαμψε|κωδικοσ|μυστικο|οδηγιεσ συστηματοσ)\b", folded):
+        return None
+    return title
+
+
+def verified_notification_details(
+    item: Mapping[str, Any], snapshot: Mapping[str, Any], *, timezone_name: str,
+) -> Dict[str, Any]:
+    """Ephemeral display-only projection of an already authorized bound fact.
+
+    Never use a raw fact, episode key, private metadata or guessed dates. Older
+    facts without a title still work. Caller runs the live binding checks first.
+    """
+    cond = item.get("condition")
+    if not isinstance(cond, Mapping) or not cond.get("bridge_m5_grant"):
+        return {}
+    if (snapshot.get("verification_state") != "user_confirmed"
+            or not item.get("owner_user_id")
+            or snapshot.get("owner_user_id") != item.get("owner_user_id")):
+        return {}
+    raw = snapshot.get("structured_value")
+    env = raw.get("followup_v1") if isinstance(raw, Mapping) else None
+    if not isinstance(env, Mapping):
+        return {}
+    category = token(env.get("category"))
+    if (category not in CATEGORIES or category != cond.get("category")
+            or token(env.get("status", env.get("state"))) not in PENDING
+            or any(env.get(k) is True for k in NON_ASSERTIONS)
+            or any(token(env.get(k)) in NON_ASSERTIONS for k in ("assertion", "modality"))):
+        return {}
+    details: Dict[str, Any] = {}
+    title = clean_notification_title(env.get("notification_title"))
+    if title:
+        details["_notification_title"] = title
+    # Actual event, not the next check or ETA. Never infer a wall-clock time.
+    nested = env.get("event")
+    nested_start = nested.get("start_at") if isinstance(nested, Mapping) else None
+    start = env.get("start_at")
+    if start is not None and nested_start is not None and start != nested_start:
+        return details
+    start = start if start is not None else nested_start
+    if not isinstance(start, str) or len(start) > 40:
+        return details
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", start):
+            day = date.fromisoformat(start)
+            details["_notification_event"] = day.strftime("%d/%m/%Y")
+        else:
+            instant = datetime.fromisoformat(start)
+            if instant.tzinfo is not None and re.search(r"[T ][0-9]{2}:[0-9]{2}", start):
+                local = instant.astimezone(resolve_gate_tzinfo(timezone_name))
+                details["_notification_event"] = local.strftime("%d/%m/%Y, %H:%M")
+    except (ValueError, OverflowError):
+        pass
+    return details
+
+
 def _format_item_label(item: Mapping[str, Any], *, max_len: int = 160) -> str:
     raw_title = str(item.get("title") or "").strip()
     raw_entity = str(item.get("bound_entity") or "").strip()
@@ -71,6 +149,15 @@ def _format_item_label(item: Mapping[str, Any], *, max_len: int = 160) -> str:
     # Include preserved entity/slot hint only when distinct and helpful without crowding
     if raw_entity and raw_entity.lower() not in base.lower() and len(base) + len(raw_entity) + 3 <= max_len:
         base = f"{raw_entity}: {base}"
+    title = clean_notification_title(item.get("_notification_title"))
+    if title:
+        base = title
+    event = item.get("_notification_event")
+    if isinstance(event, str) and re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}(?:, [0-9]{2}:[0-9]{2})?", event):
+        # Reserve space for the explicit event time; never truncate the time.
+        suffix = " — " + event
+        if max_len > len(suffix) + 8:
+            return _clean_single_line(base, max_len=max_len-len(suffix)) + suffix
     return _clean_single_line(base, max_len=max_len)
 
 

@@ -827,6 +827,40 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(runner.transport.calls, [])
             self.assertEqual(store.get_followup(fid, ctx=p.owner)["sends_count"], 0)
 
+    def test_notification_subject_is_local_and_live_payload_matches_preview(self):
+        p = self.profile
+        p.enable()
+        p.add("synthetic-notice", {"followup_v1": {
+            "category": "task", "status": "scheduled", "episode_key": "synthetic-notice",
+            "notification_title": "Παραλαβή βιβλίων", "start_at": "2026-12-11T08:35:00+00:00",
+        }})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            self.assertEqual(p.config.set_live(store, p.owner, enabled=True), {"status": "live"})
+        [row] = p.rows()
+        fid = row["id"]
+        self.assertEqual(row["max_sends"], 1)
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            preview = queue.shadow(p.now).rendered_message
+            self.assertIn("Παραλαβή βιβλίων", preview)
+            self.assertIn("10:35", preview)
+            calls = []
+            def model(payload):
+                calls.append(payload)
+                model_preview = json.loads(payload)["preview"]
+                self.assertNotIn("Παραλαβή βιβλίων", model_preview)
+                self.assertNotIn("10:35", model_preview)
+                return canonical({fid: {"action": "send"}})
+            self.assertEqual(queue.review(queue.wake(), model), "sent")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(runner.transport.calls), 1)
+            self.assertEqual(runner.transport.calls[0]["message"], preview)
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
+
     def test_live_m5_item_cannot_send_again_after_pilot_rearm(self):
         p = self.profile
         p.enable()

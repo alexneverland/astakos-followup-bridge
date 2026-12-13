@@ -387,7 +387,16 @@ class ReviewQueue:
                 {key: item[key] for key in ("id", "trigger_kind", "status", "topic_overlap")}
                 for item in selection
             ]
-            data = canonical({"followups": payload, "preview": digest["rendered_preview"],
+            # New display-only details must not expand the review provider's
+            # egress. Use the same previously permitted persisted labels.
+            rows = self.rows()
+            generic = self.runner.renderer.render(
+                [rows[item["id"]] for item in selection],
+                language=digest["language"],
+                max_lines=self.runner.gate.policy.max_message_lines,
+                max_chars=self.runner.gate.policy.max_message_chars,
+            )
+            data = canonical({"followups": payload, "preview": generic.text,
                               "language": digest["language"]})
             if contains_secret(data):
                 raise ValueError("secret_detected")

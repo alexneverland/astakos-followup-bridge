@@ -37,7 +37,7 @@ from .gate import (
     SendGate,
     _parse_aware_utc_dt,
 )
-from .renderer import NotificationRenderer, RenderedNotification
+from .renderer import NotificationRenderer, RenderedNotification, verified_notification_details
 from .secrets import contains_secret, redact_secrets, validate_transport_message_id
 from .structured_rules import evaluate_dependency_rule
 
@@ -760,7 +760,7 @@ class PreSendVerifier:
             reason="verified",
             needs_reconciliation=False,
             verified_target=verified_target,
-            followup=fu,
+            followup={**fu, **verified_notification_details(fu, snap, timezone_name=self.gate.policy.timezone)},
             gate_decision=gate_dec,
         )
 
