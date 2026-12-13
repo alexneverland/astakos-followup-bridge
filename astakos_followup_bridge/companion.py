@@ -39,6 +39,7 @@ class Companion:
     gate_policy: SendGatePolicy = field(default_factory=SendGatePolicy)
     live_delivery_enabled: bool = False
     continuous_delivery_enabled: bool = False
+    show_notification_details: bool = False
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -49,10 +50,13 @@ class Companion:
         cron_enabled = read_setting("cron_enabled", False)
         live = read_setting("live_delivery_enabled", False)
         continuous = read_setting("continuous_delivery_enabled", False)
+        details = read_setting("show_notification_details", False)
         if (
             read_setting("shadow_mode", True) is not True
             or type(live) is not bool
             or type(continuous) is not bool
+            or type(details) is not bool
+            or (details and channel != "telegram")
             or ((live or continuous) and channel != "telegram")
             or type(cron_enabled) is not bool
             or not all(isinstance(value, str) and value and value == value.strip()
@@ -75,7 +79,7 @@ class Companion:
             )
         except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
             raise SetupNeeded("invalid_gate_policy") from exc
-        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live, continuous)
+        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live, continuous, details)
         config.links()
         return config
 
@@ -133,6 +137,8 @@ class Companion:
         # changes the consent fingerprint and requires explicit owner activation.
         if self.continuous_delivery_enabled:
             policy += ("continuous-ceiling-v1",)
+        if self.show_notification_details:
+            policy += ("notification-details-opt-in-v1",)
         return hashlib.sha256(repr(policy).encode()).hexdigest()
 
     def _live_permit(self, store: BridgeStore) -> str:
@@ -205,7 +211,7 @@ class Companion:
                 reader = AutonomousCoexistenceReader(autonomous_path)
                 runner = DeliveryRunner(
                     store, memory, SendGate(store, policy=self.gate_policy, autonomous_reader=reader),
-                    NotificationRenderer(prefix="Astakos · "), self.recipient_authorizer(links),
+                    NotificationRenderer(prefix="Astakos · ", show_notification_details=self.show_notification_details), self.recipient_authorizer(links),
                     live_delivery_enabled=bool(self.live_grant(store)),
                 )
                 yield store, Reconciler(store, memory), runner

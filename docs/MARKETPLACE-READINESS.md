@@ -1,7 +1,7 @@
 # Marketplace readiness
 
 This is a work-in-progress engineering checklist, not a catalog submission.
-The dev10 release remains a manually installed pre-release. The development
+The dev11 release remains a manually installed pre-release. The development
 root now includes the same manifest and entrypoint as the manual integration,
 with the Python package beside it. Root validation succeeds with the existing
 dependencies. This alone does not provision script launchers or a cron job.

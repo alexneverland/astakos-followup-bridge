@@ -672,7 +672,7 @@ class AstakosReadOnlyClient:
                 row = self._conn.execute(
                     f"""
                     SELECT id, profile_id, owner_user_id, visibility, scope, applicable_channel, origin_channel,
-                           memory_type, slot_key, entity, attribute, structured_value_json, status, superseded_by,
+                           memory_type, slot_key, entity, attribute, structured_value_json, verification_state, status, superseded_by,
                            superseded_by_ids_json, merged_from_json, revision, valid_from, valid_until,
                            content, updated_at
                     FROM facts

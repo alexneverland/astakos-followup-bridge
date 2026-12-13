@@ -62,4 +62,4 @@ Use synthetic storage and mocked inference and transports. Keep work on its feat
 
 ## Distribution
 
-The repository-root plugin.yaml and __init__.py mirror the existing manual integration entrypoint and manifest. Keep both pairs identical and validate the root in an isolated Hermes environment. The root candidate is not a one-click catalog release: launcher provisioning, public API migration and clean dependency validation remain separate gates. CI pins the Memory beta.8 commit and runs the offline synthetic suite on Linux and Windows; Hermes-only tests still require a separately prepared host.
+The repository-root plugin.yaml and __init__.py mirror the existing manual integration entrypoint and manifest. Keep both pairs identical and validate the root in an isolated Hermes environment. The root candidate is not a one-click catalog release: launcher provisioning, public API migration and clean dependency validation remain separate gates. CI pins the Memory beta.9 commit and runs the offline synthetic suite on Linux and Windows; Hermes-only tests still require a separately prepared host.
