@@ -26,7 +26,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: alexneverland/astakos-memory
-          ref: dbfc069395101c554b3ceda24c5e9583c5d36c65 # beta.8
+          ref: 67b88f02598a82f7c2dd76309b6da4c5cac27a5b # beta.9 merged release candidate
           path: memory-fixture
           persist-credentials: false
       - name: Set up Python
