@@ -12,7 +12,7 @@ gate timezone for precise offset-aware times; date-only values remain dates.
 Ambiguous conflicting anchors or naive timestamps do not produce a displayed
 time. ETA and recheck time are not substituted for the event.
 
-The local preview and delivered message use the same deterministic renderer.
+The local preview and delivered message use the same deterministic renderer. Both the generic review projection and enriched display projection must fit the same batch. If optional details exceed the budget, use the generic message; the prefix counts toward the limit. Category aliases are normalized by the existing M5 resolver.
 The existing review provider continues receiving the generic persisted labels,
 not the new display title or explicit event detail. No extra inference call,
 schema migration, additional scheduling policy, or autonomous changes are

@@ -1,13 +1,13 @@
-# Installation: dev10
+# Installation: dev11
 
-This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and [Astakos Memory beta.8 recommended](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.8). Install and verify Memory first. Marketplace admission has not occurred; the release requires manual setup.
+This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and [Astakos Memory beta.9 recommended](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.9). Install and verify Memory first. Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 
-Check out the exact dev10 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
+Check out the exact dev11 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
 
 ```bash
-git clone --branch v0.1.0.dev10 https://github.com/alexneverland/astakos-followup-bridge.git
+git clone --branch v0.1.0.dev11 https://github.com/alexneverland/astakos-followup-bridge.git
 cd astakos-followup-bridge
 ```
 

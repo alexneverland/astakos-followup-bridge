@@ -9,7 +9,7 @@ import unicodedata
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .secrets import contains_secret
-from .candidate_rules import CATEGORIES, PENDING, NON_ASSERTIONS, token
+from .candidate_rules import CATEGORIES, PENDING, NON_ASSERTIONS, token, _category
 from .gate import resolve_gate_tzinfo
 
 
@@ -103,7 +103,7 @@ def verified_notification_details(
     env = raw.get("followup_v1") if isinstance(raw, Mapping) else None
     if not isinstance(env, Mapping):
         return {}
-    category = token(env.get("category"))
+    category = _category(env.get("category") or env.get("kind") or env.get("type"))
     if (category not in CATEGORIES or category != cond.get("category")
             or token(env.get("status", env.get("state"))) not in PENDING
             or any(env.get(k) is True for k in NON_ASSERTIONS)
@@ -216,6 +216,29 @@ class NotificationRenderer:
         max_lines: Optional[int] = None,
         max_chars: Optional[int] = None,
     ) -> RenderedNotification:
+        # The persisted-label projection must fit too: review inference only
+        # receives these labels. Optional details must never exclude an item
+        # that fits without them. Never mask a secret or invalid template.
+        generic = [{k: v for k, v in item.items()
+                    if k not in {"_notification_title", "_notification_event"}} for item in items]
+        baseline = self._render_once(generic, language=language, max_lines=max_lines, max_chars=max_chars)
+        if not any("_notification_title" in item or "_notification_event" in item for item in items):
+            return baseline
+        try:
+            return self._render_once(items, language=language, max_lines=max_lines, max_chars=max_chars)
+        except ValueError as exc:
+            if str(exc).startswith(("rendered message exceeds line budget", "rendered message exceeds char budget")):
+                return baseline
+            raise
+
+    def _render_once(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        language: Optional[str] = None,
+        max_lines: Optional[int] = None,
+        max_chars: Optional[int] = None,
+    ) -> RenderedNotification:
         if not items:
             raise ValueError("cannot render empty notification batch")
         lang = self._resolve_lang(language)
@@ -237,14 +260,14 @@ class NotificationRenderer:
             key = kind if kind in tpl else "scheduled_recheck"
             raw_tpl = tpl[key]
             overhead = len(raw_tpl.replace("{label}", ""))
-            label_budget = max(24, eff_max_chars - overhead)
+            label_budget = max(24, eff_max_chars - len(self.prefix) - overhead)
             label = _format_item_label(item, max_len=min(200, label_budget))
             formatted_labels.append(label)
             text = raw_tpl.format(label=label).strip()
         else:
             header = tpl["batch_header"]
             lines = [header]
-            per_item_char_budget = max(32, (eff_max_chars - len(header) - len(items) * 2) // len(items))
+            per_item_char_budget = max(32, (eff_max_chars - len(self.prefix) - len(header) - len(items) * 2) // len(items))
             for item in items:
                 fid = str(item.get("id") or "").strip()
                 if not fid:

@@ -2,6 +2,13 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [0.1.0.dev11] - Verified notification details (2026-12-13)
+
+- Render bounded subjects and typed event times from authorized current owner-confirmed follow-up facts. Old or invalid titles retain the generic fallback.
+- More natural Greek templates; preserve delivery membership, message budgets, revision fencing, grants, cooldowns and quiet hours.
+- Keep enriched display details out of the existing review-provider payload. Require the generic preview to fit before selecting a batch, account for the prefix, and fall back safely when optional details cannot fit. Reuse M5 category normalization. No new inference call or backfill.
+- Astakos Memory beta.9 adds contextual single-reminder replies; see [notification rendering](docs/NOTIFICATION-RENDERING.md). Manual installation remains required.
+
 ## [0.1.0.dev10] - Standing live delivery opt-in (2026-12-12)
 
 - Preserve the one-DM pilot and shadow defaults. Add a separate disabled-by-default continuous_delivery_enabled ceiling and explicit /bridge live continuous consent from the verified linked Telegram DM. Ordinary /bridge live on remains a pilot unless already continuously authorized.
