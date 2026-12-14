@@ -28,3 +28,9 @@ Every final transport attempt still requires a fresh review generation, current 
 2. In the intended Hermes profile run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled true`. Leave `shadow_mode: true` to retain local cron output.
 3. From the linked DM run `/bridge live on`, then `/bridge live status`, for a one-DM pilot. After a successful pilot and separate approval, run `hermes config set plugins.entries.astakos-followup-bridge.settings.continuous_delivery_enabled true` and `/bridge live continuous`, then verify `/bridge live status`.
 4. To stop dispatch, run `/bridge live off`. For an operator-level stop, run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled false`. Use `/bridge mute CATEGORY` and `/bridge unmute CATEGORY` for narrower controls. Use `/bridge resolve ID` to close an item after an owner-confirmed outcome.
+
+## Optional conversational notifications
+
+`show_notification_questions: true` requires `show_notification_details: true` and a fresh linked-owner live grant. The default is off. When permitted, Bridge uses the validated `notification_question` from the currently verified bound fact; older title-only facts use a short conversational check-in. Generic rendering remains the bounded fallback. The `Astakos ·` prefix remains for receipt-based contextual reply correlation. Explicit event times still come only from verified structured anchors.
+
+The question is display-only: it does not change lifecycle, eligibility, scheduling, recipient, review-provider payload, or send limits. It adds no model call. Invalid or missing questions fall back safely. Rich details may reveal private information on a device; enable only with informed consent. After enabling, use `/bridge live continuous` (or the approved pilot command) from the linked Telegram DM, then verify `/bridge live status`.

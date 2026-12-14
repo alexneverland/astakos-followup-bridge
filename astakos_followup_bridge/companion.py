@@ -40,6 +40,7 @@ class Companion:
     live_delivery_enabled: bool = False
     continuous_delivery_enabled: bool = False
     show_notification_details: bool = False
+    show_notification_questions: bool = False
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -51,11 +52,14 @@ class Companion:
         live = read_setting("live_delivery_enabled", False)
         continuous = read_setting("continuous_delivery_enabled", False)
         details = read_setting("show_notification_details", False)
+        questions = read_setting("show_notification_questions", False)
         if (
             read_setting("shadow_mode", True) is not True
             or type(live) is not bool
             or type(continuous) is not bool
             or type(details) is not bool
+            or type(questions) is not bool
+            or (questions and not details)
             or (details and channel != "telegram")
             or ((live or continuous) and channel != "telegram")
             or type(cron_enabled) is not bool
@@ -79,7 +83,7 @@ class Companion:
             )
         except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
             raise SetupNeeded("invalid_gate_policy") from exc
-        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live, continuous, details)
+        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live, continuous, details, questions)
         config.links()
         return config
 
@@ -139,6 +143,8 @@ class Companion:
             policy += ("continuous-ceiling-v1",)
         if self.show_notification_details:
             policy += ("notification-details-opt-in-v1",)
+        if self.show_notification_questions:
+            policy += ("notification-questions-opt-in-v1",)
         return hashlib.sha256(repr(policy).encode()).hexdigest()
 
     def _live_permit(self, store: BridgeStore) -> str:
@@ -211,7 +217,8 @@ class Companion:
                 reader = AutonomousCoexistenceReader(autonomous_path)
                 runner = DeliveryRunner(
                     store, memory, SendGate(store, policy=self.gate_policy, autonomous_reader=reader),
-                    NotificationRenderer(prefix="Astakos · ", show_notification_details=self.show_notification_details), self.recipient_authorizer(links),
+                    NotificationRenderer(prefix="Astakos · ", show_notification_details=self.show_notification_details,
+                                         show_notification_questions=self.show_notification_questions), self.recipient_authorizer(links),
                     live_delivery_enabled=bool(self.live_grant(store)),
                 )
                 yield store, Reconciler(store, memory), runner

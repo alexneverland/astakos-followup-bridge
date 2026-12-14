@@ -158,7 +158,8 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
         return {**config.live_status(store),
                 "live_delivery_enabled": config.live_delivery_enabled,
                 "continuous_delivery_enabled": config.continuous_delivery_enabled,
-                "show_notification_details": config.show_notification_details}
+                "show_notification_details": config.show_notification_details,
+                "show_notification_questions": config.show_notification_questions}
     if len(args) == 2 and args[0] in {"mute", "unmute"} and args[1] in CATEGORIES:
         return {"muted_categories": sorted(store.set_category_mute(
             ctx.profile_id, ctx.owner_user_id, args[1], muted=args[0] == "mute",
