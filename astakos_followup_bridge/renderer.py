@@ -84,6 +84,18 @@ def clean_notification_title(value: Any) -> Optional[str]:
     return title
 
 
+def clean_notification_question(value: Any) -> Optional[str]:
+    """A bounded display-only question; reuse title hygiene and reject embedded times."""
+    if not isinstance(value, str) or not 2 <= len(value) <= 96:
+        return None
+    if value[-1] not in "?;\u037e" or any(c.isdigit() for c in value):
+        return None
+    body = clean_notification_title(value[:-1])
+    if not body:
+        return None
+    return body + ("?" if value[-1] == "?" else ";")
+
+
 def verified_notification_details(
     item: Mapping[str, Any], snapshot: Mapping[str, Any], *, timezone_name: str,
 ) -> Dict[str, Any]:
@@ -113,6 +125,9 @@ def verified_notification_details(
     title = clean_notification_title(env.get("notification_title"))
     if title:
         details["_notification_title"] = title
+        question = clean_notification_question(env.get("notification_question"))
+        if question:
+            details["_notification_question"] = question
     # Actual event, not the next check or ETA. Never infer a wall-clock time.
     nested = env.get("event")
     nested_start = nested.get("start_at") if isinstance(nested, Mapping) else None
@@ -173,6 +188,7 @@ class NotificationRenderer:
         custom_templates: Optional[Mapping[str, Mapping[str, str]]] = None,
         prefix: str = "",
         show_notification_details: bool = False,
+        show_notification_questions: bool = False,
     ) -> None:
         self.default_language = self._normalize_lang(default_language)
         if type(max_lines) is not int or max_lines < 1:
@@ -183,6 +199,7 @@ class NotificationRenderer:
         self.max_chars = max_chars
         self.prefix = prefix
         self.show_notification_details = show_notification_details is True
+        self.show_notification_questions = self.show_notification_details and show_notification_questions is True
         self.templates: Dict[str, Dict[str, str]] = {
             k: dict(v) for k, v in _TEMPLATES.items()
         }
@@ -222,15 +239,25 @@ class NotificationRenderer:
         # receives these labels. Optional details must never exclude an item
         # that fits without them. Never mask a secret or invalid template.
         generic = [{k: v for k, v in item.items()
-                    if k not in {"_notification_title", "_notification_event"}} for item in items]
+                    if k not in {"_notification_title", "_notification_event", "_notification_question"}} for item in items]
         baseline = self._render_once(generic, language=language, max_lines=max_lines, max_chars=max_chars)
         if not self.show_notification_details or not any("_notification_title" in item or "_notification_event" in item for item in items):
             return baseline
+        detailed = [{k: v for k, v in item.items() if k != "_notification_question"} for item in items]
         try:
-            return self._render_once(items, language=language, max_lines=max_lines, max_chars=max_chars)
+            fallback = self._render_once(detailed, language=language, max_lines=max_lines, max_chars=max_chars)
+        except ValueError as exc:
+            if not str(exc).startswith(("rendered message exceeds line budget", "rendered message exceeds char budget")):
+                raise
+            fallback = baseline
+        if not self.show_notification_questions:
+            return fallback
+        try:
+            return self._render_once(items, language=language, max_lines=max_lines,
+                                     max_chars=max_chars, natural=True)
         except ValueError as exc:
             if str(exc).startswith(("rendered message exceeds line budget", "rendered message exceeds char budget")):
-                return baseline
+                return fallback
             raise
 
     def _render_once(
@@ -240,6 +267,7 @@ class NotificationRenderer:
         language: Optional[str] = None,
         max_lines: Optional[int] = None,
         max_chars: Optional[int] = None,
+        natural: bool = False,
     ) -> RenderedNotification:
         if not items:
             raise ValueError("cannot render empty notification batch")
@@ -252,6 +280,21 @@ class NotificationRenderer:
 
         fids: list[str] = []
         formatted_labels: list[str] = []
+        # The generic reviewer never receives this projection. No new LLM call.
+        def natural_question(item, label):
+            if not natural or not clean_notification_title(item.get("_notification_title")):
+                return None
+            question = clean_notification_question(item.get("_notification_question"))
+            event = item.get("_notification_event")
+            if question:
+                if isinstance(event, str) and re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}(?:, [0-9]{2}:[0-9]{2})?", event):
+                    question += " (" + event + ")"
+                return question
+            # Legacy title-only facts remain useful without rewriting memories.
+            if lang == "el":
+                return "Τι έγινε τελικά με το θέμα «" + label + "»;"
+            return "Any news on " + '"' + label + '"?'
+
         if len(items) == 1:
             item = items[0]
             fid = str(item.get("id") or "").strip()
@@ -264,8 +307,9 @@ class NotificationRenderer:
             overhead = len(raw_tpl.replace("{label}", ""))
             label_budget = max(24, eff_max_chars - len(self.prefix) - overhead)
             label = _format_item_label(item, max_len=min(200, label_budget))
-            formatted_labels.append(label)
-            text = raw_tpl.format(label=label).strip()
+            question = natural_question(item, label)
+            formatted_labels.append(question or label)
+            text = question or raw_tpl.format(label=label).strip()
         else:
             header = tpl["batch_header"]
             lines = [header]
@@ -281,8 +325,9 @@ class NotificationRenderer:
                 overhead = len(raw_tpl.replace("{label}", ""))
                 label_budget = max(20, per_item_char_budget - overhead)
                 label = _format_item_label(item, max_len=min(140, label_budget))
-                formatted_labels.append(label)
-                lines.append(raw_tpl.format(label=label).strip())
+                question = natural_question(item, label)
+                formatted_labels.append(question or label)
+                lines.append(("\u2022 " + question) if question else raw_tpl.format(label=label).strip())
             text = "\n".join(lines)
 
         text = self.prefix + text

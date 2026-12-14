@@ -861,6 +861,42 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(runner.transport.calls[0]["message"], preview)
             self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
 
+    def test_natural_question_live_preview_and_review_privacy(self):
+        p = self.profile
+        p.enable()
+        question = "\u0392\u03c1\u03ae\u03ba\u03b5\u03c2 \u03c4\u03b9\u03c2 \u03bd\u03b5\u03c1\u03bf\u03bc\u03c0\u03bf\u03b3\u03b9\u03ad\u03c2;"
+        p.add("synthetic-question", {"followup_v1": {
+            "category": "task", "status": "scheduled", "episode_key": "synthetic-question",
+            "notification_title": "Painting supplies", "notification_question": question,
+            "check_at": "2026-12-11T08:05:00+00:00",
+        }})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True,
+                                           "show_notification_details": True,
+                                           "show_notification_questions": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            self.assertEqual(p.config.set_live(store, p.owner, enabled=True), {"status": "live"})
+        [row] = p.rows()
+        fid = row["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            preview = queue.shadow(p.now).rendered_message
+            self.assertEqual(preview, "Astakos · " + question)
+            calls = []
+            def model(payload):
+                calls.append(payload)
+                model_preview = json.loads(payload)["preview"]
+                self.assertNotIn(question, model_preview)
+                self.assertNotIn("Painting supplies", model_preview)
+                return canonical({fid: {"action": "send"}})
+            self.assertEqual(queue.review(queue.wake(), model), "sent")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(runner.transport.calls), 1)
+            self.assertEqual(runner.transport.calls[0]["message"], preview)
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
+
     def test_live_m5_item_cannot_send_again_after_pilot_rearm(self):
         p = self.profile
         p.enable()
