@@ -259,6 +259,63 @@ class M5CandidateTests(unittest.TestCase):
         self.profile = SyntheticProfile(root.name)
         self.addCleanup(self.profile.memory.close)
 
+    def test_responsibility_prevents_duplicate_agent_work_and_preserves_owner_tasks(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "task", "status": "scheduled", "check_at": "2026-12-11T08:05:00+00:00"}
+        agent = p.add("scheduled_device_action", {"followup_v1": {**env,
+                      "episode_key":"scheduled-device", "responsibility":"agent"}})
+        failure = p.add("scheduled_failure_report", {"followup_v1": {**env,
+                        "episode_key":"failure-report", "responsibility":"agent"}})
+        unsure = p.add("ambiguous_task", {"followup_v1": {**env,
+                       "episode_key":"ambiguous-task", "responsibility":"unknown"}})
+        owner = p.add("owner_purchase", {"followup_v1": {**env,
+                       "episode_key":"owner-purchase", "responsibility":"owner"}})
+        external = p.add("external_reply", {"followup_v1": {**env, "category":"reply",
+                          "episode_key":"external-reply", "responsibility":"owner"}})
+        p.tick()
+        self.assertEqual({row["bound_fact_id"] for row in p.rows()},{owner,external})
+        decisions = {case["source_fact_id"]:(case["decision"],case["reason"]) for case in p.cases()}
+        for fid in (agent,failure,unsure):
+            self.assertEqual(decisions[fid],("rejected","not_owner_responsibility"))
+        p.tick()
+        self.assertEqual(len(p.rows()),2)
+
+    def test_reassignment_to_agent_holds_existing_enrollment(self):
+        p = self.profile
+        p.enable()
+        env={"category":"task","status":"scheduled","episode_key":"shared-job",
+             "responsibility":"owner","check_at":"2026-12-11T08:05:00+00:00"}
+        first=p.add("shared_job", {"followup_v1":env})
+        p.tick()
+        [row]=p.rows()
+        p.advance(1)
+        second=p.update(first,"shared_job",{"followup_v1":{**env,"responsibility":"agent"}})
+        p.tick()
+        [held]=p.rows()
+        self.assertEqual(held["id"],row["id"])
+        self.assertEqual(held["bound_fact_id"],second)
+        self.assertEqual(held["status"],"needs_recheck")
+        self.assertEqual(p.cases()[0]["reason"],"not_owner_responsibility")
+        p.advance(5)
+        with p.open() as (_,_,_,runner):
+            self.assertFalse(runner.verifier.verify(held["id"],ctx=p.owner,now=p.now,require_lease=False).ok)
+            self.assertEqual(runner.transport.calls,[])
+
+    def test_pre_send_blocks_manually_bound_agent_owned_fact(self):
+        p = self.profile
+        fact = p.add("agent_manual", {"followup_v1":{
+            "category":"task","status":"pending","episode_key":"agent-manual","responsibility":"agent"
+        }})
+        with p.open(interactive=True) as (_,store,_,runner):
+            result=run_tool("create",{"fact_id":fact,"title":"Synthetic check","trigger_kind":"scheduled_recheck",
+                            "next_eval_at":"2026-12-11T08:00:00+00:00"},p.config,p.owner,store,runner)
+            self.assertEqual(result["status"],"created",result)
+            check=runner.verifier.verify(result["id"],ctx=p.owner,now=p.now,require_lease=False)
+            self.assertFalse(check.ok)
+            self.assertEqual(check.reason,"not_owner_responsibility")
+            self.assertEqual(runner.transport.calls,[])
+
     def test_date_only_pending_fact_persists_configured_recheck_without_deadline(self):
         p = self.profile
         p.config = Companion.load(p.home, {**SETTINGS, "automatic_event_recheck_cutoff": "19:30"}.get)
@@ -1467,7 +1524,7 @@ class M5CandidateTests(unittest.TestCase):
         curator1 = AstakosCurator(p.memory, llm_fn=lambda *_: json.dumps({"ops": [{
             "action": "ADD", "content": "Waiting for reply on event 2026-12-13.",
             "slot_key": "beta6_reply", "entity": "beta6_event", "attribute": "status",
-            "structured_value": {"followup_v1": {"category": "reply", "status": "pending", "start_at": "2026-12-13"}},
+            "structured_value": {"followup_v1": {"category": "reply", "status": "pending", "start_at": "2026-12-13", "responsibility": "owner"}},
         }]}))
         r1 = curator1.curate_turn("Event is on 2026-12-13", "Noted.", ctx=p.memory_scope, now=p.now)
         fid1 = r1["results"][0]["id"]

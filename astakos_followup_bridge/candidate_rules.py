@@ -122,6 +122,14 @@ def source_veto(value):
     ))
 
 
+def owner_checkin_allowed(structured):
+    """Legacy envelopes omit responsibility; explicit non-owner values fail closed."""
+    if not isinstance(structured, dict):
+        return True
+    env = structured.get("followup_v1")
+    return not isinstance(env, dict) or "responsibility" not in env or env["responsibility"] == "owner"
+
+
 def project_structure(raw):
     """Discard unrelated private structured fields before candidate classification."""
     keys = {"category", "kind", "type", "status", "state", "assertion", "modality",
@@ -129,8 +137,12 @@ def project_structure(raw):
     keys |= {path for path, _, _ in SCHEDULE_FIELDS if "." not in path}
 
     def fields(mapping):
-        return {key: value for key, value in mapping.items() if key in keys
-                and (type(value) is bool or isinstance(value, str) and len(value) <= 128)}
+        result = {key: value for key, value in mapping.items() if key in keys
+                  and (type(value) is bool or isinstance(value, str) and len(value) <= 128)}
+        if "responsibility" in mapping:
+            value = mapping["responsibility"]
+            result["responsibility"] = value if isinstance(value, str) and value in {"owner", "agent", "unknown"} else "unknown"
+        return result
 
     selected = fields(raw)
     for key in (*CATEGORIES, "event", "followup_v1"):
@@ -288,6 +300,8 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
     if status not in PENDING:
         return Decision("proposed" if status else "rejected",
                         "ambiguous_status" if status else "missing_pending_status", category, trigger, episode=episode)
+    if not owner_checkin_allowed(structured):
+        return Decision("rejected", "not_owner_responsibility", category, trigger, episode=episode)
     if category == "appointment" and data.get("requires_preparation") is not True:
         return Decision("rejected", "preparation_not_confirmed", category, trigger, episode=episode)
 

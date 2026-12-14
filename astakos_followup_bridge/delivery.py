@@ -38,6 +38,7 @@ from .gate import (
     _parse_aware_utc_dt,
 )
 from .renderer import NotificationRenderer, RenderedNotification, verified_notification_details
+from .candidate_rules import owner_checkin_allowed
 from .secrets import contains_secret, redact_secrets, validate_transport_message_id
 from .structured_rules import evaluate_dependency_rule
 
@@ -690,6 +691,12 @@ class PreSendVerifier:
             or snap_app_ch != fu.get("applicable_channel")
         ):
             return PreSendCheckResult(ok=False, reason="fact_metadata_changed", needs_reconciliation=True, followup=fu)
+
+        # A current, explicitly agent-owned (or uncertain) source cannot
+        # generate an owner-facing check-in, even for an existing enrollment.
+        if not owner_checkin_allowed(snap.get("structured_value")):
+            return PreSendCheckResult(ok=False, reason="not_owner_responsibility",
+                                      needs_reconciliation=True, followup=fu)
 
         # Live temporal checks on Astakos fact + follow-up deadline
         vf_dt = _parse_utc_dt(snap.get("valid_from"))

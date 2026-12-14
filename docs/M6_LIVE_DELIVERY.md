@@ -34,3 +34,8 @@ Every final transport attempt still requires a fresh review generation, current 
 `show_notification_questions: true` requires `show_notification_details: true` and a fresh linked-owner live grant. The default is off. When permitted, Bridge uses the validated `notification_question` from the currently verified bound fact; older title-only facts use a short conversational check-in. Generic rendering remains the bounded fallback. The `Astakos ·` prefix remains for receipt-based contextual reply correlation. Explicit event times still come only from verified structured anchors.
 
 The question is display-only: it does not change lifecycle, eligibility, scheduling, recipient, review-provider payload, or send limits. It adds no model call. Invalid or missing questions fall back safely. Rich details may reveal private information on a device; enable only with informed consent. After enabling, use `/bridge live continuous` (or the approved pilot command) from the linked Telegram DM, then verify `/bridge live status`.
+
+
+## Responsibility boundary
+
+For versioned follow-up envelopes, explicit `responsibility: owner` permits normal owner-facing classification, subject to all existing checks. Explicit `agent`, `unknown` or malformed values do not qualify; the pre-send verifier also denies delivery for a currently bound non-owner source. A tracked item reassigned to the agent is held by the existing revision-safe reconciliation path, not marked completed without evidence. Legacy envelopes lacking the field remain compatible; old records are not automatically relabelled. Independent owner-facing tasks and external replies still use Bridge. The host scheduler owns execution and reporting for agent jobs; Bridge does not infer a job outcome from its success flag.
