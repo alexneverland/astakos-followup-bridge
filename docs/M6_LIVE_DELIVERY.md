@@ -47,9 +47,8 @@ For multiple items, the rendered notification includes numbered markers
 (#1, #2, ...). Each successful receipt records its exact rendered position
 and batch size in the existing immutable SENT event. No schema migration or
 additional private prose is needed. A partial, truncated or legacy unordered
-batch cannot establish contextual write authority in Memory. A reply must
-explicitly select one member at the start of the reply, e.g.
-"#2: remind me tomorrow"; a bare answer or a marker mentioned in free prose
-is not enough. The default batch header displays this syntax. Memory may
-also accept a uniquely displayed subject header followed by a colon.
+batch cannot establish contextual write authority in Memory. Memory's optional numeric selection syntax remains available, but newer
+Memory builds can also interpret natural replies using independently agreeing
+semantic decisions on the exact ordered receipt. No new Bridge AI calls are
+needed. The old unordered/partial receipt fail-closed boundary still applies.
 Single-item notifications are unchanged.

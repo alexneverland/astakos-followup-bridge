@@ -1240,7 +1240,7 @@ class M5CandidateTests(unittest.TestCase):
             message = runner.transport.calls[0]["message"]
             lines = message.splitlines()
             self.assertEqual(len(lines), 3)
-            self.assertIn("#1:", lines[0])
+            self.assertNotIn("#1:", lines[0])
             self.assertTrue(lines[1].startswith("\u2022 #1 "))
             self.assertTrue(lines[2].startswith("\u2022 #2 "))
             events = [json.loads(row[0]) for row in store._conn.execute(
@@ -1269,6 +1269,45 @@ class M5CandidateTests(unittest.TestCase):
                 self.assertEqual(reference.bindings, tuple((x["bound_fact_id"], x["bound_revision"]) for x in events))
                 self.assertEqual(reminder_context.select_batch_member(reference, "#2: done", {}),
                                  events[1]["bound_fact_id"])
+
+        # End-to-end paired-checkout path: real sent receipt, two synthetic
+        # semantic decisions, Memory revision, Bridge candidate rearm.
+        # Older pinned Memory versions remain supported by offline CI.
+        from astakos_memory import curator as memory_curator
+        if not hasattr(memory_curator.AstakosCurator, "_curate_verified_batch"):
+            return
+        from dataclasses import replace
+        p.advance(1)
+        mctx = replace(p.memory_scope, gateway_session_key=KEY)
+        subject = p.memory._active_fact_by_id(events[1]["bound_fact_id"], mctx)["structured_value"]["followup_v1"]["notification_title"]
+        user = f"Remind me about {subject} in two hours."
+        due = (p.now + timedelta(hours=2)).isoformat()
+        sent_stamp = (p.now - timedelta(minutes=1)).timestamp()
+        reference = reminder_context.resolve_reminder_reference(
+            p.home, mctx, actor="555000111", messages=[
+                {"role": "assistant", "content": message, "timestamp": sent_stamp},
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": "Understood."}],
+            user=user, assistant="Understood.", now=p.now)
+        self.assertFalse(reference.unresolved)
+        calls = []
+        def model(system, prompt):
+            calls.append((system, prompt))
+            return json.dumps({"decisions": [{"member": 2, "action": "reschedule",
+                "check_at": due, "target_evidence": subject, "action_evidence": "Remind me",
+                "time_evidence": "in two hours"}]})
+        outcome = memory_curator.AstakosCurator(p.memory, llm_fn=model).curate_turn(
+            user, "Understood.", ctx=mctx, now=p.now, reminder_reference=reference)
+        self.assertEqual(outcome["ops_applied"], 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], calls[1][1])
+        new_id = outcome["results"][0]["id"]
+        p.tick()
+        by_fact = {row["bound_fact_id"]: row for row in p.rows()}
+        self.assertEqual((by_fact[new_id]["max_sends"], by_fact[new_id]["sends_count"]), (2, 1))
+        self.assertEqual(by_fact[new_id]["next_eval_at_utc"], due)
+        self.assertEqual((by_fact[events[0]["bound_fact_id"]]["max_sends"],
+                          by_fact[events[0]["bound_fact_id"]]["sends_count"]), (1, 1))
 
     def test_explicit_recheck_cannot_rearm_mismatched_receipt(self):
         p = self.profile
