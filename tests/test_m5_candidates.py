@@ -1042,6 +1042,52 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual((current["max_sends"], current["sends_count"]), (2, 2))
             self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 2)
 
+    def test_zero_cooldown_explicit_recheck_delivers_once_within_ten_minutes(self):
+        p = self.profile
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True,
+                                           "continuous_delivery_enabled": True,
+                                           "cooldown_minutes": 0,
+                                           "quiet_start_hour": 0}.get)
+        p.enable()
+        env = {"category": "task", "status": "scheduled", "episode_key": "synthetic-repeat",
+               "responsibility": "owner", "check_at": (p.now + timedelta(minutes=5)).isoformat()}
+        first = p.add("scheduled_repeat", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        with p.open(interactive=True) as (_, store, _, _):
+            self.assertEqual(p.config.set_live(store, p.owner, enabled=True, continuous=True),
+                             {"status": "live", "continuous": True})
+        [row] = p.rows()
+        fid = row["id"]
+        with p.open() as (worker, store, rec, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, rec, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(1)
+        check_at = p.now + timedelta(minutes=10)
+        second = p.update(first, "scheduled_repeat", {"followup_v1": {**env, "check_at": check_at.isoformat()}})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual((row["id"], row["bound_fact_id"], row["max_sends"], row["sends_count"]),
+                         (fid, second, 2, 1))
+        p.advance(9)
+        with p.open() as (worker, store, rec, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, rec, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertFalse(queue.shadow(p.now).would_send_followup_ids)
+        p.advance(1)
+        with p.open() as (worker, store, rec, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, rec, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            signal = queue.wake()
+            self.assertEqual(queue.review(signal, lambda _: canonical({fid: {"action": "send"}})), "sent")
+            self.assertEqual(len(runner.transport.calls), 1)
+            self.assertEqual(queue.review(signal, Mock(side_effect=AssertionError)), "idle")
+            current = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((current["sends_count"], current["max_sends"]), (2, 2))
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 2)
+            self.assertFalse(queue.shadow(p.now).would_send_followup_ids)
+
     def test_delayed_first_tick_honors_recheck_future_at_recording(self):
         p = self.profile
         p.enable()

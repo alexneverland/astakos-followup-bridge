@@ -358,6 +358,46 @@ class M4CompanionTests(unittest.TestCase):
             self.advance(90)
             self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
 
+    def test_zero_cooldown_and_midnight_quiet_hours_require_fresh_live_consent(self):
+        self.enable_live()
+        with self.config.open() as (store, _, _):
+            self.assertTrue(self.config.live_grant(store))
+        settings = {**SETTINGS, "live_delivery_enabled": True,
+                    "continuous_delivery_enabled": True,
+                    "quiet_start_hour": 0, "quiet_end_hour": 8, "cooldown_minutes": 0}
+        self.config = Companion.load(self.home, settings.get)
+        self.assertEqual(self.config.gate_policy.cooldown_minutes, 0)
+        for invalid in (-1, True, "0", None):
+            with self.assertRaises(SetupNeeded):
+                Companion.load(self.home, {**settings, "cooldown_minutes": invalid}.get)
+        self.now = self.now.replace(hour=21, minute=50)
+        _, first = self.create("first_zero_cd")
+        with self.config.open() as (store, _, _):
+            self.assertFalse(self.config.live_grant(store))
+            self.assertEqual(self.config.set_live(store, self.owner, enabled=True,
+                                                 continuous=True),
+                             {"status": "live", "continuous": True})
+        with self.queue() as queue:
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({first: {"action": "send"}})), "sent")
+            self.assertEqual(len(queue.runner.transport.calls), 1)
+        self.advance(5)
+        _, second = self.create("second_zero_cd")
+        with self.queue() as queue:
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({second: {"action": "send"}})), "sent")
+            self.assertEqual(len(queue.runner.transport.calls), 1)
+            self.assertEqual(queue.store.get_followup(first, ctx=self.owner)["sends_count"], 1)
+            self.assertEqual(queue.store.get_followup(second, ctx=self.owner)["sends_count"], 1)
+        self.advance(5)
+        _, third = self.create("third_zero_cd")
+        with self.queue() as queue:
+            self.assertEqual(queue.wake(), "held night")
+            self.assertEqual(queue.runner.transport.calls, [])
+            self.advance(8 * 60)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({third: {"action": "send"}})), "sent")
+            self.assertEqual(len(queue.runner.transport.calls), 1)
+            for fid in (first, second, third):
+                self.assertEqual(len(queue.store.get_delivery_attempts(fid, ctx=self.owner)), 1)
+
     def test_live_followup_change_after_consumption_fences_lease(self):
         _, fid = self.create()
         self.enable_live()

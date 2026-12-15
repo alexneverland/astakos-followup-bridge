@@ -79,6 +79,7 @@ class Companion:
                 timezone=read_setting("timezone", "Europe/Athens"),
                 quiet_start_hour=read_setting("quiet_start_hour", 23),
                 quiet_end_hour=read_setting("quiet_end_hour", 8),
+                cooldown_minutes=read_setting("cooldown_minutes", 90),
                 respect_autonomous_cooldown=False,
             )
         except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
