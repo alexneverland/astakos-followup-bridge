@@ -48,7 +48,7 @@ jobs:
     env:
       # Immutable 40-hex Memory commit SHA. Before pushing/merging Bridge,
       # update this to the final committed Memory SHA containing the paired batch changes.
-      PAIRED_MEMORY_SHA: 3b47d81d281a595d736048c2d9c3b55d23918aed
+      PAIRED_MEMORY_SHA: 833708c7f5a0dde460e6c54a30403629c8c76303
     strategy:
       fail-fast: false
       matrix:

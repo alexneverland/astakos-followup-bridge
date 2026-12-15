@@ -329,10 +329,14 @@ class NotificationRenderer:
                 label = _format_item_label(item, max_len=min(140, label_budget))
                 question = natural_question(item, label)
                 formatted_labels.append(question or label)
-                bullet = ("\u2022 " + question) if question else raw_tpl.format(label=label).strip()
-                if not bullet.startswith("\u2022 "):
+                bullet = question if question else raw_tpl.format(label=label).strip()
+                # Canonical wire marker is independent of the custom display template.
+                # Strip only a conventional leading bullet; preserve the remaining prose.
+                if not question:
+                    bullet = re.sub(r"^[\u2022*\-]\s+", "", bullet, count=1)
+                if not bullet or len(bullet.splitlines()) != 1:
                     raise ValueError("invalid_batch_bullet")
-                lines.append(f"\u2022 #{position} " + bullet[2:])
+                lines.append(f"\u2022 #{position} " + bullet)
             text = "\n".join(lines)
 
         text = self.prefix + text
