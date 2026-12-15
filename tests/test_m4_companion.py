@@ -871,6 +871,12 @@ class M4CompanionTests(unittest.TestCase):
             mutation.assert_not_called()
             plugins.import_provider_module.side_effect = None
             provider.ordinary_write_allowed.return_value = True
+            provider.current_schedule_commit = Mock(return_value=False)
+            args = {"fact_id": "synthetic", "expected_revision": 1}
+            self.assertEqual(json.loads(tools["bridge_confirm_schedule"](args))["reason"],
+                             "same_turn_schedule_commit_required")
+            provider.current_schedule_commit.return_value = True
+            self.assertEqual(json.loads(tools["bridge_confirm_schedule"](args))["status"], "executed")
             self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["status"], "executed")
             provider.ordinary_write_allowed.return_value = False
             command = ctx.register_command.call_args.args[1]

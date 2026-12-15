@@ -261,6 +261,44 @@ class M5CandidateTests(unittest.TestCase):
         self.profile = SyntheticProfile(root.name)
         self.addCleanup(self.profile.memory.close)
 
+    def test_confirm_explicit_schedule_reuses_candidate_tick_without_dispatch(self):
+        p = self.profile
+        p.enable()
+        check_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        env = {"category": "task", "status": "scheduled", "episode_key": "explicit-synthetic",
+               "responsibility": "owner", "check_at": check_at}
+        fid = p.add("synthetic_window_check", {"followup_v1": env})
+        args = {"fact_id": fid, "expected_revision": 1}
+        validate_args("confirm_schedule", args)
+        with p.open(interactive=True) as (_, store, _, runner):
+            result = run_tool("confirm_schedule", args, p.config, p.owner, store, runner)
+            self.assertEqual(result["status"], "enrolled", result)
+            self.assertEqual(result["fact_id"], fid)
+            self.assertFalse(result["live_delivery_authorized"])
+            self.assertEqual(runner.transport.calls, [])
+            self.assertEqual(run_tool("confirm_schedule", args, p.config, p.owner, store, runner), result)
+            self.assertEqual(run_tool("confirm_schedule", {**args, "expected_revision": 2},
+                             p.config, p.owner, store, runner)["status"], "rejected")
+        self.assertEqual(len(p.rows()), 1)
+        p.tick()
+        self.assertEqual(len(p.rows()), 1)
+
+    def test_confirm_explicit_schedule_never_bypasses_enrollment_consent(self):
+        p = self.profile
+        p.enable("detect")
+        check_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        fid = p.add("synthetic_window_check", {"followup_v1": {
+            "category": "task", "status": "scheduled", "episode_key": "explicit-synthetic",
+            "responsibility": "owner", "check_at": check_at}})
+        args = {"fact_id": fid, "expected_revision": 1}
+        with p.open(interactive=True) as (_, store, _, runner):
+            result = run_tool("confirm_schedule", args, p.config, p.owner, store, runner)
+            self.assertEqual(result["reason"], "automatic_enrollment_not_authorized")
+            self.assertEqual(runner.transport.calls, [])
+        self.assertEqual(p.rows(), [])
+        with self.assertRaises(ValueError):
+            validate_args("confirm_schedule", {**args, "expected_revision": True})
+
     def test_responsibility_prevents_duplicate_agent_work_and_preserves_owner_tasks(self):
         p = self.profile
         p.enable()
