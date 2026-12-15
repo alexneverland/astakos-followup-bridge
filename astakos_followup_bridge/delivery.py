@@ -1033,6 +1033,7 @@ class DeliveryRunner:
         summary: str,
         now_dt: datetime,
         batch_position: Optional[Tuple[int, int]] = None,
+        message_sha256: Optional[str] = None,
     ) -> Tuple[str, Optional[int], str]:
         """Try finalizing attempt; if fenced/expired/terminal, require verified recorded evidence."""
         clean_err = redact_secrets(parsed.error_code) if parsed.error_code else None
@@ -1048,6 +1049,7 @@ class DeliveryRunner:
             summary=summary,
             now=now_dt,
             batch_position=batch_position,
+            message_sha256=message_sha256,
         )
         if fin.get("status") == "finalized":
             return "finalized", None, str(fin.get("followup_status") or "")
@@ -1555,6 +1557,7 @@ class DeliveryRunner:
             target=target,
             summary=rendered.summary,
             now_dt=post_now,
+            message_sha256=rendered.message_sha256 or None,
         )
         if kind == "finalized":
             if parsed.outcome == "sent":
@@ -1972,6 +1975,7 @@ class DeliveryRunner:
                 summary=rendered.summary,
                 now_dt=post_now,
                 batch_position=(position, len(rendered.followup_ids)),
+                message_sha256=rendered.message_sha256 or None,
             )
             if kind == "late":
                 any_late = True

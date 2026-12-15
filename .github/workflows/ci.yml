@@ -43,3 +43,44 @@ jobs:
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
       - name: Verify source distribution entrypoint parity
         run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py'))"
+
+  paired-memory-tests:
+    env:
+      # Immutable 40-hex Memory commit SHA. Before pushing/merging Bridge,
+      # update this to the final committed Memory SHA containing the paired batch changes.
+      PAIRED_MEMORY_SHA: 3b47d81d281a595d736048c2d9c3b55d23918aed
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout Bridge
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Checkout pinned paired Memory
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: alexneverland/astakos-memory
+          ref: ${{ env.PAIRED_MEMORY_SHA }}
+          path: memory-fixture
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Verify immutable paired Memory SHA
+        run: python -c "import os, re, subprocess; sha=os.environ['PAIRED_MEMORY_SHA']; assert re.fullmatch(r'[0-9a-f]{40}', sha), f'Expected immutable 40-hex SHA, got {sha!r}'; head=subprocess.check_output(['git', '-C', 'memory-fixture', 'rev-parse', 'HEAD'], text=True).strip(); assert head == sha, f'Checked-out HEAD {head} != {sha}'"
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]" -e "./memory-fixture" tzdata
+      - name: Run paired cross-repository tests
+        env:
+          ASTAKOS_MEMORY_REPO: ${{ github.workspace }}/memory-fixture
+          ASTAKOS_REQUIRE_PAIRED_MEMORY: "1"
+          HERMES_HOME: ${{ runner.temp }}/hermes-test-home
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v
+      - name: Verify source distribution entrypoint parity
+        run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py'))"

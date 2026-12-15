@@ -5,6 +5,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
 import re
+from typing import Mapping
 import unicodedata
 
 from .secrets import contains_secret
@@ -104,10 +105,28 @@ def _owner_check_signature(fact):
         return None
     checks = [envelope[k] for k in ("check_at", "recheck_at") if k in envelope]
     check_at = _instant(checks[0]) if len(checks) == 1 else None
-    category, episode = envelope.get("category"), envelope.get("episode_key")
+    category = _category(envelope.get("category") or envelope.get("kind") or envelope.get("type"))
+    episode = envelope.get("episode_key")
     if check_at is None or not isinstance(episode, str) or not SAFE_ID.fullmatch(episode) or not category:
         return None
     return category, episode, check_at
+
+
+def is_owner_scheduled_recheck(fact):
+    """True when an authorized fact carries an unvetoed owner-scheduled check_at/recheck_at."""
+    if not isinstance(fact, Mapping) or fact.get("verification_state") != "user_confirmed":
+        return False
+    content = fact.get("content")
+    if not isinstance(content, str) or source_veto(content):
+        return False
+    raw_sv = fact.get("structured_value")
+    if not isinstance(raw_sv, Mapping):
+        return False
+    projected = {
+        "structured": project_structure(raw_sv),
+        "markers": list(fact.get("state_markers") or ()),
+    }
+    return _owner_check_signature(projected) is not None
 
 
 def confirmed_recheck_anchor(fact, bound, now, read_parent):
@@ -149,7 +168,8 @@ def confirmed_recheck_anchor(fact, bound, now, read_parent):
             old = parent_data
             if (int(parent["revision"]) != int(bound["last_sent_revision"])
                     or not isinstance(old, dict)
-                    or old.get("category") != category or old.get("episode_key") != episode):
+                    or _category(old.get("category") or old.get("kind") or old.get("type")) != category
+                    or old.get("episode_key") != episode):
                 return None
             prior = [_instant(old[k]) for k in ("check_at", "recheck_at") if k in old]
             recorded_at = _instant(origin.get("created_at"))

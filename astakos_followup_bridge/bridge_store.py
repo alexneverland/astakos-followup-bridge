@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -1763,6 +1764,7 @@ class BridgeStore:
         now: Optional[datetime] = None,
         extend_send_budget: bool = False,
         _rearm_scope: Optional[CandidateReadScope] = None,
+        _rearm_recipient: Optional[str] = None,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Atomically rebind an open follow-up to a verified replacement Astakos fact with CAS protection."""
@@ -1777,6 +1779,14 @@ class BridgeStore:
             or _rearm_scope.ctx.profile_id != ctx.profile_id
             or _rearm_scope.ctx.owner_user_id != ctx.owner_user_id
             or _rearm_scope.ctx.verified_channel != ctx.verified_channel
+            or not isinstance(_rearm_recipient, str)
+            or not _rearm_recipient
+            or _rearm_recipient != _rearm_recipient.strip()
+            or contains_secret(_rearm_recipient)
+            or not _rearm_scope.verified_recipient
+            or _rearm_recipient != _rearm_scope.verified_recipient
+            or not _rearm_recipient.startswith(f"{ctx.verified_channel}:")
+            or len(_rearm_recipient) <= len(f"{ctx.verified_channel}:")
         )):
             return {"status": "rejected", "reason": "invalid_send_budget_extension"}
         clean_new_id = str(new_fact_id or "").strip() if isinstance(new_fact_id, str) else ""
@@ -1917,6 +1927,33 @@ class BridgeStore:
             eff_status = new_status if new_status is not None else old_status
             if extend_send_budget:
                 from .candidate_rules import confirmed_recheck_anchor
+
+                if not fu["last_sent_msg_id"] or not fu["last_sent_at_utc"]:
+                    return {"status": "rejected", "reason": "invalid_send_budget_extension"}
+                if not _rearm_recipient.startswith(f"{fu['delivery_channel']}:"):
+                    return {"status": "rejected", "reason": "invalid_send_budget_extension"}
+                raw_fu_cond = json.loads(fu.get("condition_json") or "{}")
+                fu_cond = raw_fu_cond if isinstance(raw_fu_cond, dict) else {}
+                stored_recip = str(fu_cond.get("recipient") or "").strip()
+                if stored_recip and stored_recip != _rearm_recipient:
+                    return {"status": "rejected", "reason": "invalid_send_budget_extension"}
+                receipt_rows = conn.execute(
+                    """SELECT target_recipient FROM delivery_attempts
+                       WHERE followup_id = ? AND status = 'sent' AND bound_fact_id = ?
+                         AND bound_revision = ? AND message_id = ? AND finished_at_utc = ?
+                         AND target_channel = ? AND target_recipient = ?""",
+                    (
+                        followup_id,
+                        fu["last_sent_fact_id"],
+                        fu["last_sent_revision"],
+                        fu["last_sent_msg_id"],
+                        fu["last_sent_at_utc"],
+                        fu["delivery_channel"],
+                        _rearm_recipient,
+                    ),
+                ).fetchall()
+                if len(receipt_rows) != 1 or str(receipt_rows[0]["target_recipient"] or "") != _rearm_recipient:
+                    return {"status": "rejected", "reason": "invalid_send_budget_extension"}
 
                 # Independently reread the same bounded, owner-granted
                 # structured lineage used by candidate reconciliation.
@@ -2654,6 +2691,7 @@ class BridgeStore:
         record_cooldown: bool = True,
         now: Optional[datetime] = None,
         batch_position: Optional[Tuple[int, int]] = None,
+        message_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Atomically record delivery receipt/outcome with mandatory worker ownership and lease fencing."""
         if batch_position is not None and (
@@ -2662,6 +2700,10 @@ class BridgeStore:
             or not 1 <= batch_position[0] <= batch_position[1] <= 20
         ):
             return {"status": "rejected", "reason": "invalid_batch_position"}
+        if message_sha256 is not None and (
+            not isinstance(message_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", message_sha256) is None
+        ):
+            return {"status": "rejected", "reason": "invalid_message_sha256"}
         if status not in {"sent", "refused", "failed", "uncertain"}:
             return {"status": "rejected", "reason": "invalid_delivery_status"}
         if worker_id is None:
@@ -2826,6 +2868,8 @@ class BridgeStore:
                     "bound_revision": att["bound_revision"],
                     **({"batch_index": batch_position[0], "batch_size": batch_position[1]}
                        if status == "sent" and batch_position is not None else {}),
+                    **({"message_sha256": message_sha256}
+                       if status == "sent" and message_sha256 is not None else {}),
                 },
                 ts_utc=now_iso,
             )

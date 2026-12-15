@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+import hashlib
 import re
 import unicodedata
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
@@ -23,6 +24,7 @@ class RenderedNotification:
     language: str
     followup_ids: Tuple[str, ...]
     summary: str
+    message_sha256: str = ""
 
 
 _TEMPLATES: Dict[str, Dict[str, str]] = {
@@ -346,6 +348,8 @@ class NotificationRenderer:
                 raise ValueError("rendered_item_missing_from_body")
 
         summary = _clean_single_line(text, max_len=240)
+        normalized = " ".join(text.split())
+        message_sha256 = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
         return RenderedNotification(
             text=text,
             line_count=len(non_empty_lines),
@@ -353,6 +357,7 @@ class NotificationRenderer:
             language=lang,
             followup_ids=tuple(fids),
             summary=summary,
+            message_sha256=message_sha256,
         )
 
     def render_bounded(

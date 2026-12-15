@@ -859,9 +859,17 @@ class CandidateReadScope:
     grant: str
     include_unscoped: bool
     fact_ids: frozenset[str] = frozenset()
+    verified_recipient: str = ""
 
     def __post_init__(self):
         if (not self.ctx.profile_id or not self.ctx.owner_user_id
                 or self.ctx.verified_channel != "telegram" or not self.ctx.scheduled_review_only
                 or self.ctx.candidate_grant != self.grant or not self.grant):
             raise PermissionError("invalid_candidate_scope")
+        if self.verified_recipient:
+            prefix = f"{self.ctx.verified_channel}:"
+            if (not isinstance(self.verified_recipient, str)
+                    or self.verified_recipient != self.verified_recipient.strip()
+                    or not self.verified_recipient.startswith(prefix)
+                    or len(self.verified_recipient) <= len(prefix)):
+                raise PermissionError("invalid_candidate_scope")

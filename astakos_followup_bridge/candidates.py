@@ -190,7 +190,10 @@ class CandidateProcessor:
             state = {"epoch": epoch, "level": level, "signature": _signature(self.config)}
             if level:
                 grant = _state_grant(self.config, state)
-                scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
+                scope = CandidateReadScope(
+                self._active_context(grant), grant, self.config.automatic.include_unscoped,
+                verified_recipient=f"{self.config.channel}:{self.config.recipient}",
+            )
                 head, _, _ = self.memory.candidate_changes(scope, 0, limit=1)
                 state.update(cursor=head[0], sequence=head[1], anchor=head[2], sweep="",
                              terminal_lineage_repair=TERMINAL_LINEAGE_REPAIR)
@@ -312,7 +315,10 @@ class CandidateProcessor:
             orig_cursor = int(state["cursor"])
             orig_seq = int(state["sequence"])
             self.config.links()
-            scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
+            scope = CandidateReadScope(
+                self._active_context(grant), grant, self.config.automatic.include_unscoped,
+                verified_recipient=f"{self.config.channel}:{self.config.recipient}",
+            )
             head, anchor, page = self.memory.candidate_changes(scope, orig_cursor, limit=PAGE_SIZE)
             if (head[0] < orig_cursor or head[1] < orig_seq or anchor != state["anchor"]):
                 state["restore_hold"] = True
@@ -576,6 +582,9 @@ class CandidateProcessor:
             return False
         if not decision.episode:
             return False
+        expected_recipient = f"{scope.ctx.verified_channel}:{self.config.recipient}"
+        if not scope.verified_recipient or scope.verified_recipient != expected_recipient:
+            return False
         # The receipt must still be a proven successful delivery, not a
         # claim/uncertain attempt or a stale receipt from another recipient.
         receipt = conn.execute(
@@ -585,7 +594,7 @@ class CandidateProcessor:
                  AND target_channel=? AND target_recipient=?""",
             (bound["id"], bound["last_sent_fact_id"], bound["last_sent_revision"],
              bound["last_sent_msg_id"], bound["last_sent_at_utc"], scope.ctx.verified_channel,
-             f"{scope.ctx.verified_channel}:{self.config.recipient}"),
+             expected_recipient),
         ).fetchone()[0]
         if receipt != 1:
             return False
@@ -635,7 +644,9 @@ class CandidateProcessor:
                 and bound["deadline_utc"] == decision.deadline
                 and existing_cond == updated_cond
             )
-            if not unchanged:
+            rearm = self._rearm_requested_check(
+                conn, scope, case, bound, fact, decision, now)
+            if not unchanged or rearm:
                 res = self.store.rebind_followup(
                     bound["id"],
                     fact["id"],
@@ -648,9 +659,9 @@ class CandidateProcessor:
                     deadline_utc=decision.deadline,
                     clear_deadline=(decision.deadline is None),
                     condition=updated_cond,
-                    extend_send_budget=self._rearm_requested_check(
-                        conn, scope, case, bound, fact, decision, now),
+                    extend_send_budget=rearm,
                     _rearm_scope=scope,
+                    _rearm_recipient=scope.verified_recipient,
                     expected_bound_fact_id=bound["bound_fact_id"],
                     expected_bound_revision=int(bound["bound_revision"]),
                     expected_status=bound["status"],

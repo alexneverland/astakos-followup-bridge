@@ -1255,7 +1255,11 @@ class M5CandidateTests(unittest.TestCase):
                 self.assertEqual(tuple(attempt), (x["bound_fact_id"], x["bound_revision"]))
             # Run the new Memory adapter when this paired checkout is available.
             # The pinned older CI Memory dependency has no select_batch_member.
+            require_paired = os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1"
             from astakos_memory import reminder_context
+            if require_paired:
+                self.assertTrue(hasattr(reminder_context, "select_batch_member"))
+                self.assertTrue(hasattr(AstakosStore, "update_followup_lifecycles"))
             if hasattr(reminder_context, "select_batch_member"):
                 from dataclasses import replace
                 mctx = replace(p.memory_scope, gateway_session_key=KEY)
@@ -1270,11 +1274,14 @@ class M5CandidateTests(unittest.TestCase):
                 self.assertEqual(reminder_context.select_batch_member(reference, "#2: done", {}),
                                  events[1]["bound_fact_id"])
 
-        # End-to-end paired-checkout path: real sent receipt, two synthetic
-        # semantic decisions, Memory revision, Bridge candidate rearm.
+        # End-to-end paired-checkout path: real sent receipt, main-agent proposal,
+        # explicit synthetic human approval, Memory revision, Bridge candidate rearm.
         # Older pinned Memory versions remain supported by offline CI.
-        from astakos_memory import curator as memory_curator
-        if not hasattr(memory_curator.AstakosCurator, "_curate_verified_batch"):
+        try:
+            from astakos_memory.batch_confirmation import prepare_proposal, commit_proposal
+        except ImportError:
+            if require_paired:
+                self.fail("Paired Memory confirmation path missing")
             return
         from dataclasses import replace
         p.advance(1)
@@ -1290,17 +1297,17 @@ class M5CandidateTests(unittest.TestCase):
                 {"role": "assistant", "content": "Understood."}],
             user=user, assistant="Understood.", now=p.now)
         self.assertFalse(reference.unresolved)
-        calls = []
-        def model(system, prompt):
-            calls.append((system, prompt))
-            return json.dumps({"decisions": [{"member": 2, "action": "reschedule",
-                "check_at": due, "target_evidence": subject, "action_evidence": "Remind me",
-                "time_evidence": "in two hours"}]})
-        outcome = memory_curator.AstakosCurator(p.memory, llm_fn=model).curate_turn(
-            user, "Understood.", ctx=mctx, now=p.now, reminder_reference=reference)
+        raw = json.dumps({"decisions": [{"member": 2, "action": "reschedule",
+            "check_at": due, "target_evidence": subject, "action_evidence": "Remind me",
+            "time_evidence": "in two hours"}]})
+        proposal = prepare_proposal(p.memory, reference, raw, user, mctx, p.now)
+        self.assertIsNotNone(proposal)
+        self.assertIn(reference.member_texts[1], proposal.question)
+        self.assertNotIn(reference.member_texts[0], proposal.question)
+        # Compilation alone is non-mutating; simulate the trusted host approval.
+        self.assertEqual(p.memory._active_fact_by_id(events[1]["bound_fact_id"], mctx, now=p.now)["revision"], 1)
+        outcome = commit_proposal(p.memory, proposal, mctx, p.now)
         self.assertEqual(outcome["ops_applied"], 1)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][1], calls[1][1])
         new_id = outcome["results"][0]["id"]
         p.tick()
         by_fact = {row["bound_fact_id"]: row for row in p.rows()}
@@ -1898,6 +1905,261 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(row["bound_fact_id"], fid2)
         self.assertEqual(row["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
         self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
+
+    def test_reconciler_before_candidate_tick_preserves_send_budget_rearming(self):
+        for initial_env, ep_key, wait_minutes in (
+            ({"category": "delivery", "status": "scheduled", "episode_key": "reconcile-explicit",
+              "responsibility": "owner", "check_at": "2026-12-11T08:03:00+00:00"}, "reconcile-explicit", 5),
+            ({"category": "delivery", "status": "pending", "episode_key": "reconcile-policy",
+              "responsibility": "owner"}, "reconcile-policy", 49 * 60),
+        ):
+            with self.subTest(episode=ep_key):
+                p = self.profile
+                p.enable()
+                first = p.add(f"src_{ep_key}", {"followup_v1": initial_env})
+                p.tick()
+                p.advance(wait_minutes)
+                p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+                with p.open(interactive=True) as (_, store, _, _):
+                    p.config.set_live(store, p.owner, enabled=False)
+                    p.config.set_live(store, p.owner, enabled=True)
+                [row] = [r for r in p.rows() if r["bound_fact_id"] == first]
+                fid = row["id"]
+                with p.open() as (worker, store, reconciler, runner):
+                    queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                        policy_loader=lambda: p.config)
+                    self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+                p.advance(10)
+                due = (p.now + timedelta(hours=2)).isoformat()
+                p.update(first, f"src_{ep_key}", {"followup_v1": {
+                    "category": "delivery", "status": "scheduled", "episode_key": ep_key,
+                    "responsibility": "owner", "check_at": due,
+                }})
+                # Run Reconciler / wake BEFORE CandidateProcessor.tick().
+                with p.open() as (worker, store, reconciler, runner):
+                    queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                        policy_loader=lambda: p.config)
+                    self.assertEqual(queue.wake(), "quiet")
+                p.tick()
+                with p.open() as (_, store, _, _):
+                    updated = store.get_followup(fid, ctx=p.owner)
+                self.assertEqual(updated["status"], "active")
+                self.assertEqual((updated["max_sends"], updated["sends_count"]), (2, 1))
+                self.assertEqual(updated["next_eval_at_utc"], due)
+                # Clean up follow-up & profile state for the next subTest iteration.
+                with p.open() as (_, store, _, _):
+                    store.transition_status(fid, "cancelled", ctx=p.owner, actor="tester", now=p.now)
+
+    def test_category_alias_source_rearms_when_canonicalized(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "meeting", "status": "scheduled", "episode_key": "alias-appt",
+               "responsibility": "owner", "requires_preparation": True,
+               "check_at": "2026-12-11T08:03:00+00:00",
+               "start_at": "2026-12-12T10:00:00+00:00"}
+        first = p.add("alias_appt", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        fid = p.rows()[0]["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(10)
+        due = "2026-12-11T12:00:00+00:00"
+        p.update(first, "alias_appt", {"followup_v1": {
+            "category": "appointment", "status": "scheduled", "episode_key": "alias-appt",
+            "responsibility": "owner", "requires_preparation": True,
+            "check_at": due, "start_at": "2026-12-12T10:00:00+00:00",
+        }})
+        p.tick()
+        row = p.rows()[0]
+        self.assertEqual((row["max_sends"], row["sends_count"]), (2, 1))
+        self.assertEqual(row["next_eval_at_utc"], due)
+
+    def test_store_rebind_rejects_missing_or_mismatched_delivery_attempt_receipt(self):
+        from dataclasses import replace
+        from astakos_followup_bridge.authz_bridge import CandidateReadScope
+
+        p = self.profile
+        p.enable()
+        env = {"category": "delivery", "status": "scheduled", "episode_key": "store-rearm-guard",
+               "responsibility": "owner", "check_at": "2026-12-11T08:03:00+00:00"}
+        first = p.add("store_guard", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        fid = p.rows()[0]["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(10)
+        due = (p.now + timedelta(hours=2)).isoformat()
+        second = p.update(first, "store_guard", {"followup_v1": {**env, "check_at": due}})
+        with p.open() as (worker, store, _, runner):
+            grant = current_grant(p.config, store)
+            fu = store.get_followup(fid, ctx=p.owner)
+            fu_ctx = replace(p.owner, scheduled_review_only=True, candidate_grant=grant,
+                             review_dependency_ids=frozenset({fid}), scheduled_fact_ids=frozenset({second}))
+            scope = CandidateReadScope(fu_ctx, grant, True, verified_recipient="telegram:555000111")
+            empty_scope = CandidateReadScope(fu_ctx, grant, True)
+
+            def attempt_rebind(*, rearm_scope=scope, rearm_recipient="telegram:555000111"):
+                return store._write_tx("test_rearm_receipt_guard", lambda conn: store.rebind_followup(
+                    fid, second, ctx=fu_ctx, actor="m5_policy",
+                    new_status="active", next_eval_at_utc=due,
+                    extend_send_budget=True, _rearm_scope=rearm_scope,
+                    _rearm_recipient=rearm_recipient,
+                    expected_bound_fact_id=fu["bound_fact_id"],
+                    expected_bound_revision=int(fu["bound_revision"]),
+                    expected_status=fu["status"],
+                    expected_state_version=int(fu["state_version"]),
+                    astakos_client=runner.astakos_client,
+                    _candidate_transaction=conn,
+                    now=p.now,
+                ))
+
+            # Omitting/blanking/mismatching _rearm_recipient or empty scope recipient fails even on a valid receipt.
+            for label, r_scope, r_recip in (
+                ("none", scope, None),
+                ("empty", scope, ""),
+                ("prefix_only", scope, "telegram:"),
+                ("empty_scope", empty_scope, "telegram:555000111"),
+                ("wrong_recipient", scope, "telegram:999000222"),
+            ):
+                with self.subTest(case=label):
+                    self.assertEqual(
+                        attempt_rebind(rearm_scope=r_scope, rearm_recipient=r_recip),
+                        {"status": "rejected", "reason": "invalid_send_budget_extension"},
+                    )
+
+            with store._conn:
+                store._conn.execute("UPDATE delivery_attempts SET target_recipient='telegram:999000222' WHERE followup_id=?", (fid,))
+            self.assertEqual(attempt_rebind(), {"status": "rejected", "reason": "invalid_send_budget_extension"})
+
+            # Exact verified recipient match succeeds.
+            with store._conn:
+                store._conn.execute("UPDATE delivery_attempts SET target_recipient='telegram:555000111' WHERE followup_id=?", (fid,))
+            ok = attempt_rebind()
+            self.assertEqual(ok["status"], "rebound", ok)
+            self.assertEqual(store.get_followup(fid, ctx=p.owner)["max_sends"], 2)
+
+    def test_paired_ci_pins_immutable_commit_sha(self):
+        import re
+        ci_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+        text = ci_path.read_text(encoding="utf-8")
+        self.assertIn("PAIRED_MEMORY_SHA:", text)
+        match = re.search(r"PAIRED_MEMORY_SHA:\s*([0-9a-f]{40})\b", text)
+        self.assertIsNotNone(match)
+        self.assertNotIn("ref: fix/contextual-reminder-reschedule", text)
+        self.assertIn("ref: ${{ env.PAIRED_MEMORY_SHA }}", text)
+
+    def test_paired_long_greek_batch_digest_and_dated_repair_lifecycle(self):
+        from dataclasses import replace
+        from astakos_memory import reminder_context
+        require_paired = os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1"
+        try:
+            from astakos_memory.batch_confirmation import prepare_proposal, commit_proposal
+            has_confirmation = True
+        except ImportError:
+            has_confirmation = False
+        has_paired = (
+            hasattr(reminder_context, "select_batch_member")
+            and has_confirmation
+            and hasattr(AstakosStore, "update_followup_lifecycles")
+        )
+        if require_paired:
+            self.assertTrue(has_paired)
+        if not has_paired:
+            return
+
+        p = self.profile
+        p.config = Companion.load(p.home, {
+            **SETTINGS,
+            "language": "el",
+            "live_delivery_enabled": True,
+            "show_notification_details": True,
+            "show_notification_questions": True,
+        }.get)
+        p.enable()
+        f1 = p.add("r1", {"followup_v1": {
+            "category": "delivery", "status": "scheduled", "episode_key": "gr-order",
+            "responsibility": "owner", "check_at": "2026-12-15T08:03:00+00:00",
+            "notification_title": "Παραγγελία ανταλλακτικών εξοπλισμού γραφείου",
+        }})
+        # Dated repair prose that previously triggered past valid_until on completion.
+        f2 = p.memory.add_fact(
+            "The equipment is offline since 2026-12-10.",
+            ctx=p.memory_scope, visibility="user_private", verification_state="user_confirmed",
+            memory_type="fact",
+            structured_value={"followup_v1": {
+                "category": "repair", "status": "scheduled", "episode_key": "dated-repair",
+                "responsibility": "owner", "check_at": "2026-12-15T08:04:00+00:00",
+                "notification_title": "Βλάβη εξοπλισμού εργαστηρίου",
+            }},
+            now=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc),
+        )["id"]
+        f3 = p.add("r3", {"followup_v1": {
+            "category": "confirmation", "status": "scheduled", "episode_key": "gr-confirm",
+            "responsibility": "owner", "check_at": "2026-12-15T08:05:00+00:00",
+            "notification_title": "Επιβεβαίωση προγραμματισμένου ραντεβού τεχνικού",
+        }})
+        p.tick()
+        p.now = datetime(2026, 12, 15, 9, 59, tzinfo=timezone.utc)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda payload: canonical({
+                row["id"]: {"action": "send"} for row in json.loads(payload)["followups"]})), "sent")
+            message = runner.transport.calls[0]["message"]
+            sent_stamp = p.now.timestamp()
+            self.assertGreater(len(message), 240)
+            events = [json.loads(row[0]) for row in store._conn.execute(
+                "SELECT detail_json FROM followup_events WHERE event_type='SENT' ORDER BY id")]
+            self.assertEqual(len(events), 3)
+            self.assertEqual(len({x["message_sha256"] for x in events}), 1)
+
+        # Reply 1 minute later on 2026-12-15 (5 days after the dated repair).
+        p.advance(1)
+        mctx = replace(p.memory_scope, gateway_session_key=KEY)
+        user = "Η βλάβη εξοπλισμού εργαστηρίου διορθώθηκε και θύμισέ μου για την παραγγελία ανταλλακτικών σε 2 ώρες."
+        due = (p.now + timedelta(hours=2)).isoformat()
+        ref = reminder_context.resolve_reminder_reference(
+            p.home, mctx, actor="555000111", messages=[
+                {"role": "assistant", "content": message, "timestamp": sent_stamp},
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": "Έγινε."}],
+            user=user, assistant="Έγινε.", now=p.now,
+        )
+        self.assertFalse(ref.unresolved)
+        self.assertEqual(ref.bindings, ((f1, 1), (f2, 1), (f3, 1)))
+        raw = json.dumps({"decisions": [
+                {"member": 2, "action": "complete", "check_at": None,
+                 "target_evidence": "βλάβη εξοπλισμού εργαστηρίου", "action_evidence": "διορθώθηκε", "time_evidence": None},
+                {"member": 1, "action": "reschedule", "check_at": due,
+                 "target_evidence": "παραγγελία ανταλλακτικών", "action_evidence": "θύμισέ μου", "time_evidence": "σε 2 ώρες"},
+            ]}, ensure_ascii=False)
+        proposal = prepare_proposal(p.memory, ref, raw, user, mctx, p.now)
+        self.assertIsNotNone(proposal)
+        outcome = commit_proposal(p.memory, proposal, mctx, p.now)
+        self.assertEqual(outcome["ops_applied"], 2)
+        p.tick()
+        new_by_old = {r["superseded_ids"][0]: r["id"] for r in outcome["results"]}
+        rows_by_id = {row["bound_fact_id"]: row for row in p.rows()}
+        repaired_row = rows_by_id[new_by_old[f2]]
+        rearmed_row = rows_by_id[new_by_old[f1]]
+        self.assertEqual(repaired_row["status"], "completed")
+        self.assertEqual((rearmed_row["max_sends"], rearmed_row["sends_count"]), (2, 1))
+        self.assertEqual(rearmed_row["next_eval_at_utc"], due)
+        self.assertEqual((rows_by_id[f3]["max_sends"], rows_by_id[f3]["sends_count"]), (1, 1))
 
 
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires actual Hermes")

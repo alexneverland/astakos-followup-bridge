@@ -44,11 +44,15 @@ For versioned follow-up envelopes, explicit `responsibility: owner` permits norm
 ### Contextual batch replies
 
 For multiple items, the rendered notification includes numbered markers
-(#1, #2, ...). Each successful receipt records its exact rendered position
-and batch size in the existing immutable SENT event. No schema migration or
-additional private prose is needed. A partial, truncated or legacy unordered
-batch cannot establish contextual write authority in Memory. Memory's optional numeric selection syntax remains available, but newer
+(#1, #2, ...). Each successful receipt records its exact rendered position,
+batch size, and normalized full-message SHA-256 digest (`message_sha256`) in
+the existing immutable SENT event. No schema migration or additional private
+prose is needed, and messages up to `max_message_chars` remain verifiable even
+when `last_sent_summary` is truncated to 240 characters. A partial, truncated
+or legacy unordered batch cannot establish contextual write authority in
+Memory. Memory's optional numeric selection syntax remains available, but newer
 Memory builds can also interpret natural replies using independently agreeing
 semantic decisions on the exact ordered receipt. No new Bridge AI calls are
 needed. The old unordered/partial receipt fail-closed boundary still applies.
-Single-item notifications are unchanged.
+Single-item notifications are unchanged (and also record `message_sha256` on
+`SENT` events).
