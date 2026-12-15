@@ -57,8 +57,13 @@ An exhausted managed automatic follow-up retains its lifetime send count and
 delivery attempts. A newly confirmed owner-facing scheduled check, with an
 explicit changed offset timestamp on the same reciprocal fact lineage, can add
 one send allowance (within the existing ten-send ceiling). The previous
-successful receipt and exact recipient must be verified, and the new check must
-be in the future. The allowance is added atomically with the candidate rebind;
+successful receipt and exact recipient must be verified. The new check must
+have been in the future at the durable creation time of the confirmed
+revision that introduced it (not necessarily at the first processing tick).
+A bounded reciprocal lineage walk can prove that timestamp even after a
+later text-only revision; the store rechecks the proof before updating.
+A late tick follows the existing eligibility, expiry, gate and delivery
+rules. The allowance is added atomically with the candidate rebind;
 the existing CAS, lease, restore, owner grant, quiet-hour, cooldown and final
 transport fences still apply. Text-only revisions, repeated ticks, policy/ETA
 changes and grant rotation do not add an allowance. Terminal, uncertain or held

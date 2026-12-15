@@ -314,7 +314,7 @@ class NotificationRenderer:
             header = tpl["batch_header"]
             lines = [header]
             per_item_char_budget = max(32, (eff_max_chars - len(self.prefix) - len(header) - len(items) * 2) // len(items))
-            for item in items:
+            for position, item in enumerate(items, start=1):
                 fid = str(item.get("id") or "").strip()
                 if not fid:
                     raise ValueError("missing_followup_id")
@@ -323,11 +323,14 @@ class NotificationRenderer:
                 bkey = f"bullet_{kind}" if f"bullet_{kind}" in tpl else "bullet_scheduled_recheck"
                 raw_tpl = tpl[bkey]
                 overhead = len(raw_tpl.replace("{label}", ""))
-                label_budget = max(20, per_item_char_budget - overhead)
+                label_budget = max(20, per_item_char_budget - overhead - len(f"#{position} "))
                 label = _format_item_label(item, max_len=min(140, label_budget))
                 question = natural_question(item, label)
                 formatted_labels.append(question or label)
-                lines.append(("\u2022 " + question) if question else raw_tpl.format(label=label).strip())
+                bullet = ("\u2022 " + question) if question else raw_tpl.format(label=label).strip()
+                if not bullet.startswith("\u2022 "):
+                    raise ValueError("invalid_batch_bullet")
+                lines.append(f"\u2022 #{position} " + bullet[2:])
             text = "\n".join(lines)
 
         text = self.prefix + text

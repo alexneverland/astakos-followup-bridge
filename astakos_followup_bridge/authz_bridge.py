@@ -740,7 +740,7 @@ class AstakosReadOnlyClient:
             self._ensure_open()
             row = self._conn.execute(
                 f"""
-                SELECT f.id, f.revision, f.status, f.verification_state, f.applicable_channel, f.observed_at, f.valid_from,
+                SELECT f.id, f.revision, f.status, f.verification_state, f.applicable_channel, f.observed_at, f.created_at, f.valid_from,
                        f.valid_until, f.superseded_by, f.superseded_by_ids_json, f.merged_from_json,
                        candidate_source_veto(substr(f.content,1,1201)) AS source_veto,
                        CASE WHEN length(f.structured_value_json) <= 8192 THEN f.structured_value_json END AS sv,

@@ -1040,6 +1040,120 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual((current["max_sends"], current["sends_count"]), (2, 2))
             self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 2)
 
+    def test_delayed_first_tick_honors_recheck_future_at_recording(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "delivery", "status": "scheduled", "episode_key": "late-poll",
+               "responsibility": "owner", "check_at": "2026-12-11T08:03:00+00:00"}
+        first = p.add("late_poll", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        fid = p.rows()[0]["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(96)
+        # Request at 09:41, due 09:43, first tick 09:45.
+        due = p.now + timedelta(minutes=2)
+        second = p.update(first, "late_poll", {"followup_v1": {**env, "check_at": due.isoformat()}})
+        p.advance(4)
+        p.tick()
+        row = p.rows()[0]
+        self.assertEqual(row["bound_fact_id"], second)
+        self.assertEqual((row["max_sends"], row["sends_count"]), (2, 1))
+        self.assertEqual(row["next_eval_at_utc"], p.now.isoformat())
+        p.tick()
+        self.assertEqual(p.rows()[0]["max_sends"], 2)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=False)
+            p.config.set_live(store, p.owner, enabled=True)
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+            current = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((current["max_sends"], current["sends_count"]), (2, 2))
+
+    def test_recheck_origin_time_is_not_restamped_by_text_only_revision(self):
+        from astakos_followup_bridge.candidate_rules import confirmed_recheck_anchor
+        sent = NOW
+        recorded = NOW + timedelta(minutes=1)
+        due = NOW + timedelta(minutes=3)
+        tick = NOW + timedelta(minutes=5)
+        bound = {"last_sent_fact_id": "original", "last_sent_revision": 1,
+                 "last_sent_at_utc": sent.isoformat()}
+        old_env = {"category": "delivery", "status": "pending", "episode_key": "origin-test"}
+        new_env = {**old_env, "status": "scheduled", "responsibility": "owner", "check_at": due.isoformat()}
+        def fact(fid, rev, state, created, env, parents, children):
+            return {"id": fid, "revision": rev, "status": state,
+                    "verification_state": "user_confirmed", "created_at": created.isoformat(),
+                    "structured": {"followup_v1": env}, "parents": parents, "children": children}
+        root = fact("original", 1, "superseded", sent-timedelta(minutes=2), old_env, [], ["request"])
+        origin = fact("request", 2, "superseded", recorded, new_env, ["original"], ["copy"])
+        copy = fact("copy", 3, "active", tick, new_env, ["request"], [])
+        lineage = {"original": root, "request": origin}
+        self.assertEqual(confirmed_recheck_anchor(copy, bound, tick, lineage.get), due)
+        lineage["request"] = {**origin, "created_at": (due+timedelta(seconds=1)).isoformat()}
+        self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+        lineage["request"] = {**origin, "children": ["other"]}
+        self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+
+    def test_rendered_batch_order_is_recorded_with_each_successful_receipt(self):
+        p = self.profile
+        p.enable()
+        p.add("first", {"followup_v1": {"category": "delivery", "status": "scheduled",
+              "episode_key": "test-first", "responsibility": "owner",
+              "check_at": "2026-12-11T08:03:00+00:00", "notification_title": "Alpha order"}})
+        p.add("second", {"followup_v1": {"category": "delivery", "status": "scheduled",
+              "episode_key": "test-second", "responsibility": "owner",
+              "check_at": "2026-12-11T08:04:00+00:00", "notification_title": "Beta order"}})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda payload: canonical({
+                row["id"]: {"action": "send"} for row in json.loads(payload)["followups"]})), "sent")
+            self.assertEqual(len(runner.transport.calls), 1)
+            message = runner.transport.calls[0]["message"]
+            lines = message.splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(lines[1].startswith("\u2022 #1 "))
+            self.assertTrue(lines[2].startswith("\u2022 #2 "))
+            events = [json.loads(row[0]) for row in store._conn.execute(
+                "SELECT detail_json FROM followup_events WHERE event_type='SENT' ORDER BY id")]
+            self.assertEqual([x["batch_index"] for x in events], [1, 2])
+            self.assertEqual([x["batch_size"] for x in events], [2, 2])
+            self.assertEqual(len({x["message_id"] for x in events}), 1)
+            for x in events:
+                attempt = store._conn.execute(
+                    "SELECT bound_fact_id,bound_revision FROM delivery_attempts WHERE attempt_id=?",
+                    (x["attempt_id"],)).fetchone()
+                self.assertEqual(tuple(attempt), (x["bound_fact_id"], x["bound_revision"]))
+            # Run the new Memory adapter when this paired checkout is available.
+            # The pinned older CI Memory dependency has no select_batch_member.
+            from astakos_memory import reminder_context
+            if hasattr(reminder_context, "select_batch_member"):
+                from dataclasses import replace
+                mctx = replace(p.memory_scope, gateway_session_key=KEY)
+                reference = reminder_context.resolve_reminder_reference(
+                    p.home, mctx, actor="555000111", messages=[
+                        {"role": "assistant", "content": message, "timestamp": p.now.timestamp()},
+                        {"role": "user", "content": "#2 done"},
+                        {"role": "assistant", "content": "Understood."}],
+                    user="#2 done", assistant="Understood.", now=p.now)
+                self.assertFalse(reference.unresolved)
+                self.assertEqual(reference.bindings, tuple((x["bound_fact_id"], x["bound_revision"]) for x in events))
+                self.assertEqual(reminder_context.select_batch_member(reference, "#2 done", {}),
+                                 events[1]["bound_fact_id"])
+
     def test_explicit_recheck_cannot_rearm_mismatched_receipt(self):
         p = self.profile
         p.enable()

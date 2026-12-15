@@ -9,7 +9,7 @@ from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_c
 from .bridge_store import OPEN_STATUSES, utc_now
 from .candidate_rules import (
     CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
-    canonical, classify, fingerprint, _instant,
+    canonical, classify, fingerprint, confirmed_recheck_anchor,
 )
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
@@ -574,16 +574,7 @@ class CandidateProcessor:
                 or not decision.binding
                 or decision.binding.get("field_path") not in {"followup_v1.check_at", "followup_v1.recheck_at"}):
             return False
-        envelope = fact["structured"].get("followup_v1")
-        if (not isinstance(envelope, dict) or envelope.get("responsibility") != "owner"
-                or envelope.get("status") != "scheduled" or not decision.episode):
-            return False
-        checks = [envelope[k] for k in ("check_at", "recheck_at") if k in envelope]
-        if len(checks) != 1:
-            return False
-        new_at = _instant(checks[0])
-        sent_at = _instant(bound["last_sent_at_utc"])
-        if new_at is None or sent_at is None or new_at <= max(now, sent_at):
+        if not decision.episode:
             return False
         # The receipt must still be a proven successful delivery, not a
         # claim/uncertain attempt or a stale receipt from another recipient.
@@ -598,33 +589,7 @@ class CandidateProcessor:
         ).fetchone()[0]
         if receipt != 1:
             return False
-        child = fact
-        seen = {fact["id"]}
-        for _ in range(PAGE_SIZE):
-            if len(child["parents"]) != 1:
-                return False
-            parent_id = _tracked_id(child["parents"][0])
-            if not parent_id or parent_id in seen:
-                return False
-            seen.add(parent_id)
-            parent = self._fact(scope, parent_id)
-            if (parent is None or parent["status"] != "superseded"
-                    or parent["children"] != [child["id"]]
-                    or int(parent["revision"]) >= int(child["revision"])
-                    or parent["verification_state"] != "user_confirmed"
-                    or parent.get("source_veto")):
-                return False
-            if parent_id == bound["last_sent_fact_id"]:
-                old = parent["structured"].get("followup_v1")
-                if (int(parent["revision"]) != int(bound["last_sent_revision"])
-                        or not isinstance(old, dict)
-                        or old.get("category") != envelope.get("category")
-                        or old.get("episode_key") != envelope.get("episode_key")):
-                    return False
-                prior = [_instant(old[k]) for k in ("check_at", "recheck_at") if k in old]
-                return len(prior) <= 1 and all(v is not None and v != new_at for v in prior)
-            child = parent
-        return False
+        return confirmed_recheck_anchor(fact, bound, now, lambda fid: self._fact(scope, fid)) is not None
 
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(
@@ -685,6 +650,7 @@ class CandidateProcessor:
                     condition=updated_cond,
                     extend_send_budget=self._rearm_requested_check(
                         conn, scope, case, bound, fact, decision, now),
+                    _rearm_scope=scope,
                     expected_bound_fact_id=bound["bound_fact_id"],
                     expected_bound_revision=int(bound["bound_revision"]),
                     expected_status=bound["status"],

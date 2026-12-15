@@ -90,6 +90,72 @@ def _instant(value):
         return None
 
 
+def _owner_check_signature(fact):
+    envelope = fact.get("structured", {}).get("followup_v1")
+    if (not isinstance(envelope, dict) or envelope.get("responsibility") != "owner"
+            or envelope.get("status") != "scheduled"):
+        return None
+    checks = [envelope[k] for k in ("check_at", "recheck_at") if k in envelope]
+    check_at = _instant(checks[0]) if len(checks) == 1 else None
+    category, episode = envelope.get("category"), envelope.get("episode_key")
+    if check_at is None or not isinstance(episode, str) or not SAFE_ID.fullmatch(episode) or not category:
+        return None
+    return category, episode, check_at
+
+
+def confirmed_recheck_anchor(fact, bound, now, read_parent):
+    """Prove a changed owner check and the durable revision that introduced it.
+
+    Walk only a bounded reciprocal single-parent chain to the last sent source.
+    A later text-only revision may preserve a timely request even after its
+    requested time; it must never manufacture a new request by restamping it.
+    """
+    signature = _owner_check_signature(fact)
+    sent_id = bound["last_sent_fact_id"]
+    sent_at = _instant(bound["last_sent_at_utc"])
+    if (signature is None or sent_at is None or not sent_id or fact.get("status") != "active"
+            or fact.get("verification_state") != "user_confirmed" or fact.get("source_veto")
+            or int(fact["revision"]) <= int(bound["last_sent_revision"] or 0)):
+        return None
+    category, episode, requested_at = signature
+    origin = child = fact
+    same_segment = True
+    seen = {fact["id"]}
+    for _ in range(50):
+        if len(child["parents"]) != 1:
+            return None
+        parent_id = child["parents"][0]
+        if not isinstance(parent_id, str) or not SAFE_ID.fullmatch(parent_id) or parent_id in seen:
+            return None
+        seen.add(parent_id)
+        parent = read_parent(parent_id)
+        if (parent is None or parent["status"] != "superseded"
+                or parent["children"] != [child["id"]]
+                or int(parent["revision"]) >= int(child["revision"])
+                or parent["verification_state"] != "user_confirmed"
+                or parent.get("source_veto")):
+            return None
+        if parent_id == sent_id:
+            old = parent["structured"].get("followup_v1")
+            if (int(parent["revision"]) != int(bound["last_sent_revision"])
+                    or not isinstance(old, dict)
+                    or old.get("category") != category or old.get("episode_key") != episode):
+                return None
+            prior = [_instant(old[k]) for k in ("check_at", "recheck_at") if k in old]
+            recorded_at = _instant(origin.get("created_at"))
+            if (len(prior) > 1 or any(v is None or v == requested_at for v in prior)
+                    or recorded_at is None or not sent_at <= recorded_at <= now
+                    or requested_at <= recorded_at):
+                return None
+            return requested_at
+        if same_segment and _owner_check_signature(parent) == signature:
+            origin = parent
+        else:
+            same_segment = False
+        child = parent
+    return None
+
+
 @dataclass(frozen=True)
 class Decision:
     status: str

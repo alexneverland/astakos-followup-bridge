@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -19,6 +20,7 @@ from .authz_bridge import (
     BRIDGE_VISIBILITIES,
     AstakosReadOnlyClient,
     BridgeAccessContext,
+    CandidateReadScope,
     _norm_channel,
     _norm_fact_channel,
     can_access_followup,
@@ -1760,6 +1762,7 @@ class BridgeStore:
         condition: Optional[Dict[str, Any]] = None,
         now: Optional[datetime] = None,
         extend_send_budget: bool = False,
+        _rearm_scope: Optional[CandidateReadScope] = None,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Atomically rebind an open follow-up to a verified replacement Astakos fact with CAS protection."""
@@ -1768,7 +1771,13 @@ class BridgeStore:
             or actor != "m5_policy" or not ctx.scheduled_review_only
         ):
             raise RuntimeError("invalid_candidate_transaction")
-        if type(extend_send_budget) is not bool or (extend_send_budget and _candidate_transaction is None):
+        if type(extend_send_budget) is not bool or (extend_send_budget and (
+            _candidate_transaction is None or not isinstance(_rearm_scope, CandidateReadScope)
+            or _rearm_scope.grant != ctx.candidate_grant
+            or _rearm_scope.ctx.profile_id != ctx.profile_id
+            or _rearm_scope.ctx.owner_user_id != ctx.owner_user_id
+            or _rearm_scope.ctx.verified_channel != ctx.verified_channel
+        )):
             return {"status": "rejected", "reason": "invalid_send_budget_extension"}
         clean_new_id = str(new_fact_id or "").strip() if isinstance(new_fact_id, str) else ""
         if not clean_new_id or contains_secret(clean_new_id):
@@ -1906,6 +1915,24 @@ class BridgeStore:
                 verified_mids.append((clean_mid, max(1, int(mid_snap.get("revision") or 1))))
 
             eff_status = new_status if new_status is not None else old_status
+            if extend_send_budget:
+                from .candidate_rules import confirmed_recheck_anchor
+
+                # Independently reread the same bounded, owner-granted
+                # structured lineage used by candidate reconciliation.
+                def read_rearm_fact(fid):
+                    return verifier.get_candidate_fact(
+                        replace(_rearm_scope, fact_ids=frozenset({fid})), fid)
+
+                current = read_rearm_fact(auth_id)
+                tick_at = datetime.fromisoformat(now_iso)
+                requested_at = (confirmed_recheck_anchor(current, fu, tick_at, read_rearm_fact)
+                                if current is not None
+                                and current["revision"] == auth_rev
+                                and current["structured_sha256"] == auth_struct_sha else None)
+                if (requested_at is None or norm_next_eval is None
+                        or datetime.fromisoformat(norm_next_eval) != max(tick_at, requested_at)):
+                    return {"status": "rejected", "reason": "invalid_send_budget_extension"}
             if extend_send_budget and (
                 old_status != "active" or eff_status != "active"
                 or target.get("verification_state") != "user_confirmed"
@@ -1914,7 +1941,7 @@ class BridgeStore:
                 or not fu["last_sent_revision"] or auth_rev <= int(fu["last_sent_revision"])
                 or auth_id == fu["last_sent_fact_id"]
                 or norm_next_eval is None
-                or datetime.fromisoformat(norm_next_eval) <= datetime.fromisoformat(now_iso)
+                or datetime.fromisoformat(norm_next_eval) < datetime.fromisoformat(now_iso)
             ):
                 return {"status": "rejected", "reason": "invalid_send_budget_extension"}
             eff_next_eval = norm_next_eval if norm_next_eval is not None else fu["next_eval_at_utc"]
@@ -2626,8 +2653,15 @@ class BridgeStore:
         actor: str = "delivery",
         record_cooldown: bool = True,
         now: Optional[datetime] = None,
+        batch_position: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
         """Atomically record delivery receipt/outcome with mandatory worker ownership and lease fencing."""
+        if batch_position is not None and (
+            not isinstance(batch_position, tuple) or len(batch_position) != 2
+            or any(type(v) is not int for v in batch_position)
+            or not 1 <= batch_position[0] <= batch_position[1] <= 20
+        ):
+            return {"status": "rejected", "reason": "invalid_batch_position"}
         if status not in {"sent", "refused", "failed", "uncertain"}:
             return {"status": "rejected", "reason": "invalid_delivery_status"}
         if worker_id is None:
@@ -2790,6 +2824,8 @@ class BridgeStore:
                     "error_code": clean_err,
                     "bound_fact_id": att["bound_fact_id"],
                     "bound_revision": att["bound_revision"],
+                    **({"batch_index": batch_position[0], "batch_size": batch_position[1]}
+                       if status == "sent" and batch_position is not None else {}),
                 },
                 ts_utc=now_iso,
             )

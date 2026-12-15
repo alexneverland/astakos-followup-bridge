@@ -1032,6 +1032,7 @@ class DeliveryRunner:
         target: str,
         summary: str,
         now_dt: datetime,
+        batch_position: Optional[Tuple[int, int]] = None,
     ) -> Tuple[str, Optional[int], str]:
         """Try finalizing attempt; if fenced/expired/terminal, require verified recorded evidence."""
         clean_err = redact_secrets(parsed.error_code) if parsed.error_code else None
@@ -1046,6 +1047,7 @@ class DeliveryRunner:
             error_code=clean_err,
             summary=summary,
             now=now_dt,
+            batch_position=batch_position,
         )
         if fin.get("status") == "finalized":
             return "finalized", None, str(fin.get("followup_status") or "")
@@ -1958,7 +1960,7 @@ class DeliveryRunner:
         any_late = False
         any_late_failed = False
         last_late_reason = ""
-        for rec in claimed_records:
+        for position, rec in enumerate(claimed_records, start=1):
             kind, ev_id, fin_note = self._finalize_or_record_late(
                 attempt_id=str(rec["attempt_id"]),
                 followup_id=str(rec["followup_id"]),
@@ -1969,6 +1971,7 @@ class DeliveryRunner:
                 target=verified_target,
                 summary=rendered.summary,
                 now_dt=post_now,
+                batch_position=(position, len(rendered.followup_ids)),
             )
             if kind == "late":
                 any_late = True

@@ -39,3 +39,14 @@ The question is display-only: it does not change lifecycle, eligibility, schedul
 ## Responsibility boundary
 
 For versioned follow-up envelopes, explicit `responsibility: owner` permits normal owner-facing classification, subject to all existing checks. Explicit `agent`, `unknown` or malformed values do not qualify; the pre-send verifier also denies delivery for a currently bound non-owner source. A tracked item reassigned to the agent is held by the existing revision-safe reconciliation path, not marked completed without evidence. Legacy envelopes lacking the field remain compatible; old records are not automatically relabelled. Independent owner-facing tasks and external replies still use Bridge. The host scheduler owns execution and reporting for agent jobs; Bridge does not infer a job outcome from its success flag.
+
+
+### Contextual batch replies
+
+For multiple items, the rendered notification includes numbered markers
+(#1, #2, ...). Each successful receipt records its exact rendered position
+and batch size in the existing immutable SENT event. No schema migration or
+additional private prose is needed. A partial, truncated or legacy unordered
+batch cannot establish contextual write authority in Memory. A reply must
+explicitly select one member, e.g. "#2 remind me tomorrow"; a bare answer is
+not enough. Single-item notifications are unchanged.
