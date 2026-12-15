@@ -1759,6 +1759,7 @@ class BridgeStore:
         source_channel: str = "",
         condition: Optional[Dict[str, Any]] = None,
         now: Optional[datetime] = None,
+        extend_send_budget: bool = False,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Atomically rebind an open follow-up to a verified replacement Astakos fact with CAS protection."""
@@ -1767,6 +1768,8 @@ class BridgeStore:
             or actor != "m5_policy" or not ctx.scheduled_review_only
         ):
             raise RuntimeError("invalid_candidate_transaction")
+        if type(extend_send_budget) is not bool or (extend_send_budget and _candidate_transaction is None):
+            return {"status": "rejected", "reason": "invalid_send_budget_extension"}
         clean_new_id = str(new_fact_id or "").strip() if isinstance(new_fact_id, str) else ""
         if not clean_new_id or contains_secret(clean_new_id):
             return {"status": "rejected", "reason": "invalid_fact_id"}
@@ -1903,6 +1906,17 @@ class BridgeStore:
                 verified_mids.append((clean_mid, max(1, int(mid_snap.get("revision") or 1))))
 
             eff_status = new_status if new_status is not None else old_status
+            if extend_send_budget and (
+                old_status != "active" or eff_status != "active"
+                or target.get("verification_state") != "user_confirmed"
+                or int(fu["sends_count"]) != int(fu["max_sends"])
+                or int(fu["max_sends"]) >= 10
+                or not fu["last_sent_revision"] or auth_rev <= int(fu["last_sent_revision"])
+                or auth_id == fu["last_sent_fact_id"]
+                or norm_next_eval is None
+                or datetime.fromisoformat(norm_next_eval) <= datetime.fromisoformat(now_iso)
+            ):
+                return {"status": "rejected", "reason": "invalid_send_budget_extension"}
             eff_next_eval = norm_next_eval if norm_next_eval is not None else fu["next_eval_at_utc"]
             eff_deadline = None if clear_deadline else (norm_deadline if norm_deadline is not None else fu["deadline_utc"])
             eff_close_reason = clean_reason if eff_status in TERMINAL_STATUSES else fu["close_reason"]
@@ -1917,6 +1931,7 @@ class BridgeStore:
                     visibility = ?, applicable_channel = ?, origin_channel = ?,
                     status = ?, close_reason = ?, closed_from_channel = ?,
                     next_eval_at_utc = ?, deadline_utc = ?, condition_json = ?,
+                    max_sends = max_sends + ?,
                     lease_owner = NULL, lease_until_utc = NULL,
                     lease_generation = lease_generation + 1,
                     state_version = state_version + 1,
@@ -1942,6 +1957,7 @@ class BridgeStore:
                     eff_next_eval,
                     eff_deadline,
                     json.dumps(cond_obj, ensure_ascii=False) if cond_obj is not None else fu["condition_json"],
+                    int(extend_send_budget),
                     now_iso,
                     followup_id,
                 ),
@@ -1987,6 +2003,8 @@ class BridgeStore:
             }
             if clean_reason:
                 ev_detail["reason"] = clean_reason
+            if extend_send_budget:
+                ev_detail["explicit_check_rearmed"] = True
             self._append_event(
                 conn,
                 followup_id=followup_id,

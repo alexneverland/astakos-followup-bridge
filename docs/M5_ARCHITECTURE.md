@@ -49,3 +49,17 @@ A v5 runtime refuses v6. Take a consistent offline Bridge backup before the upgr
 Benchmarks replay synthetic permitted outputs through the real Astakos Memory curator parser and store (`v0.2.0-beta.4` baseline and `v0.2.0-beta.5` `followup_v1`). They measure pipeline compatibility for this synthetic corpus, **not** the live curator's recall or generation rate on production turns. Unstructured follow-up prose without `followup_v1` remains a measured gap. The rejection check covers explicit cues and cannot establish the truth of incorrectly structured or unmarked quoted facts. Optional `followup_v1` support is now shipped in **Astakos Memory `v0.2.0-beta.5`** within the existing curator call (no extra LLM call per conversation). Live A/B inference evaluation against real model turns remains to be measured separately during Bridge shadow/pilot testing.
 
 Live rollout starts with a separate approved single-batch Telegram DM pilot. After a successful pilot, standing delivery may be explicitly enabled by the owner using the separate continuous ceiling and consent described in [M6 live delivery](M6_LIVE_DELIVERY.md). Start with one authorized item per dispatch and a finite pilot send budget. Bind the fresh `send` decision to owner, recipient, fact revision, window, review generation and policy epoch. Consume it once with CAS. Use the existing M3 DeliveryRunner reservation, post-claim authorization and receipt verification. Ambiguous delivery remains quarantined for owner review. An explicit kill switch is checked before claim and again at the existing final pre-dispatch barrier. Rollback returns to shadow and preserves the delivery journal. **Hermes Autonomous (`v0.7.2`) continues running in parallel** on its own schedule; temporary cross-system duplicate notifications between Bridge and Autonomous are accepted during comparative evaluation while all internal Bridge delivery safety guarantees remain mandatory.
+
+
+### Explicit recheck after a successful send
+
+An exhausted managed automatic follow-up retains its lifetime send count and
+delivery attempts. A newly confirmed owner-facing scheduled check, with an
+explicit changed offset timestamp on the same reciprocal fact lineage, can add
+one send allowance (within the existing ten-send ceiling). The previous
+successful receipt and exact recipient must be verified, and the new check must
+be in the future. The allowance is added atomically with the candidate rebind;
+the existing CAS, lease, restore, owner grant, quiet-hour, cooldown and final
+transport fences still apply. Text-only revisions, repeated ticks, policy/ETA
+changes and grant rotation do not add an allowance. Terminal, uncertain or held
+items are never automatically reopened.

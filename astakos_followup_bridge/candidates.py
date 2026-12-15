@@ -9,7 +9,7 @@ from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_c
 from .bridge_store import OPEN_STATUSES, utc_now
 from .candidate_rules import (
     CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
-    canonical, classify, fingerprint,
+    canonical, classify, fingerprint, _instant,
 )
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
@@ -559,6 +559,73 @@ class CandidateProcessor:
                         self._handle_tx_result(res, bound, scope)
         self._save_state(conn, case, "stale", "outside_fact_validity", now, clear=True)
 
+    def _rearm_requested_check(self, conn, scope, case, bound, fact, decision, now):
+        """One new send allowance for a fresh, owner-confirmed explicit check.
+
+        A policy recheck, text edit, ETA, grant rotation or repeated tick cannot
+        reopen an exhausted item. Verify the sent source and reciprocal lineage.
+        """
+        if (case is None or bound["status"] != "active"
+                or int(bound["sends_count"]) != int(bound["max_sends"])
+                or int(bound["max_sends"]) >= 10
+                or not bound["last_sent_fact_id"] or not bound["last_sent_revision"]
+                or not bound["last_sent_at_utc"] or not bound["last_sent_msg_id"]
+                or int(fact["revision"]) <= int(bound["last_sent_revision"])
+                or not decision.binding
+                or decision.binding.get("field_path") not in {"followup_v1.check_at", "followup_v1.recheck_at"}):
+            return False
+        envelope = fact["structured"].get("followup_v1")
+        if (not isinstance(envelope, dict) or envelope.get("responsibility") != "owner"
+                or envelope.get("status") != "scheduled" or not decision.episode):
+            return False
+        checks = [envelope[k] for k in ("check_at", "recheck_at") if k in envelope]
+        if len(checks) != 1:
+            return False
+        new_at = _instant(checks[0])
+        sent_at = _instant(bound["last_sent_at_utc"])
+        if new_at is None or sent_at is None or new_at <= max(now, sent_at):
+            return False
+        # The receipt must still be a proven successful delivery, not a
+        # claim/uncertain attempt or a stale receipt from another recipient.
+        receipt = conn.execute(
+            """SELECT COUNT(*) FROM delivery_attempts
+               WHERE followup_id=? AND status='sent' AND bound_fact_id=?
+                 AND bound_revision=? AND message_id=? AND finished_at_utc=?
+                 AND target_channel=? AND target_recipient=?""",
+            (bound["id"], bound["last_sent_fact_id"], bound["last_sent_revision"],
+             bound["last_sent_msg_id"], bound["last_sent_at_utc"], scope.ctx.verified_channel,
+             f"{scope.ctx.verified_channel}:{self.config.recipient}"),
+        ).fetchone()[0]
+        if receipt != 1:
+            return False
+        child = fact
+        seen = {fact["id"]}
+        for _ in range(PAGE_SIZE):
+            if len(child["parents"]) != 1:
+                return False
+            parent_id = _tracked_id(child["parents"][0])
+            if not parent_id or parent_id in seen:
+                return False
+            seen.add(parent_id)
+            parent = self._fact(scope, parent_id)
+            if (parent is None or parent["status"] != "superseded"
+                    or parent["children"] != [child["id"]]
+                    or int(parent["revision"]) >= int(child["revision"])
+                    or parent["verification_state"] != "user_confirmed"
+                    or parent.get("source_veto")):
+                return False
+            if parent_id == bound["last_sent_fact_id"]:
+                old = parent["structured"].get("followup_v1")
+                if (int(parent["revision"]) != int(bound["last_sent_revision"])
+                        or not isinstance(old, dict)
+                        or old.get("category") != envelope.get("category")
+                        or old.get("episode_key") != envelope.get("episode_key")):
+                    return False
+                prior = [_instant(old[k]) for k in ("check_at", "recheck_at") if k in old]
+                return len(prior) <= 1 and all(v is not None and v != new_at for v in prior)
+            child = parent
+        return False
+
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(
             scope.ctx,
@@ -616,6 +683,8 @@ class CandidateProcessor:
                     deadline_utc=decision.deadline,
                     clear_deadline=(decision.deadline is None),
                     condition=updated_cond,
+                    extend_send_budget=self._rearm_requested_check(
+                        conn, scope, case, bound, fact, decision, now),
                     expected_bound_fact_id=bound["bound_fact_id"],
                     expected_bound_revision=int(bound["bound_revision"]),
                     expected_status=bound["status"],

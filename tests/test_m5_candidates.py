@@ -982,6 +982,90 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(queue.shadow(p.now).held_followup_ids[fid], "max_sends_reached:max_sends_reached")
             self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
 
+    def test_explicit_owner_recheck_after_send_rearms_once(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "delivery", "status": "scheduled", "episode_key": "synthetic-shipment",
+               "responsibility": "owner", "check_at": "2026-12-11T08:03:00+00:00"}
+        first = p.add("scheduled_shipment", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            self.assertEqual(p.config.set_live(store, p.owner, enabled=True), {"status": "live"})
+        [row] = p.rows()
+        fid = row["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(10)
+        # A confirmed text-only revision with the same scheduled instant is not a new request.
+        same = p.update(first, "scheduled_shipment", {"followup_v1": env})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual((row["max_sends"], row["sends_count"]), (1, 1))
+        p.advance(1)
+        new_env = {**env, "check_at": "2026-12-11T10:00:00+00:00"}
+        second = p.update(same, "scheduled_shipment", {"followup_v1": new_env})
+        p.tick()
+        [row] = p.rows()
+        self.assertEqual(row["id"], fid)
+        self.assertEqual(row["bound_fact_id"], second)
+        self.assertEqual(row["next_eval_at_utc"], "2026-12-11T10:00:00+00:00")
+        self.assertEqual((row["max_sends"], row["sends_count"]), (2, 1))
+        p.tick()
+        self.assertEqual(p.rows()[0]["max_sends"], 2)
+        p.advance(1)
+        result = p.memory.update_fact(
+            "Synthetic text-only revision with unchanged recheck.",
+            ctx=p.memory_scope, replaces_id=second, structured_value={"followup_v1": new_env},
+            replace_structured_value=True, now=p.now)
+        self.assertEqual(result["status"], "updated")
+        p.tick()
+        self.assertEqual(p.rows()[0]["max_sends"], 2)
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
+        p.advance(103)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=False)
+            p.config.set_live(store, p.owner, enabled=True)
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+            current = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((current["max_sends"], current["sends_count"]), (2, 2))
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 2)
+
+    def test_explicit_recheck_cannot_rearm_mismatched_receipt(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "delivery", "status": "scheduled", "episode_key": "test-receipt",
+               "responsibility": "owner", "check_at": "2026-12-11T08:03:00+00:00"}
+        first = p.add("receipt_test", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        fid = p.rows()[0]["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+            # Deliberately corrupt only a synthetic journal receipt.
+            store._conn.execute("UPDATE delivery_attempts SET target_recipient=? WHERE followup_id=?",
+                                ("telegram:999000222", fid))
+            store._conn.commit()
+        p.advance(10)
+        p.update(first, "receipt_test", {"followup_v1": {
+            **env, "check_at": "2026-12-11T10:00:00+00:00"}})
+        p.tick()
+        self.assertEqual((p.rows()[0]["max_sends"], p.rows()[0]["sends_count"]), (1, 1))
+
     def test_automatic_m4_review_recovers_timeout_and_malformed_results(self):
         from astakos_followup_bridge.review import ReviewText
 
