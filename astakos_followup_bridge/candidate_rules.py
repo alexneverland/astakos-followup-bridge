@@ -5,6 +5,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
 import re
+from typing import Mapping
 import unicodedata
 
 from .secrets import contains_secret
@@ -88,6 +89,101 @@ def _instant(value):
         return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
     except (ValueError, OverflowError):
         return None
+
+
+def _non_assertion(fact, data):
+    """Use one non-assertion veto for classification and historical evidence."""
+    markers = {token(value) for value in fact.get("markers", [])}
+    markers.update(token(data.get(key)) for key in ("assertion", "modality", "state"))
+    return bool(markers & NON_ASSERTIONS or any(data.get(key) is True for key in NON_ASSERTIONS))
+
+
+def _owner_check_signature(fact):
+    envelope = fact.get("structured", {}).get("followup_v1")
+    if (not isinstance(envelope, dict) or envelope.get("responsibility") != "owner"
+            or envelope.get("status") != "scheduled" or _non_assertion(fact, envelope)):
+        return None
+    checks = [envelope[k] for k in ("check_at", "recheck_at") if k in envelope]
+    check_at = _instant(checks[0]) if len(checks) == 1 else None
+    category = _category(envelope.get("category") or envelope.get("kind") or envelope.get("type"))
+    episode = envelope.get("episode_key")
+    if check_at is None or not isinstance(episode, str) or not SAFE_ID.fullmatch(episode) or not category:
+        return None
+    return category, episode, check_at
+
+
+def is_owner_scheduled_recheck(fact):
+    """True when an authorized fact carries an unvetoed owner-scheduled check_at/recheck_at."""
+    if not isinstance(fact, Mapping) or fact.get("verification_state") != "user_confirmed":
+        return False
+    content = fact.get("content")
+    if not isinstance(content, str) or source_veto(content):
+        return False
+    raw_sv = fact.get("structured_value")
+    if not isinstance(raw_sv, Mapping):
+        return False
+    projected = {
+        "structured": project_structure(raw_sv),
+        "markers": list(fact.get("state_markers") or ()),
+    }
+    return _owner_check_signature(projected) is not None
+
+
+def confirmed_recheck_anchor(fact, bound, now, read_parent):
+    """Prove a changed owner check and the durable revision that introduced it.
+
+    Walk only a bounded reciprocal single-parent chain to the last sent source.
+    A later text-only revision may preserve a timely request even after its
+    requested time; it must never manufacture a new request by restamping it.
+    """
+    signature = _owner_check_signature(fact)
+    sent_id = bound["last_sent_fact_id"]
+    sent_at = _instant(bound["last_sent_at_utc"])
+    if (signature is None or sent_at is None or not sent_id or fact.get("status") != "active"
+            or fact.get("verification_state") != "user_confirmed" or fact.get("source_veto")
+            or int(fact["revision"]) <= int(bound["last_sent_revision"] or 0)):
+        return None
+    category, episode, requested_at = signature
+    origin = child = fact
+    same_segment = True
+    seen = {fact["id"]}
+    for _ in range(50):
+        if len(child["parents"]) != 1:
+            return None
+        parent_id = child["parents"][0]
+        if not isinstance(parent_id, str) or not SAFE_ID.fullmatch(parent_id) or parent_id in seen:
+            return None
+        seen.add(parent_id)
+        parent = read_parent(parent_id)
+        if (parent is None or parent["status"] != "superseded"
+                or parent["children"] != [child["id"]]
+                or int(parent["revision"]) >= int(child["revision"])
+                or parent["verification_state"] != "user_confirmed"
+                or parent.get("source_veto")):
+            return None
+        parent_data = parent["structured"].get("followup_v1")
+        if not isinstance(parent_data, dict) or _non_assertion(parent, parent_data):
+            return None
+        if parent_id == sent_id:
+            old = parent_data
+            if (int(parent["revision"]) != int(bound["last_sent_revision"])
+                    or not isinstance(old, dict)
+                    or _category(old.get("category") or old.get("kind") or old.get("type")) != category
+                    or old.get("episode_key") != episode):
+                return None
+            prior = [_instant(old[k]) for k in ("check_at", "recheck_at") if k in old]
+            recorded_at = _instant(origin.get("created_at"))
+            if (len(prior) > 1 or any(v is None or v == requested_at for v in prior)
+                    or recorded_at is None or not sent_at <= recorded_at <= now
+                    or requested_at <= recorded_at):
+                return None
+            return requested_at
+        if same_segment and _owner_check_signature(parent) == signature:
+            origin = parent
+        else:
+            same_segment = False
+        child = parent
+    return None
 
 
 @dataclass(frozen=True)
@@ -263,9 +359,7 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         return Decision("rejected", "invalid_envelope")
     base = envelope if envelope is not None else structured
     base_path = "followup_v1." if envelope is not None else ""
-    markers = {token(value) for value in fact["markers"]}
-    markers.update(token(base.get(key)) for key in ("assertion", "modality", "state"))
-    if markers & NON_ASSERTIONS or any(base.get(key) is True for key in NON_ASSERTIONS):
+    if _non_assertion(fact, base):
         return Decision("rejected", "non_assertion")
     if fact["verification_state"] != "user_confirmed":
         return Decision("rejected", "unconfirmed")
@@ -285,8 +379,7 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         return Decision("rejected", "ambiguous_structure" if groups else "unsupported_structure")
 
     category, data, prefix = groups[0]
-    if (token(data.get("assertion")) in NON_ASSERTIONS or token(data.get("modality")) in NON_ASSERTIONS
-            or any(data.get(key) is True for key in NON_ASSERTIONS)):
+    if _non_assertion(fact, data):
         return Decision("rejected", "non_assertion")
     status = token(data.get("status", data.get("state")))
     episode = data.get("episode_key")
@@ -386,20 +479,35 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             return Decision("proposed", "clarify_time", category, trigger, episode=episode)
         # Explicit recheck precedes the deadline when two fields are supplied.
         deadline = next((_instant(raw) for _, kind, _, raw in present if kind == "reschedule_deadline"), None)
+        # A check-in is not the event. Appointment preparation remains useful
+        # after a missed check time but never at or after the event itself.
+        event_limit = None
+        if category == "appointment":
+            starts = {_instant(raw) for name, _, _, raw in present
+                      if name in {"start_at", "event.start_at"}}
+            if len(starts) > 1:
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            event_limit = next(iter(starts), None)
+            if (event_limit if event_limit is not None else anchor) <= now:
+                return Decision("stale", "time_passed", category, trigger, episode=episode)
         latest = min([dt for dt in (valid_until, deadline) if dt is not None], default=None)
-        if (category == "appointment" and anchor <= now) or (latest is not None and latest <= now):
+        if latest is not None and latest <= now:
             return Decision("stale", "time_passed", category, trigger, episode=episode)
         schedule = max(now, anchor + timedelta(minutes=offset))
+        if event_limit is not None and schedule >= event_limit:
+            return Decision("proposed", "no_pre_event_window", category, trigger, episode=episode)
         if latest is not None and schedule >= latest:
             return Decision("proposed", "outside_fact_validity", category, trigger, episode=episode)
         binding = {
             "field_path": prefix + field, "rule": rule, "value_type": "datetime",
             "timezone": "UTC", "reminder_offset_minutes": offset,
         }
+        expiry_iso = event_limit.isoformat() if event_limit is not None else None
         semantic = fingerprint([category, status, prefix + field, anchor.isoformat(),
-                                deadline.isoformat() if deadline else None])
+                                deadline.isoformat() if deadline else None] + ([expiry_iso] if expiry_iso else []))
         return Decision("eligible", "explicit_schedule", category, trigger, schedule.isoformat(),
-                        deadline.isoformat() if deadline else None, "explicit", binding, episode, semantic)
+                        deadline.isoformat() if deadline else None, "explicit", binding, episode, semantic,
+                        event_policy_expiry=expiry_iso)
 
     hours = recheck_hours.get(category)
     if hours is None:

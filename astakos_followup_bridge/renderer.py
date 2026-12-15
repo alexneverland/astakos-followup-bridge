@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+import hashlib
 import re
 import unicodedata
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
@@ -23,6 +24,7 @@ class RenderedNotification:
     language: str
     followup_ids: Tuple[str, ...]
     summary: str
+    message_sha256: str = ""
 
 
 _TEMPLATES: Dict[str, Dict[str, str]] = {
@@ -314,7 +316,7 @@ class NotificationRenderer:
             header = tpl["batch_header"]
             lines = [header]
             per_item_char_budget = max(32, (eff_max_chars - len(self.prefix) - len(header) - len(items) * 2) // len(items))
-            for item in items:
+            for position, item in enumerate(items, start=1):
                 fid = str(item.get("id") or "").strip()
                 if not fid:
                     raise ValueError("missing_followup_id")
@@ -323,11 +325,18 @@ class NotificationRenderer:
                 bkey = f"bullet_{kind}" if f"bullet_{kind}" in tpl else "bullet_scheduled_recheck"
                 raw_tpl = tpl[bkey]
                 overhead = len(raw_tpl.replace("{label}", ""))
-                label_budget = max(20, per_item_char_budget - overhead)
+                label_budget = max(20, per_item_char_budget - overhead - len(f"#{position} "))
                 label = _format_item_label(item, max_len=min(140, label_budget))
                 question = natural_question(item, label)
                 formatted_labels.append(question or label)
-                lines.append(("\u2022 " + question) if question else raw_tpl.format(label=label).strip())
+                bullet = question if question else raw_tpl.format(label=label).strip()
+                # Canonical wire marker is independent of the custom display template.
+                # Strip only a conventional leading bullet; preserve the remaining prose.
+                if not question:
+                    bullet = re.sub(r"^[\u2022*\-]\s+", "", bullet, count=1)
+                if not bullet or len(bullet.splitlines()) != 1:
+                    raise ValueError("invalid_batch_bullet")
+                lines.append(f"\u2022 #{position} " + bullet)
             text = "\n".join(lines)
 
         text = self.prefix + text
@@ -343,6 +352,8 @@ class NotificationRenderer:
                 raise ValueError("rendered_item_missing_from_body")
 
         summary = _clean_single_line(text, max_len=240)
+        normalized = " ".join(text.split())
+        message_sha256 = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
         return RenderedNotification(
             text=text,
             line_count=len(non_empty_lines),
@@ -350,6 +361,7 @@ class NotificationRenderer:
             language=lang,
             followup_ids=tuple(fids),
             summary=summary,
+            message_sha256=message_sha256,
         )
 
     def render_bounded(

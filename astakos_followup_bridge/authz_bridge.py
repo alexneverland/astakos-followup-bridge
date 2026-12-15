@@ -740,7 +740,7 @@ class AstakosReadOnlyClient:
             self._ensure_open()
             row = self._conn.execute(
                 f"""
-                SELECT f.id, f.revision, f.status, f.verification_state, f.applicable_channel, f.observed_at, f.valid_from,
+                SELECT f.id, f.revision, f.status, f.verification_state, f.applicable_channel, f.observed_at, f.created_at, f.valid_from,
                        f.valid_until, f.superseded_by, f.superseded_by_ids_json, f.merged_from_json,
                        candidate_source_veto(substr(f.content,1,1201)) AS source_veto,
                        CASE WHEN length(f.structured_value_json) <= 8192 THEN f.structured_value_json END AS sv,
@@ -859,9 +859,17 @@ class CandidateReadScope:
     grant: str
     include_unscoped: bool
     fact_ids: frozenset[str] = frozenset()
+    verified_recipient: str = ""
 
     def __post_init__(self):
         if (not self.ctx.profile_id or not self.ctx.owner_user_id
                 or self.ctx.verified_channel != "telegram" or not self.ctx.scheduled_review_only
                 or self.ctx.candidate_grant != self.grant or not self.grant):
             raise PermissionError("invalid_candidate_scope")
+        if self.verified_recipient:
+            prefix = f"{self.ctx.verified_channel}:"
+            if (not isinstance(self.verified_recipient, str)
+                    or self.verified_recipient != self.verified_recipient.strip()
+                    or not self.verified_recipient.startswith(prefix)
+                    or len(self.verified_recipient) <= len(prefix)):
+                raise PermissionError("invalid_candidate_scope")

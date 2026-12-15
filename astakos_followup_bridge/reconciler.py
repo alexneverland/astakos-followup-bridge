@@ -25,6 +25,7 @@ from .bridge_store import (
     utc_now,
     validate_timezone,
 )
+from .candidate_rules import is_owner_scheduled_recheck
 from .structured_rules import (
     evaluate_binding_rule,
     evaluate_dependency_rule,
@@ -481,6 +482,18 @@ class Reconciler:
                 if old_status in {"proposed", "blocked", "needs_rebind_review"}
                 else "needs_recheck"
             )
+
+        # Do not prematurely downgrade an active M5-managed follow-up to
+        # needs_recheck ahead of CandidateProcessor when the replacement is an
+        # owner-scheduled explicit check (policy-scheduled rows lack a binding).
+        if (
+            target_status == "needs_recheck"
+            and old_status == "active"
+            and cond.get("bridge_m5_grant")
+            and ctx.candidate_grant == cond.get("bridge_m5_grant")
+            and is_owner_scheduled_recheck(target)
+        ):
+            return "deferred", None
 
         res = self.store.rebind_followup(
             fu["id"],

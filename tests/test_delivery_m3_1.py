@@ -197,6 +197,22 @@ class M31DeliveryHardeningTests(unittest.TestCase):
 
     # -- 1. Renderer bounded batching & exact membership --------------------
 
+    def test_custom_batch_bullets_preserve_canonical_order(self):
+        import hashlib
+        items = [{"id": "a", "title": "Alpha task", "trigger_kind": "waiting_external"},
+                 {"id": "b", "title": "Beta task", "trigger_kind": "waiting_external"}]
+        for prefix in ("- ", "* ", "\u2022 ", ""):
+            with self.subTest(prefix=prefix):
+                renderer = NotificationRenderer(default_language="en", max_lines=6, max_chars=1200,
+                    custom_templates={"en": {"bullet_waiting_external": prefix + "{label} -- Any update?"}})
+                rendered, deferred = renderer.render_bounded(items)
+                self.assertEqual(deferred, ())
+                self.assertEqual(rendered.followup_ids, ("a", "b"))
+                self.assertEqual(rendered.text.splitlines()[1:],
+                    ["\u2022 #1 Alpha task -- Any update?", "\u2022 #2 Beta task -- Any update?"])
+                self.assertEqual(rendered.message_sha256,
+                    hashlib.sha256(" ".join(rendered.text.split()).encode("utf-8")).hexdigest())
+
     def test_renderer_bounded_batch_no_silent_truncation_and_custom_templates(self) -> None:
         items = [
             {"id": "a", "title": "Alpha task", "trigger_kind": "waiting_external"},

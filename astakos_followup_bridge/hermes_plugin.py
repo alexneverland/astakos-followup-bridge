@@ -202,6 +202,8 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
         command, fid, *options = args
         if command in {"cancel", "resolve"} and not options:
             return run_tool(command, {"id": fid}, config, ctx, store, runner)
+        if command == "update" and len(options) == 1:
+            return run_tool(command, {"id": fid, "next_eval_at": options[0]}, config, ctx, store, runner)
         row = store.get_followup(fid, ctx=ctx)
         if row is None:
             return {"status": "not_found"}
@@ -243,9 +245,24 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
                 expected_state_version=row["state_version"], respect_active_lease=True,
                 event_type="UNCERTAIN_CLOSED_IN_SHADOW",
             ))
-    return {"usage": "/bridge auto [status|off|enable detect|enable create|enable enroll] · /bridge live on|continuous|off|status · mute|unmute CATEGORY · cancel|resolve ID · "
+    return {"usage": "/bridge auto [status|off|enable detect|enable create|enable enroll] · /bridge live on|continuous|off|status · mute|unmute CATEGORY · cancel|resolve ID · update ID ISO_TIME · "
                      "/bridge [status|diagnostics|preview [ID]] · enroll ID · unenroll ID · rebind ID [FACT] · "
                      "restore ID (reverify|cancel|rebind FACT) · uncertain ID (cancel|close)"}
+
+
+def _agent_write_allowed(access):
+    """Use the active Memory plugin's turn verdict; missing policy is a denial."""
+    try:
+        from gateway.session_context import bound_session_env
+        from plugins.memory import import_provider_module
+
+        if not bound_session_env("HERMES_SESSION_MESSAGE_ID"):
+            return False
+        policy = import_provider_module("astakos-memory", "batch_confirmation")
+        return policy.ordinary_write_allowed(
+            access.profile_id, access.gateway_session_key, access.owner_user_id) is True
+    except Exception:
+        return False
 
 
 def register(ctx):
@@ -295,8 +312,12 @@ def register(ctx):
                 validate_args(operation, args)
             except (ValueError, TypeError, RecursionError):
                 return canonical({"status": "invalid_arguments"})
-            return invoke(lambda config, access, store, _reconciler, runner:
-                          run_tool(operation, args, config, access, store, runner))
+            def authorized_tool(config, access, store, _reconciler, runner):
+                if operation != "view" and not _agent_write_allowed(access):
+                    return {"status": "rejected", "reason": "ordinary_turn_write_not_authorized"}
+                return run_tool(operation, args, config, access, store, runner)
+
+            return invoke(authorized_tool)
         return handler
 
     def command(raw_args, *, source=None, session_key=""):

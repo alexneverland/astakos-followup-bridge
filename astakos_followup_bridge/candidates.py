@@ -9,7 +9,7 @@ from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_c
 from .bridge_store import OPEN_STATUSES, utc_now
 from .candidate_rules import (
     CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
-    canonical, classify, fingerprint,
+    canonical, classify, fingerprint, confirmed_recheck_anchor,
 )
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
@@ -190,7 +190,10 @@ class CandidateProcessor:
             state = {"epoch": epoch, "level": level, "signature": _signature(self.config)}
             if level:
                 grant = _state_grant(self.config, state)
-                scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
+                scope = CandidateReadScope(
+                self._active_context(grant), grant, self.config.automatic.include_unscoped,
+                verified_recipient=f"{self.config.channel}:{self.config.recipient}",
+            )
                 head, _, _ = self.memory.candidate_changes(scope, 0, limit=1)
                 state.update(cursor=head[0], sequence=head[1], anchor=head[2], sweep="",
                              terminal_lineage_repair=TERMINAL_LINEAGE_REPAIR)
@@ -312,7 +315,10 @@ class CandidateProcessor:
             orig_cursor = int(state["cursor"])
             orig_seq = int(state["sequence"])
             self.config.links()
-            scope = CandidateReadScope(self._active_context(grant), grant, self.config.automatic.include_unscoped)
+            scope = CandidateReadScope(
+                self._active_context(grant), grant, self.config.automatic.include_unscoped,
+                verified_recipient=f"{self.config.channel}:{self.config.recipient}",
+            )
             head, anchor, page = self.memory.candidate_changes(scope, orig_cursor, limit=PAGE_SIZE)
             if (head[0] < orig_cursor or head[1] < orig_seq or anchor != state["anchor"]):
                 state["restore_hold"] = True
@@ -559,6 +565,41 @@ class CandidateProcessor:
                         self._handle_tx_result(res, bound, scope)
         self._save_state(conn, case, "stale", "outside_fact_validity", now, clear=True)
 
+    def _rearm_requested_check(self, conn, scope, case, bound, fact, decision, now):
+        """One new send allowance for a fresh, owner-confirmed explicit check.
+
+        A policy recheck, text edit, ETA, grant rotation or repeated tick cannot
+        reopen an exhausted item. Verify the sent source and reciprocal lineage.
+        """
+        if (case is None or bound["status"] != "active"
+                or int(bound["sends_count"]) != int(bound["max_sends"])
+                or int(bound["max_sends"]) >= 10
+                or not bound["last_sent_fact_id"] or not bound["last_sent_revision"]
+                or not bound["last_sent_at_utc"] or not bound["last_sent_msg_id"]
+                or int(fact["revision"]) <= int(bound["last_sent_revision"])
+                or not decision.binding
+                or decision.binding.get("field_path") not in {"followup_v1.check_at", "followup_v1.recheck_at"}):
+            return False
+        if not decision.episode:
+            return False
+        expected_recipient = f"{scope.ctx.verified_channel}:{self.config.recipient}"
+        if not scope.verified_recipient or scope.verified_recipient != expected_recipient:
+            return False
+        # The receipt must still be a proven successful delivery, not a
+        # claim/uncertain attempt or a stale receipt from another recipient.
+        receipt = conn.execute(
+            """SELECT COUNT(*) FROM delivery_attempts
+               WHERE followup_id=? AND status='sent' AND bound_fact_id=?
+                 AND bound_revision=? AND message_id=? AND finished_at_utc=?
+                 AND target_channel=? AND target_recipient=?""",
+            (bound["id"], bound["last_sent_fact_id"], bound["last_sent_revision"],
+             bound["last_sent_msg_id"], bound["last_sent_at_utc"], scope.ctx.verified_channel,
+             expected_recipient),
+        ).fetchone()[0]
+        if receipt != 1:
+            return False
+        return confirmed_recheck_anchor(fact, bound, now, lambda fid: self._fact(scope, fid)) is not None
+
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(
             scope.ctx,
@@ -603,7 +644,9 @@ class CandidateProcessor:
                 and bound["deadline_utc"] == decision.deadline
                 and existing_cond == updated_cond
             )
-            if not unchanged:
+            rearm = self._rearm_requested_check(
+                conn, scope, case, bound, fact, decision, now)
+            if not unchanged or rearm:
                 res = self.store.rebind_followup(
                     bound["id"],
                     fact["id"],
@@ -616,6 +659,9 @@ class CandidateProcessor:
                     deadline_utc=decision.deadline,
                     clear_deadline=(decision.deadline is None),
                     condition=updated_cond,
+                    extend_send_budget=rearm,
+                    _rearm_scope=scope,
+                    _rearm_recipient=scope.verified_recipient,
                     expected_bound_fact_id=bound["bound_fact_id"],
                     expected_bound_revision=int(bound["bound_revision"]),
                     expected_status=bound["status"],
