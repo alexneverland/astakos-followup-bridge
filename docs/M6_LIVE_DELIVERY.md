@@ -56,3 +56,12 @@ semantic decisions on the exact ordered receipt. No new Bridge AI calls are
 needed. The old unordered/partial receipt fail-closed boundary still applies.
 Single-item notifications are unchanged (and also record `message_sha256` on
 `SENT` events).
+
+Grouped replies are confirmed and committed atomically by the paired Memory
+provider. The Bridge agent tools read that provider's trusted turn verdict
+before any mutation. The linked owner can independently use authenticated
+Bridge slash commands for manual control, including `/bridge resolve ID`,
+`/bridge cancel ID`, and `/bridge update ID ISO_TIME`. These commands are
+independent operator actions. A confirmed Memory change does not enroll or send
+a delivery. Bridge still runs its reconciliation, owner-grant and final
+transport checks.

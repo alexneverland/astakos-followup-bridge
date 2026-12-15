@@ -3,12 +3,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1302,11 +1304,18 @@ class M5CandidateTests(unittest.TestCase):
             "time_evidence": "in two hours"}]})
         proposal = prepare_proposal(p.memory, reference, raw, user, mctx, p.now)
         self.assertIsNotNone(proposal)
-        self.assertIn(reference.member_texts[1], proposal.question)
+        supports_writer_fence = "expires" in inspect.signature(commit_proposal).parameters
+        self.assertIn(subject if supports_writer_fence else reference.member_texts[1], proposal.question)
         self.assertNotIn(reference.member_texts[0], proposal.question)
         # Compilation alone is non-mutating; simulate the trusted host approval.
         self.assertEqual(p.memory._active_fact_by_id(events[1]["bound_fact_id"], mctx, now=p.now)["revision"], 1)
-        outcome = commit_proposal(p.memory, proposal, mctx, p.now)
+        if supports_writer_fence:
+            import astakos_memory.store as memory_store
+            with (patch.object(memory_store, "_confirmation_wall_clock", return_value=p.now),
+                  patch("astakos_memory.batch_confirmation.host_interrupted", return_value=False)):
+                outcome = commit_proposal(p.memory, proposal, mctx, p.now, expires=time.monotonic() + 30)
+        else:
+            outcome = commit_proposal(p.memory, proposal, mctx, p.now)
         self.assertEqual(outcome["ops_applied"], 1)
         new_id = outcome["results"][0]["id"]
         p.tick()
@@ -2149,7 +2158,13 @@ class M5CandidateTests(unittest.TestCase):
             ]}, ensure_ascii=False)
         proposal = prepare_proposal(p.memory, ref, raw, user, mctx, p.now)
         self.assertIsNotNone(proposal)
-        outcome = commit_proposal(p.memory, proposal, mctx, p.now)
+        if "expires" in inspect.signature(commit_proposal).parameters:
+            import astakos_memory.store as memory_store
+            with (patch.object(memory_store, "_confirmation_wall_clock", return_value=p.now),
+                  patch("astakos_memory.batch_confirmation.host_interrupted", return_value=False)):
+                outcome = commit_proposal(p.memory, proposal, mctx, p.now, expires=time.monotonic() + 30)
+        else:
+            outcome = commit_proposal(p.memory, proposal, mctx, p.now)
         self.assertEqual(outcome["ops_applied"], 2)
         p.tick()
         new_by_old = {r["superseded_ids"][0]: r["id"] for r in outcome["results"]}

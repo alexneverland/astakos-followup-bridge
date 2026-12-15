@@ -798,6 +798,77 @@ class M4CompanionTests(unittest.TestCase):
             ctx.on_unload.call_args.args[0]()
             self.assertEqual(json.loads(view({})), {"status": "inactive"})
 
+    def test_registered_tools_obey_shared_turn_policy_and_native_command_is_independent(self):
+        from astakos_followup_bridge import hermes_plugin
+
+        values = {"PLATFORM": "telegram", "CHAT_TYPE": "dm", "USER_ID": "555000111",
+                  "CHAT_ID": "555000111", "ACTOR_ID": "555000111", "KEY": KEY, "MESSAGE_ID": "200"}
+        ctx = Mock()
+        ctx.get_config = SETTINGS.get
+        gateway = ModuleType("gateway.session_context")
+        gateway.bound_session_env = lambda key: values.get(key.removeprefix("HERMES_SESSION_"), "")
+        constants = ModuleType("hermes_constants")
+        constants.get_hermes_home = lambda: self.home
+        plugins = ModuleType("plugins.memory")
+        provider = ModuleType("installed_astakos_policy")
+        provider.ordinary_write_allowed = Mock(return_value=False)
+        plugins.import_provider_module = Mock(return_value=provider)
+        with (patch.dict(sys.modules, {"gateway": ModuleType("gateway"), "gateway.session_context": gateway,
+                   "hermes_constants": constants, "plugins.memory": plugins}),
+              patch.object(hermes_plugin, "run_tool", return_value={"status": "executed"}) as mutation):
+            register(ctx)
+            tools = {call.args[0]: call.args[3] for call in ctx.register_tool.call_args_list}
+            for operation in ("resolve", "cancel", "update"):
+                args = {"id": "synthetic"}
+                if operation == "update":
+                    args["next_eval_at"] = "2026-12-25T10:00:00+00:00"
+                self.assertEqual(json.loads(tools[f"bridge_{operation}"](args))["reason"],
+                                 "ordinary_turn_write_not_authorized")
+            mutation.assert_not_called()
+            self.assertEqual(provider.ordinary_write_allowed.call_args.args[1], KEY)
+            plugins.import_provider_module.side_effect = ImportError
+            self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["status"], "rejected")
+            mutation.assert_not_called()
+            plugins.import_provider_module.side_effect = None
+            provider.ordinary_write_allowed.return_value = True
+            self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["status"], "executed")
+            provider.ordinary_write_allowed.return_value = False
+            command = ctx.register_command.call_args.args[1]
+            source = SimpleNamespace(platform=SimpleNamespace(value="telegram"), chat_type="dm",
+                                     user_id="555000111", chat_id="555000111")
+            self.assertEqual(json.loads(command("cancel synthetic", source=source, session_key=KEY))["status"], "executed")
+            self.assertEqual(json.loads(command("cancel synthetic"))["status"], "unauthorized")
+
+    def test_bridge_agent_guard_reads_paired_memory_turn_verdict(self):
+        from astakos_followup_bridge import hermes_plugin
+        try:
+            from astakos_memory import batch_confirmation as policy
+        except ImportError:
+            self.skipTest("older pinned Memory has no shared turn policy")
+        if not hasattr(policy, "publish_turn_policy"):
+            self.skipTest("older pinned Memory has no shared turn policy")
+
+        actor = "555000111"
+        access = self.owner
+        mctx = SimpleNamespace(profile_id=access.profile_id, gateway_session_key=KEY,
+                               user_id=access.owner_user_id, session_id="paired-session")
+        gateway = ModuleType("gateway.session_context")
+        gateway.bound_session_env = lambda key: "200" if key == "HERMES_SESSION_MESSAGE_ID" else ""
+        plugins = ModuleType("plugins.memory")
+        plugins.import_provider_module = Mock(return_value=policy)
+        unresolved = policy.BatchTurn(policy.ReminderReference("", 0, "", unresolved=True), "", 0, "", actor)
+        with (patch.dict(sys.modules, {"gateway.session_context": gateway, "plugins.memory": plugins}),
+              patch.object(policy, "_host_message_id", return_value="200"),
+              patch.object(policy, "_host_session_id", return_value=mctx.session_id)):
+            policy.publish_turn_policy(mctx, unresolved, available=True)
+            self.assertFalse(hermes_plugin._agent_write_allowed(access))
+            policy.publish_turn_policy(mctx, None, available=True)
+            self.assertTrue(hermes_plugin._agent_write_allowed(access))
+            with patch.object(policy, "_host_message_id", return_value="201"):
+                self.assertFalse(hermes_plugin._agent_write_allowed(access))
+            with patch.object(policy, "_host_session_id", return_value="new-session"):
+                self.assertFalse(hermes_plugin._agent_write_allowed(access))
+
     def test_script_tick_reports_silent_even_on_error_and_never_uses_model_when_idle(self):
         model = Mock()
         with patch("astakos_followup_bridge.hermes_cron.runtime_config", return_value=self.config):
