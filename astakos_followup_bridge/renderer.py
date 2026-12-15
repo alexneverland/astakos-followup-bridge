@@ -27,7 +27,7 @@ class RenderedNotification:
 
 _TEMPLATES: Dict[str, Dict[str, str]] = {
     "el": {
-        "batch_header": "Μερικές εκκρεμότητες για έλεγχο:",
+        "batch_header": "Εκκρεμότητες (απάντηση #1: ...):",
         "deadline_no_reply": "Ένας έλεγχος για «{label}». Το τακτοποίησες ή εκκρεμεί;",
         "waiting_external": "Έχεις κάποιο νεότερο για «{label}» ή περιμένεις ακόμη;",
         "dependency_gate": "Μπορούμε να προχωρήσουμε με «{label}» ή έχει αλλάξει κάτι;",
@@ -38,7 +38,7 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
         "bullet_scheduled_recheck": "• {label} — Ισχύει ακόμη ή άλλαξε κάτι;",
     },
     "en": {
-        "batch_header": "Follow-ups to check in on:",
+        "batch_header": "Follow-ups (reply #1: ...):",
         "deadline_no_reply": "You had a deadline for \"{label}\". Has it been completed, or is it still pending?",
         "waiting_external": "Checking on \"{label}\". Is there any update, or is it still waiting?",
         "dependency_gate": "\"{label}\" is now unblocked. Should we proceed, or has anything changed?",

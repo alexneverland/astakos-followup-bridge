@@ -1078,6 +1078,72 @@ class M5CandidateTests(unittest.TestCase):
             current = store.get_followup(fid, ctx=p.owner)
             self.assertEqual((current["max_sends"], current["sends_count"]), (2, 2))
 
+    def test_delayed_appointment_recheck_is_deliverable_only_before_event(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "appointment", "status": "scheduled", "episode_key": "late-appointment",
+               "responsibility": "owner", "requires_preparation": True,
+               "check_at": "2026-12-11T08:03:00+00:00", "start_at": "2026-12-11T13:00:00+00:00"}
+        first = p.add("late_appointment", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        fid = p.rows()[0]["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(96)
+        due = p.now + timedelta(minutes=2)
+        second = p.update(first, "late_appointment", {"followup_v1": {**env, "check_at": due.isoformat()}})
+        p.advance(4)
+        p.tick()
+        row = p.rows()[0]
+        self.assertEqual(row["bound_fact_id"], second)
+        self.assertEqual((row["max_sends"], row["sends_count"]), (2, 1))
+        self.assertEqual(row["next_eval_at_utc"], p.now.isoformat())
+        self.assertEqual(row["condition"]["event_policy_expiry"], env["start_at"])
+        self.assertIsNone(row["deadline_utc"])
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=False)
+            p.config.set_live(store, p.owner, enabled=True)
+        with p.open() as (worker, store, reconciler, runner):
+            after = datetime.fromisoformat(env["start_at"])
+            self.assertEqual(runner.gate.evaluate_followup(row, ctx=p.owner, now=after).decision, "expired")
+            late = runner.verifier.verify(fid, ctx=p.owner, now=after, require_lease=False)
+            self.assertFalse(late.ok)
+            self.assertEqual(late.reason, "event_policy_boundary_passed")
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+            current = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((current["max_sends"], current["sends_count"]), (2, 2))
+
+    def test_appointment_recheck_respects_event_deadline_and_validity(self):
+        now = datetime.fromisoformat("2026-12-11T10:05:00+00:00")
+        env = {"category": "appointment", "status": "scheduled", "episode_key": "event-limit",
+               "responsibility": "owner", "requires_preparation": True,
+               "check_at": "2026-12-11T10:03:00+00:00", "start_at": "2026-12-11T15:00:00+00:00"}
+        def decision(envelope, tick=now, validity=None):
+            return classify({"structured": project_structure({"followup_v1": envelope}),
+                             "markers": [], "verification_state": "user_confirmed",
+                             "observed_at": "2026-12-11T10:01:00+00:00", "valid_until": validity},
+                            {}, tick)
+        result = decision(env)
+        self.assertEqual((result.status, result.next_at, result.event_policy_expiry),
+                         ("eligible", now.isoformat(), env["start_at"]))
+        self.assertEqual(decision(env, datetime.fromisoformat(env["start_at"])).status, "stale")
+        self.assertEqual(decision({**env, "due_at": "2026-12-11T10:04:00+00:00"}).status, "stale")
+        self.assertEqual(decision(env, validity="2026-12-11T10:04:00+00:00").status, "stale")
+        self.assertEqual(decision({**env, "check_at": "2026-12-11T15:00:00+00:00"}).status, "proposed")
+        self.assertEqual(decision({**env, "event": {"start_at": "2026-12-11T16:00:00+00:00"}}).reason,
+                         "clarify_time")
+        nested = dict(env)
+        nested["event"] = {"start_at": nested.pop("start_at")}
+        self.assertEqual(decision(nested).event_policy_expiry, env["start_at"])
+
     def test_recheck_origin_time_is_not_restamped_by_text_only_revision(self):
         from astakos_followup_bridge.candidate_rules import confirmed_recheck_anchor
         sent = NOW
@@ -1101,6 +1167,55 @@ class M5CandidateTests(unittest.TestCase):
         self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
         lineage["request"] = {**origin, "children": ["other"]}
         self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+        # A quoted/hypothetical prior revision cannot provide a request timestamp.
+        for marker in ("quoted", "hypothetical", "third_party_instruction", "injection", "speculation"):
+            lineage["request"] = {**origin, "markers": [marker]}
+            self.assertEqual(classify(lineage["request"], {}, tick).reason, "non_assertion")
+            self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+        for flag in ({"assertion": "quoted"}, {"modality": "hypothetical"}, {"quoted": True}):
+            lineage["request"] = {**origin, "structured": {"followup_v1": {**new_env, **flag}}}
+            self.assertEqual(classify(lineage["request"], {}, tick).reason, "non_assertion")
+            self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+
+
+    def test_quoted_schedule_origin_cannot_rearm_after_marker_removed(self):
+        p = self.profile
+        p.enable()
+        env = {"category": "delivery", "status": "scheduled", "episode_key": "quoted-origin",
+               "responsibility": "owner", "check_at": "2026-12-11T08:03:00+00:00"}
+        first = p.add("quoted_origin", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        fid = p.rows()[0]["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(96)
+        due = p.now + timedelta(minutes=2)
+        revised = {"followup_v1": {**env, "check_at": due.isoformat()}}
+        quote = p.memory.update_fact(
+            "Synthetic quoted schedule example.", ctx=p.memory_scope, replaces_id=first,
+            structured_value=revised, replace_structured_value=True, state_markers=["quoted"], now=p.now)
+        self.assertEqual(quote["status"], "updated")
+        p.advance(3)
+        current = p.memory.update_fact(
+            "Synthetic revision without the quoted marker.", ctx=p.memory_scope, replaces_id=quote["id"],
+            structured_value=revised, replace_structured_value=True, state_markers=[], now=p.now)
+        self.assertEqual(current["status"], "updated")
+        p.advance(1)
+        p.tick()
+        row = p.rows()[0]
+        self.assertEqual(row["bound_fact_id"], current["id"])
+        self.assertEqual((row["max_sends"], row["sends_count"]), (1, 1))
+        p.tick()
+        with p.open() as (worker, store, reconciler, runner):
+            self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
+            self.assertIn("max_sends_reached", queue.shadow(p.now).held_followup_ids[fid])
 
     def test_rendered_batch_order_is_recorded_with_each_successful_receipt(self):
         p = self.profile
@@ -1125,6 +1240,7 @@ class M5CandidateTests(unittest.TestCase):
             message = runner.transport.calls[0]["message"]
             lines = message.splitlines()
             self.assertEqual(len(lines), 3)
+            self.assertIn("#1:", lines[0])
             self.assertTrue(lines[1].startswith("\u2022 #1 "))
             self.assertTrue(lines[2].startswith("\u2022 #2 "))
             events = [json.loads(row[0]) for row in store._conn.execute(
@@ -1146,12 +1262,12 @@ class M5CandidateTests(unittest.TestCase):
                 reference = reminder_context.resolve_reminder_reference(
                     p.home, mctx, actor="555000111", messages=[
                         {"role": "assistant", "content": message, "timestamp": p.now.timestamp()},
-                        {"role": "user", "content": "#2 done"},
+                        {"role": "user", "content": "#2: done"},
                         {"role": "assistant", "content": "Understood."}],
-                    user="#2 done", assistant="Understood.", now=p.now)
+                    user="#2: done", assistant="Understood.", now=p.now)
                 self.assertFalse(reference.unresolved)
                 self.assertEqual(reference.bindings, tuple((x["bound_fact_id"], x["bound_revision"]) for x in events))
-                self.assertEqual(reminder_context.select_batch_member(reference, "#2 done", {}),
+                self.assertEqual(reminder_context.select_batch_member(reference, "#2: done", {}),
                                  events[1]["bound_fact_id"])
 
     def test_explicit_recheck_cannot_rearm_mismatched_receipt(self):

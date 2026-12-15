@@ -48,5 +48,8 @@ For multiple items, the rendered notification includes numbered markers
 and batch size in the existing immutable SENT event. No schema migration or
 additional private prose is needed. A partial, truncated or legacy unordered
 batch cannot establish contextual write authority in Memory. A reply must
-explicitly select one member, e.g. "#2 remind me tomorrow"; a bare answer is
-not enough. Single-item notifications are unchanged.
+explicitly select one member at the start of the reply, e.g.
+"#2: remind me tomorrow"; a bare answer or a marker mentioned in free prose
+is not enough. The default batch header displays this syntax. Memory may
+also accept a uniquely displayed subject header followed by a colon.
+Single-item notifications are unchanged.
