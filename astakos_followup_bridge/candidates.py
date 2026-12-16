@@ -643,6 +643,12 @@ class CandidateProcessor:
             else:
                 updated_cond.pop("event_policy_expiry", None)
             target_status = bound["status"] if bound["status"] in NON_AUTO_ACTIVATE_STATUSES else "active"
+            # Only refresh generated appointment labels, never custom titles.
+            title = bound["title"]
+            if decision.category == "appointment" and title in {
+                *CATEGORIES["appointment"][:2], "Appointment preparation", "Προετοιμασία ραντεβού",
+            }:
+                title = self._candidate_title(fact, decision)
             unchanged = (
                 bound["bound_fact_id"] == fact["id"]
                 and int(bound["bound_revision"]) == int(fact["revision"])
@@ -650,6 +656,7 @@ class CandidateProcessor:
                 and bound["status"] == target_status
                 and bound["next_eval_at_utc"] == decision.next_at
                 and bound["deadline_utc"] == decision.deadline
+                and bound["title"] == title
                 and existing_cond == updated_cond
             )
             rearm = self._rearm_requested_check(
@@ -667,6 +674,7 @@ class CandidateProcessor:
                     deadline_utc=decision.deadline,
                     clear_deadline=(decision.deadline is None),
                     condition=updated_cond,
+                    title=title if title != bound["title"] else None,
                     extend_send_budget=rearm,
                     _rearm_scope=scope,
                     _rearm_recipient=scope.verified_recipient,
@@ -946,6 +954,12 @@ class CandidateProcessor:
                 continue
             self._consider(conn, scope, state, case, fact, now, allow_reclassify=True)
 
+    def _candidate_title(self, fact, decision):
+        title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
+        if decision.category == "appointment" and (fact.get("structured", {}).get("followup_v1") or {}).get("requires_preparation") is True:
+            title = "Προετοιμασία ραντεβού" if self.config.language == "el" else "Appointment preparation"
+        return title
+
     def _create(self, conn, scope, state, fact, decision, now):
         enrolled = state["level"] == LEVELS["enroll"]
         condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
@@ -955,9 +969,7 @@ class CandidateProcessor:
             condition["binding"] = decision.binding
         if decision.event_policy_expiry:
             condition["event_policy_expiry"] = decision.event_policy_expiry
-        title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
-        if decision.category == "appointment" and (fact.get("structured", {}).get("followup_v1") or {}).get("requires_preparation") is True:
-            title = "Προετοιμασία ραντεβού" if self.config.language == "el" else "Appointment preparation"
+        title = self._candidate_title(fact, decision)
         ctx = replace(scope.ctx, scheduled_fact_ids=frozenset({fact["id"]}))
         result = self.store.create_followup(
             ctx=ctx, fact={"id": fact["id"], "revision": fact["revision"], "owner_user_id": ctx.owner_user_id,

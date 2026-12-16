@@ -2693,6 +2693,49 @@ class PreReleaseAuditRegressionTests(unittest.TestCase):
             finally:
                 p.memory.close()
 
+    def test_nested_appointment_start_and_preparation_label_reconcile(self):
+        from astakos_followup_bridge.renderer import NotificationRenderer
+        with tempfile.TemporaryDirectory() as tmp:
+            p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": True,
+                                                 "language": "en"})
+            try:
+                p.enable()
+                envelope = {"category": "appointment", "status": "scheduled",
+                            "responsibility": "owner", "episode_key": "nested-appointment",
+                            "event": {"start_at": "2026-12-15T15:00:00+02:00"}}
+                root = p.add("Owner appointment.", {"followup_v1": {**envelope, "requires_preparation": True}},
+                             applicable_channel=None)
+                p.tick()
+                [first] = p.rows()
+                self.assertEqual(first["status"], "active")
+                self.assertEqual(first["next_eval_at_utc"], "2026-12-15T12:30:00+00:00")
+                self.assertEqual(first["condition"]["binding"]["field_path"], "followup_v1.event.start_at")
+                self.assertEqual(first["condition"]["event_policy_expiry"], "2026-12-15T13:00:00+00:00")
+                p.advance(1)
+                updated = p.update(root, "Owner appointment, no preparation needed.",
+                                   {"followup_v1": {**envelope, "requires_preparation": False}})
+                p.tick()
+                [row] = p.rows()
+                self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                 (first["id"], updated, "active"))
+                self.assertNotEqual(row["title"], first["title"])
+                renderer = NotificationRenderer(show_notification_details=False)
+                rendered = renderer.render([row], language="en").text
+                self.assertIn("Still on as scheduled?", rendered)
+                self.assertNotIn("Appointment preparation", rendered)
+                self.assertEqual(row["title"], "Scheduled appointment")
+                self.assertEqual((row["sends_count"], row["max_sends"]),
+                                 (first["sends_count"], first["max_sends"]))
+                # Independently enroll a nested start with no preparation.
+                other = p.add("Second owner appointment.", {"followup_v1": {
+                    **envelope, "episode_key": "nested-no-prep", "requires_preparation": False,
+                    "event": {"start_at": "2026-12-16T18:00:00+02:00"},
+                }}, applicable_channel=None)
+                p.tick()
+                self.assertEqual(next(r for r in p.rows() if r["bound_fact_id"] == other)["status"], "active")
+            finally:
+                p.memory.close()
+
     def test_shared_tournament_prevents_duplicate_and_preserves_manual_followup(self):
         from dataclasses import replace
         from inspect import signature

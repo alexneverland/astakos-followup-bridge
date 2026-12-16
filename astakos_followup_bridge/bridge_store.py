@@ -1775,6 +1775,7 @@ class BridgeStore:
         astakos_client: Optional[AstakosReadOnlyClient] = None,
         source_channel: str = "",
         condition: Optional[Dict[str, Any]] = None,
+        title: Optional[str] = None,
         now: Optional[datetime] = None,
         extend_send_budget: bool = False,
         _rearm_scope: Optional[CandidateReadScope] = None,
@@ -1810,6 +1811,9 @@ class BridgeStore:
             return {"status": "rejected", "reason": "invalid_link_role"}
         if new_status is not None and new_status not in (ALL_STATUSES - {"uncertain_sent"}):
             return {"status": "rejected", "reason": "invalid_status"}
+        clean_title = " ".join(title.split()) if isinstance(title, str) else None
+        if title is not None and (not clean_title or len(clean_title) > 300 or contains_secret(clean_title)):
+            return {"status": "rejected", "reason": "invalid_title"}
         clean_event = " ".join(str(event_type or "").split())[:80] or "REBOUND_UPDATE"
         clean_reason = " ".join(str(reason or "").split())
         if contains_secret(clean_event) or contains_secret(str(actor or "")) or contains_secret(clean_reason):
@@ -1997,7 +2001,7 @@ class BridgeStore:
                     visibility = ?, applicable_channel = ?, origin_channel = ?,
                     status = ?, close_reason = ?, closed_from_channel = ?,
                     next_eval_at_utc = ?, deadline_utc = ?, condition_json = ?,
-                    max_sends = max_sends + ?,
+                    title = COALESCE(?, title), max_sends = max_sends + ?,
                     lease_owner = NULL, lease_until_utc = NULL,
                     lease_generation = lease_generation + 1,
                     state_version = state_version + 1,
@@ -2023,6 +2027,7 @@ class BridgeStore:
                     eff_next_eval,
                     eff_deadline,
                     json.dumps(cond_obj, ensure_ascii=False) if cond_obj is not None else fu["condition_json"],
+                    clean_title,
                     int(extend_send_budget),
                     now_iso,
                     followup_id,

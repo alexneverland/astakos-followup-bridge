@@ -404,6 +404,8 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         # calendar event, unknown responsibility or vague/pending mention
         # must not turn into a reminder merely because it has a date.
         start = data.get("start_at")
+        if start is None:
+            _, start = extract_json_path(data, "event.start_at")
         attendance = (prefix == "followup_v1."
                       and data.get("responsibility") == "owner"
                       and status in CONFIRMED_APPOINTMENT_STATUSES
@@ -416,7 +418,9 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                for found, raw in [extract_json_path(data, field)] if found and raw is not None]
     valid_until = _instant(fact.get("valid_until"))
     start_date = data.get("start_at")
-    if (prefix == "followup_v1." and len(present) == 1 and present[0][0] == "start_at"
+    if start_date is None:
+        _, start_date = extract_json_path(data, "event.start_at")
+    if (prefix == "followup_v1." and len(present) == 1 and present[0][0] in {"start_at", "event.start_at"}
             and isinstance(start_date, str) and EVENT_DATE.fullmatch(start_date)):
         zone_name = data.get("timezone", structured.get("timezone"))
         outcome, reason, next_at, policy_expiry = _date_recheck(
@@ -440,8 +444,9 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         checks = [entry for entry in present if entry[0] in {"check_at", "recheck_at"}]
         etas = [entry for entry in present if entry[0] == "eta"]
         fields = {entry[0] for entry in present}
-        if (fields <= {"start_at", "check_at", "recheck_at", "eta"}
-                and "start_at" in fields and len(checks) <= 1 and (checks or etas)):
+        if (fields <= {"start_at", "event.start_at", "check_at", "recheck_at", "eta"}
+                and len(fields & {"start_at", "event.start_at"}) == 1
+                and len(checks) <= 1 and (checks or etas)):
             # An explicit recheck wins over an expected arrival/reply time.
             # Do not silently schedule an imprecise secondary anchor or conflicting aliases.
             if any(_instant(entry[3]) is None for entry in checks + etas):
