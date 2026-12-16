@@ -299,6 +299,147 @@ class M5CandidateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_args("confirm_schedule", {**args, "expected_revision": True})
 
+    def test_confirm_explicit_schedule_rearms_reconciled_race_and_rejects_exhausted_or_held(self):
+        # Case 1: Reconciler runs BEFORE CandidateProcessor.tick(), leaving sends_count == max_sends == 1.
+        p = self.profile
+        p.enable()
+        first_due = "2026-12-11T08:03:00+00:00"
+        env = {"category": "delivery", "status": "scheduled", "episode_key": "race-rearm",
+               "responsibility": "owner", "check_at": first_due}
+        f1 = p.add("race_rearm", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        [row] = p.rows()
+        fid = row["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(10)
+        new_due = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(microsecond=0).isoformat()
+        f2 = p.update(f1, "race_rearm", {"followup_v1": {**env, "check_at": new_due}})
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.wake(), "quiet")
+            pre_tick = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((pre_tick["bound_fact_id"], pre_tick["bound_revision"],
+                              pre_tick["sends_count"], pre_tick["max_sends"]), (f2, 2, 1, 1))
+        with p.open(interactive=True) as (_, store, _, runner):
+            res = run_tool("confirm_schedule", {"fact_id": f2, "expected_revision": 2},
+                           p.config, p.owner, store, runner)
+            self.assertEqual(res["status"], "enrolled", res)
+            self.assertEqual(res["next_eval_at"], new_due)
+            after = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((after["sends_count"], after["max_sends"]), (1, 2))
+            self.assertEqual(runner.transport.calls, [])
+
+        # Case 2: Lifetime ceiling reached (sends_count == max_sends == 10) must never report enrolled or raise max_sends.
+        with p.open() as (_, store, _, _):
+            with store._conn:
+                store._conn.execute("UPDATE followups SET sends_count=10, max_sends=10 WHERE id=?", (fid,))
+        p.advance(10)
+        third_due = (datetime.now(timezone.utc) + timedelta(hours=3)).replace(microsecond=0).isoformat()
+        f3 = p.update(f2, "race_rearm", {"followup_v1": {**env, "check_at": third_due}})
+        with p.open(interactive=True) as (_, store, _, runner):
+            exhausted = run_tool("confirm_schedule", {"fact_id": f3, "expected_revision": 3},
+                                 p.config, p.owner, store, runner)
+            self.assertEqual(exhausted, {"status": "not_enrolled", "reason": "max_sends_reached"})
+            row3 = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((row3["sends_count"], row3["max_sends"]), (10, 10))
+            self.assertEqual(runner.transport.calls, [])
+
+        # Case 3: Pending restore-divergence hold cannot report enrolled.
+        with p.open() as (_, store, _, _):
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE followups SET sends_count=1, max_sends=2 WHERE id=?", (fid,),
+                )
+            store.transition_status(
+                fid, "active", ctx=p.owner, actor="reconciler",
+                record_event_if_same_status=True,
+                event_type="ASTAKOS_RESTORE_DETECTED", reason="restore_detected", now=p.now,
+            )
+            self.assertTrue(store.has_pending_restore_divergence(fid, ctx=p.owner))
+        with p.open(interactive=True) as (_, store, _, runner):
+            held = run_tool("confirm_schedule", {"fact_id": f3, "expected_revision": 3},
+                            p.config, p.owner, store, runner)
+            self.assertEqual(held, {"status": "not_enrolled", "reason": "restore_divergence_hold"})
+
+    def test_confirm_explicit_schedule_enrolls_telegram_scoped_reminder_with_include_unscoped_false(self):
+        require_paired = os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1"
+        try:
+            from astakos_memory import AstakosMemoryProvider
+            has_explicit_tool = any(
+                s.get("name") == "astakos_schedule_reminder"
+                for s in AstakosMemoryProvider().get_tool_schemas()
+            )
+        except ImportError:
+            has_explicit_tool = False
+        if require_paired:
+            self.assertTrue(has_explicit_tool)
+        if not has_explicit_tool:
+            return
+
+        p = self.profile
+        # Keep automatic_include_unscoped = False (the production default).
+        scoped_settings = {**SETTINGS, "automatic_include_unscoped": False}
+        p.config = Companion.load(p.home, scoped_settings.get)
+        p.enable()
+
+        # Unrelated unscoped fact must remain excluded when automatic_include_unscoped=False.
+        unrelated_id = p.add("unrelated_unscoped_pending")
+        self.assertIsNone(p.memory._active_fact_by_id(unrelated_id, p.memory_scope)["applicable_channel"])
+
+        # Explicit Telegram DM reminder via astakos_schedule_reminder gets applicable_channel="telegram"
+        # and enrolls cleanly via bridge_confirm_schedule without widening automatic_include_unscoped.
+        provider = AstakosMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider.initialize(
+            "explicit-scope-session", hermes_home=str(p.home), platform="telegram",
+            gateway_session_key=KEY, is_multiplexed=True,
+            embedder=_SyntheticEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}',
+        )
+        provider.on_turn_start(
+            1, "Remind me to send the invoice in two hours.",
+            author_id="555000111", platform="telegram", session_id="explicit-scope-session", caller_gsk=KEY,
+        )
+        receipt = json.loads(provider.handle_tool_call(
+            "astakos_schedule_reminder",
+            {"action": "create", "content": "Send the invoice.", "title": "Invoice dispatch",
+             "delay_seconds": 7200},
+            caller_gsk=KEY, session_id="explicit-scope-session",
+        ))
+        self.assertEqual(receipt["status"], "committed", receipt)
+        saved = p.memory._active_fact_by_id(receipt["id"], p.memory_scope)
+        self.assertEqual(saved["applicable_channel"], "telegram")
+
+        with p.open(interactive=True) as (_, store, _, runner):
+            confirmed = run_tool(
+                "confirm_schedule",
+                {"fact_id": receipt["id"], "expected_revision": receipt["revision"]},
+                p.config, p.owner, store, runner,
+            )
+            self.assertEqual(confirmed["status"], "enrolled", confirmed)
+            self.assertEqual(confirmed["delivery_channel"], "telegram")
+        self.assertEqual({r["bound_fact_id"] for r in p.rows()}, {receipt["id"]})
+
+        # An unscoped explicit reminder (e.g. legacy or desktop-created) must fail closed clearly
+        # instead of reporting endless awaiting_reconciliation when include_unscoped=False.
+        unscoped_id = p.add("legacy_unscoped_scheduled", {"followup_v1": {
+            "category": "task", "status": "scheduled", "episode_key": "legacy-unscoped",
+            "responsibility": "owner", "check_at": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(),
+        }})
+        with p.open(interactive=True) as (_, store, _, runner):
+            unscoped_res = run_tool(
+                "confirm_schedule", {"fact_id": unscoped_id, "expected_revision": 1},
+                p.config, p.owner, store, runner,
+            )
+            self.assertEqual(unscoped_res, {"status": "not_enrolled", "reason": "unscoped_facts_not_enabled"})
+
     def test_responsibility_prevents_duplicate_agent_work_and_preserves_owner_tasks(self):
         p = self.profile
         p.enable()

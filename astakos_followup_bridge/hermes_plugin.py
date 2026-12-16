@@ -122,7 +122,7 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
             return None
         return fact
 
-    def receipt(fact, grant):
+    def matching_row(fact, grant):
         if not fact or not grant:
             return None
         scope = replace(ctx, scheduled_review_only=True, candidate_grant=grant)
@@ -133,6 +133,13 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
         if (row["status"] != "active" or row["bound_revision"] != rev
                 or row["bound_content_sha256"] != fact["content_sha256"]
                 or row["bound_structured_sha256"] != fact["structured_sha256"]):
+            return None
+        return row
+
+    def receipt(fact, grant):
+        row = matching_row(fact, grant)
+        if (not row or int(row["sends_count"] or 0) >= int(row["max_sends"] or 0)
+                or store.has_pending_restore_divergence(row["id"], ctx=ctx)):
             return None
         return {"status": "enrolled", "id": row["id"], "fact_id": fid, "revision": rev,
                 "next_eval_at": row["next_eval_at_utc"],
@@ -153,6 +160,8 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
     result = receipt(fact, grant)
     if result:
         return result
+    if not fact.get("applicable_channel") and not config.automatic.include_unscoped:
+        return {"status": "not_enrolled", "reason": "unscoped_facts_not_enabled"}
     # The same bounded transaction the five-minute job would run. No direct
     # creation, no cursor shortcut, no LLM/review/dispatch. A backlog or hold
     # remains pending and is never falsely reported as enrolled.
@@ -163,7 +172,15 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
         return {"status": "rejected", "reason": "schedule_unavailable_or_stale"}
     if not grant:
         return {"status": "not_enrolled", "reason": "automatic_enrollment_not_authorized"}
-    return receipt(fact, grant) or {"status": "awaiting_reconciliation", "fact_id": fid, "revision": rev}
+    result = receipt(fact, grant)
+    if result:
+        return result
+    row = matching_row(fact, grant)
+    if row and store.has_pending_restore_divergence(row["id"], ctx=ctx):
+        return {"status": "not_enrolled", "reason": "restore_divergence_hold"}
+    if row and int(row["sends_count"] or 0) >= int(row["max_sends"] or 0):
+        return {"status": "not_enrolled", "reason": "max_sends_reached"}
+    return {"status": "awaiting_reconciliation", "fact_id": fid, "revision": rev}
 
 
 def run_tool(operation, args, config, ctx, store, runner, *, policy_loader=None):

@@ -1,6 +1,6 @@
 # Installation: dev11
 
-This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and [Astakos Memory beta.9 recommended](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.9). Install and verify Memory first. Marketplace admission has not occurred; the release requires manual setup.
+This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-beta.9` or newer; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 

@@ -15,7 +15,7 @@ Historical M4 procedures below describe the shadow foundation; for current dev11
 
 Pass evaluation times and deadlines in ISO 8601 with an explicit UTC offset. With Athens timezone data installed, offset-free inputs use Europe/Athens. A system without that data requires an explicit offset and stores the scheduling timezone as UTC.
 
-The profile selected by the cron subprocess must match the one containing the script. The default profile and a profile launched with its own `HERMES_HOME` fit that condition. A routed profile whose subprocess inherits a different home fails closed. Validate this prerequisite before scheduling on a routed gateway. The verified interactive route is Telegram. WhatsApp requires exact agreement among the runtime DM actor, chat ID, and owner link.
+The profile selected by the cron subprocess must match the one containing the script. The default profile and a profile launched with its own `HERMES_HOME` fit that condition. A routed profile whose subprocess inherits a different home fails closed. Validate this prerequisite before scheduling on a routed gateway. Live delivery, M5 enrollment, and `bridge_confirm_schedule` are Telegram-only; WhatsApp supports interactive follow-up management tools when the paired Memory turn policy validates exact agreement among the runtime DM actor, chat ID, session key, and `owner-links.json`. Always upgrade Astakos Memory before upgrading Bridge so the paired turn policy is present.
 
 ## Shadow observation
 

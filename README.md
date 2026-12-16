@@ -30,7 +30,7 @@ Independent community pre-release. Not an official Nous Research product or an a
 
 ## Before you install
 
-- Requires a compatible Hermes installation and Astakos Memory beta.5–beta.9 (beta.9 recommended). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.
+- Requires a compatible Hermes installation and the paired Astakos Memory build (upgrade Memory before Bridge; cron/shadow/slash-command operation remains schema-v3 compatible with `v0.2.0-beta.5`–`beta.9`, while Bridge agent write tools fail closed unless paired Memory `batch_confirmation` is installed). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.
 - Reads authorized structured facts and curator log entries from the Memory database; reads Autonomous state for overlap diagnostics if available. Writes its own local Bridge SQLite journal.
 - Eligible due previews may be sent to the configured Hermes inference provider. A live, explicitly consented SEND uses the Hermes CLI to deliver a bounded message to the verified owner's Telegram DM. Network delivery is not exactly-once; ambiguous outcomes are held rather than automatically retried.
 - The manual setup installs local script launchers and provisions a paused cron job; it does not install a daemon or start sending on its own. No external credential files are read directly by Bridge code; the current cron adapter delegates profile environment loading to Hermes. Current pre-releases use some internal Hermes APIs and are not yet catalog-ready.
@@ -42,7 +42,7 @@ The self-contained Hermes companion defaults to shadow mode (`live_delivery_enab
 
 See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), [installation and rollback guide](docs/M4_ROLLOUT.md), [M5 architecture](docs/M5_ARCHITECTURE.md), and [M5 benchmark](docs/M5_BENCHMARK.md).
 
-Optional [notification details](docs/NOTIFICATION-RENDERING.md) and conversational questions are disabled by default; enabling them can reveal sensitive subjects/times in the linked Telegram DM and requires fresh live consent. The current development tree adds explicit scheduling receipt verification via bridge_confirm_schedule, configurable quiet hours/cooldown and receipt-bound grouped replies with the paired Memory provider. Enrollment is not delivery; actual dispatch depends on the scheduler and gates. These changes are newer than the published dev11 tag.
+Optional [notification details](docs/NOTIFICATION-RENDERING.md) and conversational questions are disabled by default; enabling them can reveal sensitive subjects/times in the linked Telegram DM and requires fresh live consent. The current development tree adds explicit scheduling receipt verification via `bridge_confirm_schedule` (verifying remaining send budget and reporting `max_sends_reached`, `restore_divergence_hold`, or `unscoped_facts_not_enabled` cleanly), WhatsApp DM interactive tool parity via the paired Memory turn policy (keeping live delivery, M5 enrollment, and `bridge_confirm_schedule` Telegram-only), configurable quiet hours/cooldown and receipt-bound grouped replies with the paired Memory provider. Enrollment is not delivery; actual dispatch depends on the scheduler and gates. These changes are newer than the published dev11 tag.
 
 ### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev11`)
 
