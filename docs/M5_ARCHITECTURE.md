@@ -60,7 +60,10 @@ canonicalized categories across aliases), can add one send allowance (within the
 existing ten-send ceiling). The previous successful receipt and exact recipient
 must be verified both by CandidateProcessor (bound on `CandidateReadScope`) and
 inside the Bridge store's `rebind_followup` transaction (requiring exact
-non-empty recipient match with no prefix-only fallback). The new check must have been in the future at the
+non-empty recipient match with no prefix-only fallback). The exact successful
+attempt's claim time and sent fact revision allow a request recorded while that
+delivery was in flight to rearm after finalization. A claim alone cannot rearm.
+The new check must have been in the future at the
 durable creation time of the confirmed revision that introduced it (not
 necessarily at the first processing tick). A bounded reciprocal lineage walk can
 prove that timestamp even after a later text-only revision; every revision in
@@ -72,7 +75,7 @@ rechecks so execution order cannot lose a reschedule.
 A late tick follows the existing eligibility, expiry, gate and delivery
 rules. For a preparation-required appointment with a precise event start,
 the event start (not an earlier check-in) is the expiry boundary, enforced
-both by the gate and the final pre-send verifier. Existing deadline and
+by schedule confirmation, the delivery gate and the final pre-send verifier. Existing deadline and
 fact-validity limits still apply. The allowance is added atomically with the candidate rebind;
 the existing CAS, lease, restore, owner grant, quiet-hour, cooldown and final
 transport fences still apply. Text-only revisions, repeated ticks, policy/ETA

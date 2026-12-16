@@ -111,13 +111,27 @@ class Companion:
         )
 
     def interactive_context(
-        self, platform: str, chat_type: str, actor: str, key: str, chat_id: str,
+        self, platform: str, chat_type: str, actor: str, key: str, chat_id: str, *, source=None,
     ) -> BridgeAccessContext:
         if (
             platform != self.channel or chat_type != "dm" or actor != self.recipient
             or chat_id != actor or not key or resolve_verified_channel(platform, key) != platform
-            or key.split(":")[4] != chat_id
         ):
+            raise PermissionError("unauthorized")
+        route_chat = key.split(":", 4)[4]
+        if platform == "whatsapp" and not (actor.isascii() and actor.isdigit() and route_chat == actor):
+            try:
+                from gateway.session import SessionSource
+                from gateway.session_identity import receiving_bridge_home
+                from gateway.whatsapp_identity import canonical_whatsapp_identifier
+                if (not isinstance(source, SessionSource) or source.is_bot
+                        or getattr(source.platform, "value", "") != platform or source.chat_type != "dm"
+                        or str(source.chat_id) != chat_id or str(source.user_id) != actor
+                        or route_chat != canonical_whatsapp_identifier(chat_id, receiving_bridge_home(source))):
+                    raise PermissionError("unauthorized")
+            except ImportError as exc:
+                raise PermissionError("unauthorized") from exc
+        elif route_chat != chat_id:
             raise PermissionError("unauthorized")
         owner = self.links().resolve_owner(platform, actor, gateway_session_key=key)
         if owner != self.owner:

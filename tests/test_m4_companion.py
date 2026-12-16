@@ -1621,6 +1621,65 @@ class M4CompanionTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires the actual Hermes interpreter")
 class HermesRuntimeTests(unittest.TestCase):
+    def test_native_whatsapp_jid_requires_exact_linked_dm_and_paired_turn(self):
+        from astakos_memory import AstakosMemoryProvider, batch_confirmation
+        from gateway.config import Platform
+        from gateway.platforms.event import MessageEvent
+        from gateway.session import SessionSource, build_session_key
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            token = set_hermes_home_override(home)
+            self.addCleanup(reset_hermes_home_override, token)
+            (home / "astakos_memory").mkdir()
+            number = "306900000111"
+            jid = number + "@s.whatsapp.net"
+            (home / "astakos_memory" / "owner-links.json").write_text(
+                canonical({"whatsapp": {jid: "owner_1", number + "@lid": "owner_2"}}), encoding="utf-8",
+            )
+            settings = {**SETTINGS, "channel": "whatsapp", "recipient": jid}
+            config = Companion.load(home, settings.get)
+            source = SessionSource(platform=Platform.WHATSAPP, chat_type="dm", chat_id=jid, user_id=jid)
+            key = build_session_key(source)
+            self.assertEqual(key, f"agent:main:whatsapp:dm:{number}")
+            self.assertEqual(config.interactive_context("whatsapp", "dm", jid, key, jid, source=source).owner_user_id,
+                             "owner_1")
+            provider = AstakosMemoryProvider()
+            try:
+                provider.initialize("wa-jid-session", hermes_home=str(home), platform="whatsapp",
+                                    gateway_session_key=key, is_multiplexed=True,
+                                    embedder=_SyntheticEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}')
+                plugin = Mock()
+                plugin.get_config = settings.get
+                with (patch("plugins.memory.import_provider_module", return_value=batch_confirmation),
+                      patch("astakos_followup_bridge.hermes_plugin.run_tool", return_value={"status": "executed"}) as mutate):
+                    register(plugin)
+                    cancel = next(call.args[3] for call in plugin.register_tool.call_args_list
+                                  if call.args[0] == "bridge_cancel")
+                    for actor, chat, kind, event_id, outcome in (
+                        (jid, jid, "dm", "200", "executed"),
+                        (number + "@lid", jid, "dm", "200", "unauthorized"),
+                        (jid, number + "@lid", "dm", "200", "unauthorized"),
+                        (jid, jid, "group", "200", "unauthorized"),
+                        (jid, jid, "dm", "201", "unauthorized"),
+                    ):
+                        with self.subTest(actor=actor, chat=chat, kind=kind, event_id=event_id):
+                            event = MessageEvent(text="Synthetic reply", source=source, message_id=event_id)
+                            tokens = set_session_vars(platform="whatsapp", chat_id=chat, chat_type=kind,
+                                                      user_id=actor, actor_id=actor, message_id="200",
+                                                      session_id="wa-jid-session", session_key=key, turn_event=event)
+                            try:
+                                provider.on_turn_start(1, event.text, author_id=actor, platform="whatsapp",
+                                                       session_id="wa-jid-session", caller_gsk=key)
+                                self.assertEqual(json.loads(cancel({"id": "synthetic"}))["status"], outcome)
+                            finally:
+                                clear_session_vars(tokens)
+                    mutate.assert_called_once()
+            finally:
+                provider.shutdown()
+
     def test_discovery_registry_command_and_paused_job_on_real_hermes(self):
         from cron.jobs import list_jobs
         from cron.monitor import hash_monitor_output

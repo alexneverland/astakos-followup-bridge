@@ -298,6 +298,14 @@ def _parse_aware_utc_dt(raw: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def event_policy_expired(condition: Mapping[str, Any], now: datetime) -> bool:
+    raw = condition.get("event_policy_expiry")
+    if raw is None:
+        return False
+    boundary = _parse_aware_utc_dt(raw)
+    return boundary is None or boundary <= now
+
+
 def _extract_category(fu: Mapping[str, Any]) -> str:
     cond = fu.get("condition") if isinstance(fu.get("condition"), Mapping) else {}
     for raw in (
@@ -425,11 +433,8 @@ class SendGate:
         if deadline_utc and str(deadline_utc) <= now_iso and not send_on_deadline:
             return _dec("expired", "followup_deadline_passed")
 
-        policy_expiry_raw = cond.get("event_policy_expiry")
-        if policy_expiry_raw is not None:
-            policy_expiry_dt = _parse_aware_utc_dt(policy_expiry_raw)
-            if policy_expiry_dt is None or policy_expiry_dt <= now_dt:
-                return _dec("expired", "event_policy_boundary_passed")
+        if event_policy_expired(cond, now_dt):
+            return _dec("expired", "event_policy_boundary_passed")
 
         if status in {"needs_recheck", "needs_rebind_review"}:
             return _dec("held_recheck", f"followup_status:{status}")

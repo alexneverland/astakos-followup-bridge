@@ -129,7 +129,7 @@ def is_owner_scheduled_recheck(fact):
     return _owner_check_signature(projected) is not None
 
 
-def confirmed_recheck_anchor(fact, bound, now, read_parent):
+def confirmed_recheck_anchor(fact, bound, now, read_parent, *, attempt_started_at):
     """Prove a changed owner check and the durable revision that introduced it.
 
     Walk only a bounded reciprocal single-parent chain to the last sent source.
@@ -138,8 +138,10 @@ def confirmed_recheck_anchor(fact, bound, now, read_parent):
     """
     signature = _owner_check_signature(fact)
     sent_id = bound["last_sent_fact_id"]
-    sent_at = _instant(bound["last_sent_at_utc"])
-    if (signature is None or sent_at is None or not sent_id or fact.get("status") != "active"
+    started_at = _instant(attempt_started_at)
+    finished_at = _instant(bound["last_sent_at_utc"])
+    if (signature is None or started_at is None or finished_at is None
+            or not started_at <= finished_at <= now or not sent_id or fact.get("status") != "active"
             or fact.get("verification_state") != "user_confirmed" or fact.get("source_veto")
             or int(fact["revision"]) <= int(bound["last_sent_revision"] or 0)):
         return None
@@ -174,7 +176,7 @@ def confirmed_recheck_anchor(fact, bound, now, read_parent):
             prior = [_instant(old[k]) for k in ("check_at", "recheck_at") if k in old]
             recorded_at = _instant(origin.get("created_at"))
             if (len(prior) > 1 or any(v is None or v == requested_at for v in prior)
-                    or recorded_at is None or not sent_at <= recorded_at <= now
+                    or recorded_at is None or not started_at <= recorded_at <= now
                     or requested_at <= recorded_at):
                 return None
             return requested_at
