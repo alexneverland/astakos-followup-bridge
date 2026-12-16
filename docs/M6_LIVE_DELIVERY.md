@@ -7,8 +7,8 @@ The configured Hermes profile keeps cron output local. An approved SEND from the
 | Personal Telegram DM, groups off, Europe/Athens | Same configured DM, verified against Astakos owner links. Europe/Athens default. |
 | Quiet 23:00–08:00, cooldown 90 minutes | Defaults are the same, but the Bridge can independently configure quiet hours and cooldown. A zero cooldown removes the owner-wide time interval, not delivery fencing. Autonomous overlap and counterfactual holds are diagnostic. |
 | One DM, up to 3 topics and 6 nonblank lines. The review prompt asks for short owner-language messages. 1,200 characters is the stored-text cap. | Same topic and line limits, isolated by verified destination and fact scope. A deterministic Greek/English summary starts with `Astakos ·` and enforces a 1,200-character outbound cap. |
-| Send schedules a revisit after 24 hours. Silent checks back off 1, 2, 4 and 7 days, or use a specified snooze. Repeated notifications need new information. | Live skips use 1, 2, 4 and 7 days. Review snooze remains 15 minutes to 24 hours. An automatic item sends at most once. Confirmed source closure is reconciled. |
-| Feedback in a 30-day window mutes the motivation category after one annoyed or three ignored. Later conversation supplies accepted, useless and other feedback. | Owner commands mute/unmute Bridge categories and resolve/cancel items. Review has authorized fact evidence and a preview. Automatic conversation-feedback scoring, timed auto-mutes and repeat reminders are outside this pipeline. |
+| Send schedules a revisit after 24 hours. Silent checks back off 1, 2, 4 and 7 days, or use a specified snooze. Repeated notifications need new information. | Live skips use 1, 2, 4 and 7 days. Review snooze remains 15 minutes to 24 hours. An automatic item starts with one send allowance. Verified explicit owner rechecks can add one allowance under the existing lifetime ceiling. Confirmed source closure is reconciled. |
+| Feedback in a 30-day window mutes the motivation category after one annoyed or three ignored. Later conversation supplies accepted, useless and other feedback. | Owner commands mute/unmute Bridge categories and resolve/cancel items. Review has authorized fact evidence and a preview. Automatic conversation-feedback scoring and timed auto-mutes are outside this pipeline; explicit verified owner rechecks are supported. |
 
 Review consumes SEND once with the existing generation and row-version CAS. The M3 runner only considers the approved IDs and rechecks the reviewed row on lease acquisition. Immediately before transport it revalidates the source revision, event-policy expiry, dependency, reservation, recipient, current owner link, live permission, and any M5 grant and enrollment. An uncertain RPC result is quarantined. Turning live off blocks subsequent dispatches. A Telegram RPC already in flight may still complete.
 
@@ -69,10 +69,7 @@ the existing immutable SENT event. No schema migration or additional private
 prose is needed, and messages up to `max_message_chars` remain verifiable even
 when `last_sent_summary` is truncated to 240 characters. A partial, truncated
 or legacy unordered batch cannot establish contextual write authority in
-Memory. Memory's optional numeric selection syntax remains available, but newer
-Memory builds can also interpret natural replies using independently agreeing
-semantic decisions on the exact ordered receipt. No new Bridge AI calls are
-needed. The old unordered/partial receipt fail-closed boundary still applies.
+Memory. Memory's optional numeric selection syntax remains available; newer Memory builds use the primary model's natural-language interpretation, structural evidence validation and one host-authorized confirmation of the exact ordered receipt. No independent auxiliary semantic vote or new Bridge AI call is required. The old unordered/partial receipt fail-closed boundary still applies.
 Single-item notifications are unchanged (and also record `message_sha256` on
 `SENT` events).
 
@@ -84,3 +81,7 @@ Bridge slash commands for manual control, including `/bridge resolve ID`,
 independent operator actions. A confirmed Memory change does not enroll or send
 a delivery. Bridge still runs its reconciliation, owner-grant and final
 transport checks.
+
+## Explicit schedule receipt verification (development)
+
+The optional `bridge_confirm_schedule` tool can verify enrollment for the exact ID and revision returned by `astakos_schedule_reminder` in the same authorized Telegram turn. It can run at most one ordinary bounded candidate pass, never dispatches, never changes grants, and never increases send allowances outside the verified rearming path (`max_sends` exhausted returns `not_enrolled` with `max_sends_reached`; a restore hold returns `restore_divergence_hold`; an unscoped fact when `automatic_include_unscoped` is false returns `unscoped_facts_not_enabled`). Explicit reminders remain channel-neutral for the linked owner; enabling their automatic enrollment requires the existing unscoped-tracking opt-in, not a hidden channel restriction. Use the existing host tool registry if deferred. A result of `enrolled` confirms an active current follow-up with remaining send budget (`sends_count < max_sends`), not that any message has been delivered. The polling interval, quiet hours, current owner grant and delivery barriers still apply.

@@ -38,7 +38,7 @@ A v5 runtime refuses v6. Take a consistent offline Bridge backup before the upgr
 
 ## Isolated installation, then approved shadow rollout
 
-1. Release version is **`0.1.0.dev11`**, with Python package metadata (`pyproject.toml`, `astakos_followup_bridge/__init__.py`) and `plugin.yaml` updated together. Self-contained profile installation (`integration/hermes/` copied into `$ProfileHome`) remains the preferred Hermes deployment method.
+1. Release version is **`0.1.0.dev12`**, with Python package metadata (`pyproject.toml`, `astakos_followup_bridge/__init__.py`) and `plugin.yaml` updated together. Self-contained profile installation (`integration/hermes/` copied into `$ProfileHome`) remains the preferred Hermes deployment method.
 2. Follow [the self-contained copy procedure](M4_ROLLOUT.md). Deploy the manifest, entrypoint, whole Bridge package, and all three launchers as one staged unit. The Windows manifest declares `tzdata>=2024.1`. Resolve the declared dependency in the selected Hermes dependency environment and check `ZoneInfo("Europe/Athens")`. Plugin discovery reports missing requirements. It does not install them by itself.
 3. For an isolated smoke test use synthetic facts, an isolated Hermes home and a mock model. Confirm the v6 migration, discovery and manual shadow enrollment. M5 uses the same script-only job. Keep existing cron schedules and all delivery lanes as configured.
 4. After authorization for production installation, take the Bridge snapshot and deploy with the automatic flags `false`. Verify manual M4 smoke checks and then enable the profile ceilings required for the chosen policy. Optionally select unscoped owner-authored records and the exact category delays. In the linked Telegram DM, run `/bridge auto enable enroll` once for that policy. Verify with `/bridge auto status`; use `/bridge auto off` to revoke.
@@ -60,7 +60,10 @@ canonicalized categories across aliases), can add one send allowance (within the
 existing ten-send ceiling). The previous successful receipt and exact recipient
 must be verified both by CandidateProcessor (bound on `CandidateReadScope`) and
 inside the Bridge store's `rebind_followup` transaction (requiring exact
-non-empty recipient match with no prefix-only fallback). The new check must have been in the future at the
+non-empty recipient match with no prefix-only fallback). The exact successful
+attempt's claim time and sent fact revision allow a request recorded while that
+delivery was in flight to rearm after finalization. A claim alone cannot rearm.
+The new check must have been in the future at the
 durable creation time of the confirmed revision that introduced it (not
 necessarily at the first processing tick). A bounded reciprocal lineage walk can
 prove that timestamp even after a later text-only revision; every revision in
@@ -72,7 +75,7 @@ rechecks so execution order cannot lose a reschedule.
 A late tick follows the existing eligibility, expiry, gate and delivery
 rules. For a preparation-required appointment with a precise event start,
 the event start (not an earlier check-in) is the expiry boundary, enforced
-both by the gate and the final pre-send verifier. Existing deadline and
+by schedule confirmation, the delivery gate and the final pre-send verifier. Existing deadline and
 fact-validity limits still apply. The allowance is added atomically with the candidate rebind;
 the existing CAS, lease, restore, owner grant, quiet-hour, cooldown and final
 transport fences still apply. Text-only revisions, repeated ticks, policy/ETA

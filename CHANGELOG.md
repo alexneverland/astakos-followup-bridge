@@ -2,6 +2,18 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [Unreleased]
+
+## [0.1.0.dev12] - 2026-12-16
+
+- Optional conversational questions and owner/agent/unknown responsibility boundary.
+- Immutable ordered batch receipt evidence, paired Memory confirmation fences and verified explicit owner rechecks after successful delivery.
+- Profile-configurable quiet hours and owner cooldown, including a zero interval without weakening delivery fencing.
+- Verify same-turn explicit Memory scheduling through the bounded bridge_confirm_schedule enrollment check. Require remaining send allowance and no restore-divergence hold before reporting enrolled, distinguish exhausted send budgets (`max_sends_reached`), restore holds (`restore_divergence_hold`), and disabled unscoped tracking (`unscoped_facts_not_enabled`), and preserve Reconciler-before-CandidateProcessor rearming without changing grants or increasing send budgets outside verified rearming.
+- Align paired agent-write authorization across verified linked Telegram and WhatsApp DMs (keeping live delivery, M5 enrollment, and `bridge_confirm_schedule` Telegram-only), and document upgrading Astakos Memory before Bridge.
+- Rearm a verified new schedule once when a successful in-flight delivery finalizes after the reschedule; preserve the lifetime send ceiling and uncertain-delivery quarantine. Match native WhatsApp canonical DM routing and reject expired appointment enrollment at the delivery boundary.
+- No schema migration or automatic live activation. Actual grouped approval and clean-host distribution remain verification gates.
+
 ## [0.1.0.dev11] - Verified notification details (2026-12-13)
 
 - With explicit opt-in and renewed live consent, render bounded subjects and typed event times from authorized current owner-confirmed follow-up facts. Old or invalid titles retain the generic fallback.

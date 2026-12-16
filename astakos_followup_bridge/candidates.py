@@ -6,7 +6,7 @@ import json
 from uuid import uuid4
 
 from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_current
-from .bridge_store import OPEN_STATUSES, utc_now
+from .bridge_store import OPEN_STATUSES, successful_attempt_started_at, utc_now
 from .candidate_rules import (
     CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
     canonical, classify, fingerprint, confirmed_recheck_anchor,
@@ -587,18 +587,13 @@ class CandidateProcessor:
             return False
         # The receipt must still be a proven successful delivery, not a
         # claim/uncertain attempt or a stale receipt from another recipient.
-        receipt = conn.execute(
-            """SELECT COUNT(*) FROM delivery_attempts
-               WHERE followup_id=? AND status='sent' AND bound_fact_id=?
-                 AND bound_revision=? AND message_id=? AND finished_at_utc=?
-                 AND target_channel=? AND target_recipient=?""",
-            (bound["id"], bound["last_sent_fact_id"], bound["last_sent_revision"],
-             bound["last_sent_msg_id"], bound["last_sent_at_utc"], scope.ctx.verified_channel,
-             expected_recipient),
-        ).fetchone()[0]
-        if receipt != 1:
+        attempt_started_at = successful_attempt_started_at(conn, bound, expected_recipient)
+        if attempt_started_at is None:
             return False
-        return confirmed_recheck_anchor(fact, bound, now, lambda fid: self._fact(scope, fid)) is not None
+        return confirmed_recheck_anchor(
+            fact, bound, now, lambda fid: self._fact(scope, fid),
+            attempt_started_at=attempt_started_at,
+        ) is not None
 
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(

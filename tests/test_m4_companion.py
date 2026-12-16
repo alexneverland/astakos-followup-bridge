@@ -915,6 +915,103 @@ class M4CompanionTests(unittest.TestCase):
             with patch.object(policy, "_host_session_id", return_value="new-session"):
                 self.assertFalse(hermes_plugin._agent_write_allowed(access))
 
+    def test_whatsapp_paired_turn_verdict_enables_interactive_writes_only(self):
+        from astakos_followup_bridge import hermes_plugin
+        require_paired = os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1"
+        try:
+            from astakos_memory import AstakosMemoryProvider, batch_confirmation as policy
+        except ImportError:
+            if require_paired:
+                self.fail("Paired Memory provider missing")
+            self.skipTest("older pinned Memory has no shared turn policy")
+        if not hasattr(policy, "host_dm_matches"):
+            if require_paired:
+                self.fail("Paired Memory missing WhatsApp turn policy support")
+            self.skipTest("older pinned Memory has no WhatsApp turn policy")
+
+        wa_actor = "306900000111"
+        wa_key = f"agent:main:whatsapp:dm:{wa_actor}"
+        (self.home / "astakos_memory" / "owner-links.json").write_text(
+            json.dumps({"telegram": {"555000111": "owner_1"}, "whatsapp": {wa_actor: "owner_1"}}),
+            encoding="utf-8",
+        )
+        wa_settings = {**SETTINGS, "channel": "whatsapp", "recipient": wa_actor, "live_delivery_enabled": False}
+        with self.assertRaises(SetupNeeded):
+            Companion.load(self.home, {**wa_settings, "live_delivery_enabled": True}.get)
+        wa_config = Companion.load(self.home, wa_settings.get)
+        wa_access = wa_config.interactive_context("whatsapp", "dm", wa_actor, wa_key, wa_actor)
+        with wa_config.open() as (store, _, _):
+            self.assertEqual(wa_config.live_grant(store), "")
+
+        provider = AstakosMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider.initialize(
+            "wa-bridge-session", hermes_home=str(self.home), platform="whatsapp",
+            gateway_session_key=wa_key, is_multiplexed=True,
+            embedder=_SyntheticEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}',
+        )
+        env_values = {
+            "HERMES_SESSION_PLATFORM": "whatsapp",
+            "HERMES_SESSION_KEY": wa_key,
+            "HERMES_SESSION_ACTOR_ID": wa_actor,
+            "HERMES_SESSION_USER_ID": wa_actor,
+            "HERMES_SESSION_CHAT_ID": wa_actor,
+            "HERMES_SESSION_CHAT_TYPE": "dm",
+            "HERMES_SESSION_ID": "wa-bridge-session",
+            "HERMES_SESSION_MESSAGE_ID": "401",
+            "HERMES_CRON_SESSION": "",
+        }
+        gateway = ModuleType("gateway.session_context")
+        gateway.bound_session_env = lambda name: env_values.get(name, "")
+        plugins = ModuleType("plugins.memory")
+        plugins.import_provider_module = Mock(return_value=policy)
+        constants = ModuleType("hermes_constants")
+        constants.get_hermes_home = lambda: self.home
+
+        ctx = Mock()
+        ctx.get_config = wa_settings.get
+        with (
+            patch.dict(sys.modules, {
+                "gateway": ModuleType("gateway"),
+                "gateway.session_context": gateway,
+                "plugins.memory": plugins,
+                "hermes_constants": constants,
+            }),
+            patch.object(hermes_plugin, "run_tool", return_value={"status": "executed"}) as mutation,
+        ):
+            hermes_plugin.register(ctx)
+            tools = {call.args[0]: call.args[3] for call in ctx.register_tool.call_args_list}
+
+            provider.on_turn_start(
+                1, "Cancel follow-up", author_id=wa_actor, platform="whatsapp",
+                session_id="wa-bridge-session", caller_gsk=wa_key,
+            )
+            self.assertTrue(hermes_plugin._agent_write_allowed(wa_access))
+            self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["status"], "executed")
+            self.assertEqual(mutation.call_count, 1)
+            self.assertEqual(
+                json.loads(tools["bridge_confirm_schedule"]({"fact_id": "synthetic", "expected_revision": 1}))["reason"],
+                "same_turn_schedule_commit_required",
+            )
+
+            # Negative spoofing / group / cron / unlinked cases must fail closed.
+            for label, override_env, author_kwargs, expected in (
+                ("spoofed_actor", {}, {"author_id": "306999999999"},
+                 {"status": "rejected", "reason": "ordinary_turn_write_not_authorized"}),
+                ("group_chat", {"HERMES_SESSION_CHAT_TYPE": "group"}, {"author_id": wa_actor},
+                 {"status": "unauthorized"}),
+                ("cron_turn", {"HERMES_CRON_SESSION": "1"}, {"author_id": wa_actor},
+                 {"status": "unauthorized"}),
+            ):
+                with self.subTest(case=label):
+                    with patch.dict(env_values, override_env):
+                        provider.on_turn_start(
+                            2, "Negative test", platform="whatsapp",
+                            session_id="wa-bridge-session", caller_gsk=wa_key, **author_kwargs,
+                        )
+                        self.assertFalse(hermes_plugin._agent_write_allowed(wa_access))
+                        self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"})), expected)
+
     def test_script_tick_reports_silent_even_on_error_and_never_uses_model_when_idle(self):
         model = Mock()
         with patch("astakos_followup_bridge.hermes_cron.runtime_config", return_value=self.config):
@@ -1524,6 +1621,65 @@ class M4CompanionTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires the actual Hermes interpreter")
 class HermesRuntimeTests(unittest.TestCase):
+    def test_native_whatsapp_jid_requires_exact_linked_dm_and_paired_turn(self):
+        from astakos_memory import AstakosMemoryProvider, batch_confirmation
+        from gateway.config import Platform
+        from gateway.platforms.event import MessageEvent
+        from gateway.session import SessionSource, build_session_key
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            token = set_hermes_home_override(home)
+            self.addCleanup(reset_hermes_home_override, token)
+            (home / "astakos_memory").mkdir()
+            number = "306900000111"
+            jid = number + "@s.whatsapp.net"
+            (home / "astakos_memory" / "owner-links.json").write_text(
+                canonical({"whatsapp": {jid: "owner_1", number + "@lid": "owner_2"}}), encoding="utf-8",
+            )
+            settings = {**SETTINGS, "channel": "whatsapp", "recipient": jid}
+            config = Companion.load(home, settings.get)
+            source = SessionSource(platform=Platform.WHATSAPP, chat_type="dm", chat_id=jid, user_id=jid)
+            key = build_session_key(source)
+            self.assertEqual(key, f"agent:main:whatsapp:dm:{number}")
+            self.assertEqual(config.interactive_context("whatsapp", "dm", jid, key, jid, source=source).owner_user_id,
+                             "owner_1")
+            provider = AstakosMemoryProvider()
+            try:
+                provider.initialize("wa-jid-session", hermes_home=str(home), platform="whatsapp",
+                                    gateway_session_key=key, is_multiplexed=True,
+                                    embedder=_SyntheticEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}')
+                plugin = Mock()
+                plugin.get_config = settings.get
+                with (patch("plugins.memory.import_provider_module", return_value=batch_confirmation),
+                      patch("astakos_followup_bridge.hermes_plugin.run_tool", return_value={"status": "executed"}) as mutate):
+                    register(plugin)
+                    cancel = next(call.args[3] for call in plugin.register_tool.call_args_list
+                                  if call.args[0] == "bridge_cancel")
+                    for actor, chat, kind, event_id, outcome in (
+                        (jid, jid, "dm", "200", "executed"),
+                        (number + "@lid", jid, "dm", "200", "unauthorized"),
+                        (jid, number + "@lid", "dm", "200", "unauthorized"),
+                        (jid, jid, "group", "200", "unauthorized"),
+                        (jid, jid, "dm", "201", "unauthorized"),
+                    ):
+                        with self.subTest(actor=actor, chat=chat, kind=kind, event_id=event_id):
+                            event = MessageEvent(text="Synthetic reply", source=source, message_id=event_id)
+                            tokens = set_session_vars(platform="whatsapp", chat_id=chat, chat_type=kind,
+                                                      user_id=actor, actor_id=actor, message_id="200",
+                                                      session_id="wa-jid-session", session_key=key, turn_event=event)
+                            try:
+                                provider.on_turn_start(1, event.text, author_id=actor, platform="whatsapp",
+                                                       session_id="wa-jid-session", caller_gsk=key)
+                                self.assertEqual(json.loads(cancel({"id": "synthetic"}))["status"], outcome)
+                            finally:
+                                clear_session_vars(tokens)
+                    mutate.assert_called_once()
+            finally:
+                provider.shutdown()
+
     def test_discovery_registry_command_and_paused_job_on_real_hermes(self):
         from cron.jobs import list_jobs
         from cron.monitor import hash_monitor_output
@@ -1642,6 +1798,9 @@ class HermesRuntimeTests(unittest.TestCase):
             token = set_hermes_home_override(home)
             try:
                 argv, env_overlay, err = _script_argv(dummy_script)
+                if err is None and "VIRTUAL_ENV" not in env_overlay:
+                    with patch("hermes_cli._launchers.resolve_store_python", return_value=None):
+                        argv, env_overlay, err = _script_argv(dummy_script)
             finally:
                 reset_hermes_home_override(token)
             self.assertIsNone(err)

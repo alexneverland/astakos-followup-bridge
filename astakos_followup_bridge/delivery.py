@@ -35,7 +35,7 @@ from .gate import (
     BatchGateDecision,
     GateDecision,
     SendGate,
-    _parse_aware_utc_dt,
+    event_policy_expired,
 )
 from .renderer import NotificationRenderer, RenderedNotification, verified_notification_details
 from .candidate_rules import owner_checkin_allowed
@@ -715,16 +715,13 @@ class PreSendVerifier:
         if dl_dt is not None and dl_dt <= now_dt and not send_on_deadline:
             return PreSendCheckResult(ok=False, reason="followup_deadline_passed", needs_reconciliation=True, followup=fu)
 
-        policy_expiry_raw = cond.get("event_policy_expiry")
-        if policy_expiry_raw is not None:
-            policy_expiry_dt = _parse_aware_utc_dt(policy_expiry_raw)
-            if policy_expiry_dt is None or policy_expiry_dt <= now_dt:
-                return PreSendCheckResult(
-                    ok=False,
-                    reason="event_policy_boundary_passed",
-                    needs_reconciliation=True,
-                    followup=fu,
-                )
+        if event_policy_expired(cond, now_dt):
+            return PreSendCheckResult(
+                ok=False,
+                reason="event_policy_boundary_passed",
+                needs_reconciliation=True,
+                followup=fu,
+            )
 
         # Live dependency verification
         dep_fid = str(fu.get("dependency_followup_id") or "").strip() or None

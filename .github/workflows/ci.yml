@@ -46,9 +46,9 @@ jobs:
 
   paired-memory-tests:
     env:
-      # Immutable 40-hex Memory commit SHA. Before pushing/merging Bridge,
-      # update this to the final committed Memory SHA containing the paired batch changes.
-      PAIRED_MEMORY_SHA: 2fc21be0009ac651ef97dd99038544a037d104f1
+      # Immutable 40-hex Memory commit SHA (fix/pre-release-audit-20261216 PR commit).
+      # Re-pin to the final merged Memory main commit if Memory is squash-merged before Bridge.
+      PAIRED_MEMORY_SHA: f3f4ebb6bf4eb3f318403ba6887d8b0e40d50ae7
     strategy:
       fail-fast: false
       matrix:

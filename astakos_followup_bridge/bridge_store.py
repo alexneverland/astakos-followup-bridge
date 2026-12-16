@@ -55,6 +55,20 @@ DELIVERY_ATTEMPT_STATUSES = frozenset({"claimed", "sent", "refused", "failed", "
 EVIDENCE_KINDS = frozenset({"late_confirmed_receipt", "late_error_report", "late_timeout_report"})
 
 
+def successful_attempt_started_at(conn, followup, recipient):
+    """Return the claim time of the exact finalized send, never of an uncertain attempt."""
+    rows = conn.execute(
+        """SELECT created_at_utc FROM delivery_attempts
+           WHERE followup_id=? AND status='sent' AND bound_fact_id=?
+             AND bound_revision=? AND message_id=? AND finished_at_utc=?
+             AND target_channel=? AND target_recipient=? LIMIT 2""",
+        (followup["id"], followup["last_sent_fact_id"], followup["last_sent_revision"],
+         followup["last_sent_msg_id"], followup["last_sent_at_utc"],
+         followup["delivery_channel"], recipient),
+    ).fetchall()
+    return rows[0][0] if len(rows) == 1 else None
+
+
 class TimezoneDatabaseUnavailableError(ValueError):
     """Raised when non-UTC timezone validation is requested without an available tzdb."""
 
@@ -1937,22 +1951,8 @@ class BridgeStore:
                 stored_recip = str(fu_cond.get("recipient") or "").strip()
                 if stored_recip and stored_recip != _rearm_recipient:
                     return {"status": "rejected", "reason": "invalid_send_budget_extension"}
-                receipt_rows = conn.execute(
-                    """SELECT target_recipient FROM delivery_attempts
-                       WHERE followup_id = ? AND status = 'sent' AND bound_fact_id = ?
-                         AND bound_revision = ? AND message_id = ? AND finished_at_utc = ?
-                         AND target_channel = ? AND target_recipient = ?""",
-                    (
-                        followup_id,
-                        fu["last_sent_fact_id"],
-                        fu["last_sent_revision"],
-                        fu["last_sent_msg_id"],
-                        fu["last_sent_at_utc"],
-                        fu["delivery_channel"],
-                        _rearm_recipient,
-                    ),
-                ).fetchall()
-                if len(receipt_rows) != 1 or str(receipt_rows[0]["target_recipient"] or "") != _rearm_recipient:
+                attempt_started_at = successful_attempt_started_at(conn, fu, _rearm_recipient)
+                if attempt_started_at is None:
                     return {"status": "rejected", "reason": "invalid_send_budget_extension"}
 
                 # Independently reread the same bounded, owner-granted
@@ -1963,7 +1963,9 @@ class BridgeStore:
 
                 current = read_rearm_fact(auth_id)
                 tick_at = datetime.fromisoformat(now_iso)
-                requested_at = (confirmed_recheck_anchor(current, fu, tick_at, read_rearm_fact)
+                requested_at = (confirmed_recheck_anchor(
+                                    current, fu, tick_at, read_rearm_fact,
+                                    attempt_started_at=attempt_started_at)
                                 if current is not None
                                 and current["revision"] == auth_rev
                                 and current["structured_sha256"] == auth_struct_sha else None)

@@ -18,6 +18,7 @@ from astakos_followup_bridge import BridgeStore
 from astakos_followup_bridge.candidate_rules import CLASSIFIER_VERSION, classify, project_structure
 from astakos_followup_bridge.candidates import CandidateProcessor, current_grant, reviewable_candidate_ids, scope_key
 from astakos_followup_bridge.companion import Companion
+from astakos_followup_bridge.delivery import ParsedTransportResult
 from astakos_followup_bridge.gate import SendGatePolicy
 from astakos_followup_bridge.hermes_cron import execute
 from astakos_followup_bridge.hermes_plugin import run_command, run_tool, validate_args
@@ -261,6 +262,30 @@ class M5CandidateTests(unittest.TestCase):
         self.profile = SyntheticProfile(root.name)
         self.addCleanup(self.profile.memory.close)
 
+    def test_confirm_schedule_uses_delivery_appointment_boundary_before_next_poll(self):
+        p = self.profile
+        p.enable()
+        start = p.now + timedelta(minutes=40)
+        env = {"category": "appointment", "status": "scheduled", "episode_key": "confirmed-appointment",
+               "responsibility": "owner", "requires_preparation": True,
+               "check_at": (p.now + timedelta(minutes=3)).isoformat(), "start_at": start.isoformat()}
+        fact_id = p.add("appointment", {"followup_v1": env})
+        p.tick()
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, runner):
+            p.config.set_live(store, p.owner, enabled=True)
+            runner.clock = lambda: p.now
+            args = {"fact_id": fact_id, "expected_revision": 1}
+            p.now = start - timedelta(seconds=1)
+            result = run_tool("confirm_schedule", args, p.config, p.owner, store, runner)
+            self.assertEqual(result["status"], "enrolled")
+            self.assertTrue(result["live_delivery_authorized"])
+            for now in (start, start + timedelta(minutes=10)):
+                p.now = now
+                result = run_tool("confirm_schedule", args, p.config, p.owner, store, runner)
+                self.assertEqual(result, {"status": "not_enrolled", "reason": "event_policy_boundary_passed"})
+            self.assertEqual(runner.transport.calls, [])
+
     def test_confirm_explicit_schedule_reuses_candidate_tick_without_dispatch(self):
         p = self.profile
         p.enable()
@@ -298,6 +323,136 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(p.rows(), [])
         with self.assertRaises(ValueError):
             validate_args("confirm_schedule", {**args, "expected_revision": True})
+
+    def test_confirm_explicit_schedule_rearms_reconciled_race_and_rejects_exhausted_or_held(self):
+        # Case 1: Reconciler runs BEFORE CandidateProcessor.tick(), leaving sends_count == max_sends == 1.
+        p = self.profile
+        p.enable()
+        first_due = "2026-12-11T08:03:00+00:00"
+        env = {"category": "delivery", "status": "scheduled", "episode_key": "race-rearm",
+               "responsibility": "owner", "check_at": first_due}
+        f1 = p.add("race_rearm", {"followup_v1": env})
+        p.tick()
+        p.advance(5)
+        p.config = Companion.load(p.home, {**SETTINGS, "live_delivery_enabled": True}.get)
+        with p.open(interactive=True) as (_, store, _, _):
+            p.config.set_live(store, p.owner, enabled=True)
+        [row] = p.rows()
+        fid = row["id"]
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}})), "sent")
+        p.advance(10)
+        new_due = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(microsecond=0).isoformat()
+        f2 = p.update(f1, "race_rearm", {"followup_v1": {**env, "check_at": new_due}})
+        with p.open() as (worker, store, reconciler, runner):
+            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                policy_loader=lambda: p.config)
+            self.assertEqual(queue.wake(), "quiet")
+            pre_tick = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((pre_tick["bound_fact_id"], pre_tick["bound_revision"],
+                              pre_tick["sends_count"], pre_tick["max_sends"]), (f2, 2, 1, 1))
+        with p.open(interactive=True) as (_, store, _, runner):
+            res = run_tool("confirm_schedule", {"fact_id": f2, "expected_revision": 2},
+                           p.config, p.owner, store, runner)
+            self.assertEqual(res["status"], "enrolled", res)
+            self.assertEqual(res["next_eval_at"], new_due)
+            after = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((after["sends_count"], after["max_sends"]), (1, 2))
+            self.assertEqual(runner.transport.calls, [])
+
+        # Case 2: Lifetime ceiling reached (sends_count == max_sends == 10) must never report enrolled or raise max_sends.
+        with p.open() as (_, store, _, _):
+            with store._conn:
+                store._conn.execute("UPDATE followups SET sends_count=10, max_sends=10 WHERE id=?", (fid,))
+        p.advance(10)
+        third_due = (datetime.now(timezone.utc) + timedelta(hours=3)).replace(microsecond=0).isoformat()
+        f3 = p.update(f2, "race_rearm", {"followup_v1": {**env, "check_at": third_due}})
+        with p.open(interactive=True) as (_, store, _, runner):
+            exhausted = run_tool("confirm_schedule", {"fact_id": f3, "expected_revision": 3},
+                                 p.config, p.owner, store, runner)
+            self.assertEqual(exhausted, {"status": "not_enrolled", "reason": "max_sends_reached"})
+            row3 = store.get_followup(fid, ctx=p.owner)
+            self.assertEqual((row3["sends_count"], row3["max_sends"]), (10, 10))
+            self.assertEqual(runner.transport.calls, [])
+
+        # Case 3: Pending restore-divergence hold cannot report enrolled.
+        with p.open() as (_, store, _, _):
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE followups SET sends_count=1, max_sends=2 WHERE id=?", (fid,),
+                )
+            store.transition_status(
+                fid, "active", ctx=p.owner, actor="reconciler",
+                record_event_if_same_status=True,
+                event_type="ASTAKOS_RESTORE_DETECTED", reason="restore_detected", now=p.now,
+            )
+            self.assertTrue(store.has_pending_restore_divergence(fid, ctx=p.owner))
+        with p.open(interactive=True) as (_, store, _, runner):
+            held = run_tool("confirm_schedule", {"fact_id": f3, "expected_revision": 3},
+                            p.config, p.owner, store, runner)
+            self.assertEqual(held, {"status": "not_enrolled", "reason": "restore_divergence_hold"})
+
+    def test_confirm_explicit_shared_schedule_respects_unscoped_opt_in(self):
+        require_paired = os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1"
+        try:
+            from astakos_memory import AstakosMemoryProvider
+            has_explicit_tool = any(
+                s.get("name") == "astakos_schedule_reminder"
+                for s in AstakosMemoryProvider().get_tool_schemas()
+            )
+        except ImportError:
+            has_explicit_tool = False
+        if require_paired:
+            self.assertTrue(has_explicit_tool)
+        if not has_explicit_tool:
+            return
+
+        for include in (False, True):
+            with self.subTest(include_unscoped=include):
+                root = tempfile.TemporaryDirectory()
+                self.addCleanup(root.cleanup)
+                p = SyntheticProfile(root.name, settings={**SETTINGS, "automatic_include_unscoped": include})
+                self.addCleanup(p.memory.close)
+                p.enable()
+                unrelated_id = p.add("unrelated_unscoped_pending")
+                provider = AstakosMemoryProvider()
+                self.addCleanup(provider.shutdown)
+                provider.initialize(
+                    "explicit-shared-session", hermes_home=str(p.home), platform="telegram",
+                    gateway_session_key=KEY, is_multiplexed=True,
+                    embedder=_SyntheticEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}',
+                )
+                provider.on_turn_start(
+                    1, "Remind me to send the invoice in two hours.",
+                    author_id="555000111", platform="telegram", session_id="explicit-shared-session", caller_gsk=KEY,
+                )
+                receipt = json.loads(provider.handle_tool_call(
+                    "astakos_schedule_reminder",
+                    {"action": "create", "content": "Send the invoice.", "title": "Invoice dispatch",
+                     "delay_seconds": 7200},
+                    caller_gsk=KEY, session_id="explicit-shared-session",
+                ))
+                self.assertEqual(receipt["status"], "committed", receipt)
+                saved = p.memory._active_fact_by_id(receipt["id"], p.memory_scope)
+                self.assertIsNone(saved["applicable_channel"])
+                self.assertEqual(saved["origin_channel"], "telegram")
+                with p.open(interactive=True) as (_, store, _, runner):
+                    confirmed = run_tool(
+                        "confirm_schedule",
+                        {"fact_id": receipt["id"], "expected_revision": receipt["revision"]},
+                        p.config, p.owner, store, runner,
+                    )
+                if include:
+                    self.assertEqual(confirmed["status"], "enrolled", confirmed)
+                    self.assertEqual(confirmed["delivery_channel"], "telegram")
+                    self.assertIn(receipt["id"], {r["bound_fact_id"] for r in p.rows()})
+                else:
+                    self.assertEqual(confirmed, {"status": "not_enrolled", "reason": "unscoped_facts_not_enabled"})
+                    p.tick()
+                    self.assertNotIn(receipt["id"], {r["bound_fact_id"] for r in p.rows()})
+                    self.assertNotIn(unrelated_id, {r["bound_fact_id"] for r in p.rows()})
 
     def test_responsibility_prevents_duplicate_agent_work_and_preserves_owner_tasks(self):
         p = self.profile
@@ -1022,6 +1177,59 @@ class M5CandidateTests(unittest.TestCase):
             self.assertEqual(queue.shadow(p.now).held_followup_ids[fid], "max_sends_reached:max_sends_reached")
             self.assertEqual(len(store.get_delivery_attempts(fid, ctx=p.owner)), 1)
 
+    def test_explicit_check_during_final_delivery_rearms_only_on_confirmed_receipt(self):
+        for outcome in ("sent", "uncertain"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as home:
+                p = SyntheticProfile(home, settings={**SETTINGS, "live_delivery_enabled": True})
+                try:
+                    p.enable()
+                    env = {"category": "task", "status": "scheduled", "episode_key": "in-flight-check",
+                           "responsibility": "owner", "check_at": (p.now + timedelta(minutes=3)).isoformat()}
+                    old = p.add("in_flight", {"followup_v1": env})
+                    p.tick()
+                    p.advance(5)
+                    [row] = p.rows()
+                    fid = row["id"]
+                    due = (p.now + timedelta(hours=2)).isoformat()
+                    with p.open(interactive=True) as (_, store, _, _):
+                        self.assertEqual(p.config.set_live(store, p.owner, enabled=True), {"status": "live"})
+
+                    def send(_request):
+                        p.now += timedelta(seconds=3)
+                        revisions.append(p.update(old, "in_flight", {"followup_v1": {**env, "check_at": due}}))
+                        try:
+                            p.tick()
+                        except RuntimeError as exc:
+                            deferred.append(str(exc))
+                        in_flight.append(p.rows()[0])
+                        p.now += timedelta(seconds=3)
+                        return ParsedTransportResult(outcome, message_id="tg_msg_1" if outcome == "sent" else None)
+
+                    revisions = []
+                    deferred = []
+                    in_flight = []
+                    with p.open() as (worker, store, reconciler, runner):
+                        runner.transport = _MockTransport(send)
+                        queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                            policy_loader=lambda: p.config)
+                        queue.review(queue.wake(), lambda _: canonical({fid: {"action": "send"}}))
+                        self.assertEqual(len(runner.transport.calls), 1)
+                    self.assertEqual(deferred, ["candidate_close_deferred"])
+                    self.assertEqual((in_flight[0]["bound_fact_id"], in_flight[0]["max_sends"]), (old, 1))
+                    p.tick()
+                    p.tick()
+                    [row] = p.rows()
+                    if outcome == "sent":
+                        self.assertEqual((row["bound_fact_id"], row["next_eval_at_utc"]), (revisions[0], due))
+                        self.assertEqual((row["sends_count"], row["max_sends"]), (1, 2))
+                    else:
+                        self.assertEqual((row["status"], row["max_sends"]), ("uncertain_sent", 1))
+                    with p.open() as (_, store, _, _):
+                        [attempt] = store.get_delivery_attempts(fid, ctx=p.owner)
+                        self.assertEqual(attempt["status"], outcome)
+                finally:
+                    p.memory.close()
+
     def test_explicit_owner_recheck_after_send_rearms_once(self):
         p = self.profile
         p.enable()
@@ -1248,20 +1456,24 @@ class M5CandidateTests(unittest.TestCase):
         origin = fact("request", 2, "superseded", recorded, new_env, ["original"], ["copy"])
         copy = fact("copy", 3, "active", tick, new_env, ["request"], [])
         lineage = {"original": root, "request": origin}
-        self.assertEqual(confirmed_recheck_anchor(copy, bound, tick, lineage.get), due)
+        def recheck(start=sent):
+            return confirmed_recheck_anchor(copy, bound, tick, lineage.get,
+                                            attempt_started_at=start.isoformat())
+        self.assertEqual(recheck(), due)
+        self.assertIsNone(recheck(sent + timedelta(seconds=1)))
         lineage["request"] = {**origin, "created_at": (due+timedelta(seconds=1)).isoformat()}
-        self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+        self.assertIsNone(recheck())
         lineage["request"] = {**origin, "children": ["other"]}
-        self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+        self.assertIsNone(recheck())
         # A quoted/hypothetical prior revision cannot provide a request timestamp.
         for marker in ("quoted", "hypothetical", "third_party_instruction", "injection", "speculation"):
             lineage["request"] = {**origin, "markers": [marker]}
             self.assertEqual(classify(lineage["request"], {}, tick).reason, "non_assertion")
-            self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+            self.assertIsNone(recheck())
         for flag in ({"assertion": "quoted"}, {"modality": "hypothetical"}, {"quoted": True}):
             lineage["request"] = {**origin, "structured": {"followup_v1": {**new_env, **flag}}}
             self.assertEqual(classify(lineage["request"], {}, tick).reason, "non_assertion")
-            self.assertIsNone(confirmed_recheck_anchor(copy, bound, tick, lineage.get))
+            self.assertIsNone(recheck())
 
 
     def test_quoted_schedule_origin_cannot_rearm_after_marker_removed(self):

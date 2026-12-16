@@ -1,4 +1,5 @@
-# Astakos Follow-up Bridge v0.1.0.dev11 (compatible with Astakos Memory v0.2.0-beta.5 through v0.2.0-beta.9)
+# Astakos Follow-up Bridge dev12 settings (upgrade Astakos Memory to beta.10 first;
+# agent write tools require Memory batch_confirmation turn policy, while cron/shadow/slash-commands remain schema-v3 compatible with v0.2.0-beta.5–beta.9)
 # Merge these keys into the selected Hermes profile after approval.
 # Keep existing plugins.enabled entries and existing plugin settings.
 plugins:
@@ -27,6 +28,8 @@ plugins:
         automatic_detection: false
         automatic_creation: false
         automatic_enrollment: false
+        # Owner opt-in for eligible channel-neutral facts, including shared explicit reminders.
+        # False preserves the narrower source scope; explicit reminders remain in Memory only.
         automatic_include_unscoped: false
         # Suggested hours: reply 48, job_application 120, confirmation 48,
         # delivery 48, repair 72, commitment 24, task 24, dependency 72,

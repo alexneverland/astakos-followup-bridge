@@ -10,6 +10,7 @@ from .bridge_store import (
     OPEN_STATUSES, TRIGGER_KINDS, TimezoneDatabaseUnavailableError, normalize_utc_iso, validate_timezone,
 )
 from .companion import CHANNELS, PLUGIN_ID, Companion, SetupNeeded, public_item
+from .gate import event_policy_expired
 from .review import ReviewQueue, canonical
 from .secrets import contains_secret
 
@@ -122,7 +123,7 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
             return None
         return fact
 
-    def receipt(fact, grant):
+    def matching_row(fact, grant):
         if not fact or not grant:
             return None
         scope = replace(ctx, scheduled_review_only=True, candidate_grant=grant)
@@ -134,6 +135,15 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
                 or row["bound_content_sha256"] != fact["content_sha256"]
                 or row["bound_structured_sha256"] != fact["structured_sha256"]):
             return None
+        return row
+
+    def receipt(fact, grant):
+        row = matching_row(fact, grant)
+        if (not row or int(row["sends_count"] or 0) >= int(row["max_sends"] or 0)
+                or store.has_pending_restore_divergence(row["id"], ctx=ctx)):
+            return None
+        if event_policy_expired(row["condition"], runner._now()):
+            return {"status": "not_enrolled", "reason": "event_policy_boundary_passed"}
         return {"status": "enrolled", "id": row["id"], "fact_id": fid, "revision": rev,
                 "next_eval_at": row["next_eval_at_utc"],
                 "delivery_channel": row["delivery_channel"],
@@ -153,6 +163,8 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
     result = receipt(fact, grant)
     if result:
         return result
+    if not fact.get("applicable_channel") and not config.automatic.include_unscoped:
+        return {"status": "not_enrolled", "reason": "unscoped_facts_not_enabled"}
     # The same bounded transaction the five-minute job would run. No direct
     # creation, no cursor shortcut, no LLM/review/dispatch. A backlog or hold
     # remains pending and is never falsely reported as enrolled.
@@ -163,7 +175,15 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
         return {"status": "rejected", "reason": "schedule_unavailable_or_stale"}
     if not grant:
         return {"status": "not_enrolled", "reason": "automatic_enrollment_not_authorized"}
-    return receipt(fact, grant) or {"status": "awaiting_reconciliation", "fact_id": fid, "revision": rev}
+    result = receipt(fact, grant)
+    if result:
+        return result
+    row = matching_row(fact, grant)
+    if row and store.has_pending_restore_divergence(row["id"], ctx=ctx):
+        return {"status": "not_enrolled", "reason": "restore_divergence_hold"}
+    if row and int(row["sends_count"] or 0) >= int(row["max_sends"] or 0):
+        return {"status": "not_enrolled", "reason": "max_sends_reached"}
+    return {"status": "awaiting_reconciliation", "fact_id": fid, "revision": rev}
 
 
 def run_tool(operation, args, config, ctx, store, runner, *, policy_loader=None):
@@ -367,8 +387,20 @@ def register(ctx):
                     return bound_session_env("HERMES_SESSION_" + name)
                 if bound("ACTOR_ID") != bound("USER_ID"):
                     raise PermissionError("unauthorized")
+                turn_source = None
+                if bound("PLATFORM") == "whatsapp":
+                    try:
+                        from gateway.session_context import _SESSION_TURN_EVENT
+                        from gateway.platforms.event import MessageEvent
+                        event = _SESSION_TURN_EVENT.get()
+                        if (isinstance(event, MessageEvent) and bound("MESSAGE_ID")
+                                and str(event.message_id or "") == bound("MESSAGE_ID")):
+                            turn_source = event.source
+                    except ImportError:
+                        pass
                 access = config.interactive_context(
                     bound("PLATFORM"), bound("CHAT_TYPE"), bound("USER_ID"), bound("KEY"), bound("CHAT_ID"),
+                    source=turn_source,
                 )
             else:
                 if getattr(source, "is_bot", False):
@@ -376,7 +408,7 @@ def register(ctx):
                 access = config.interactive_context(
                     getattr(getattr(source, "platform", None), "value", ""),
                     getattr(source, "chat_type", ""), getattr(source, "user_id", ""),
-                    key, getattr(source, "chat_id", ""),
+                    key, getattr(source, "chat_id", ""), source=source,
                 )
             with config.open() as (store, reconciler, runner):
                 return canonical(action(config, access, store, reconciler, runner))
