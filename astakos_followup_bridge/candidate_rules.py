@@ -18,7 +18,7 @@ CATEGORIES = {
     "delivery": ("Delivery", "Παράδοση", "waiting_external", 48),
     "repair": ("Repair", "Επισκευή", "waiting_external", 72),
     "deadline": ("Deadline", "Προθεσμία", "deadline_no_reply", None),
-    "appointment": ("Appointment preparation", "Προετοιμασία ραντεβού", "scheduled_recheck", None),
+    "appointment": ("Scheduled appointment", "Προγραμματισμένο ραντεβού", "scheduled_recheck", None),
     "commitment": ("Pending commitment", "Εκκρεμής δέσμευση", "scheduled_recheck", 24),
     "task": ("Pending task", "Εκκρεμής εργασία", "scheduled_recheck", 24),
     "dependency": ("External dependency", "Εξωτερική εξάρτηση", "waiting_external", 72),
@@ -41,6 +41,7 @@ PENDING = frozenset({
     "committed", "blocked", "εκκρεμει", "σε_αναμονη", "αναμονη", "περιμενω", "προγραμματισμενο",
     "ekkremei", "se_anamoni", "anamoni", "perimeno", "programmatismeno",
 })
+CONFIRMED_APPOINTMENT_STATUSES = frozenset({"scheduled", "committed", "προγραμματισμενο", "programmatismeno"})
 COMPLETED = frozenset({
     "completed", "done", "resolved", "received", "delivered", "confirmed", "replied",
     "ολοκληρωθηκε", "παραδοθηκε", "επιβεβαιωθηκε", "επιλυθηκε",
@@ -405,7 +406,7 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         start = data.get("start_at")
         attendance = (prefix == "followup_v1."
                       and data.get("responsibility") == "owner"
-                      and status in {"scheduled", "committed"}
+                      and status in CONFIRMED_APPOINTMENT_STATUSES
                       and isinstance(start, str)
                       and (_instant(start) is not None or EVENT_DATE.fullmatch(start)))
         if not attendance:

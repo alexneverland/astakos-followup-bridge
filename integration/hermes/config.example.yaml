@@ -28,8 +28,10 @@ plugins:
         automatic_detection: false
         automatic_creation: false
         automatic_enrollment: false
-        # Owner opt-in for eligible channel-neutral facts, including shared explicit reminders.
-        # False preserves the narrower source scope; explicit reminders remain in Memory only.
+        # Owner opt-in for eligible channel-neutral facts, including shared explicit reminders
+        # and Astakos Memory shared_owner_channels: true automatic captures.
+        # False preserves the narrower source scope; shared owner memories remain in Memory
+        # unless automatic_include_unscoped is true (and /bridge auto enable enroll is renewed).
         automatic_include_unscoped: false
         # Suggested hours: reply 48, job_application 120, confirmation 48,
         # delivery 48, repair 72, commitment 24, task 24, dependency 72,

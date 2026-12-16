@@ -124,6 +124,8 @@ def verified_notification_details(
             or any(token(env.get(k)) in NON_ASSERTIONS for k in ("assertion", "modality"))):
         return {}
     details: Dict[str, Any] = {}
+    if category == "appointment":
+        details["_notification_mode"] = "appointment_prep" if env.get("requires_preparation") is True else "appointment_upcoming"
     title = clean_notification_title(env.get("notification_title"))
     if title:
         details["_notification_title"] = title
@@ -202,6 +204,7 @@ class NotificationRenderer:
         self.prefix = prefix
         self.show_notification_details = show_notification_details is True
         self.show_notification_questions = self.show_notification_details and show_notification_questions is True
+        self._custom_override_keys: set[str] = set()
         self.templates: Dict[str, Dict[str, str]] = {
             k: dict(v) for k, v in _TEMPLATES.items()
         }
@@ -211,6 +214,7 @@ class NotificationRenderer:
                 merged = dict(_TEMPLATES.get(norm_lang, _TEMPLATES["en"]))
                 merged.update({str(tk): str(tv) for tk, tv in mapping.items()})
                 self.templates[norm_lang] = merged
+                self._custom_override_keys.update(str(tk) for tk in mapping)
 
     @staticmethod
     def _normalize_lang(language: Optional[str], *, allow_custom: bool = False) -> str:
@@ -229,6 +233,19 @@ class NotificationRenderer:
             return norm
         raise ValueError(f"Unsupported notification language: {norm!r}")
 
+    @staticmethod
+    def _appointment_mode(item: Mapping[str, Any]) -> str:
+        explicit = item.get("_notification_mode")
+        if explicit in {"appointment_upcoming", "appointment_prep"}:
+            return str(explicit)
+        cond = item.get("condition")
+        if isinstance(cond, Mapping) and cond.get("category") == "appointment":
+            title_low = str(item.get("title") or "").casefold()
+            if "προετοιμασ" in title_low or "preparation" in title_low:
+                return "appointment_prep"
+            return "appointment_upcoming"
+        return ""
+
     def render(
         self,
         items: Sequence[Mapping[str, Any]],
@@ -240,10 +257,11 @@ class NotificationRenderer:
         # The persisted-label projection must fit too: review inference only
         # receives these labels. Optional details must never exclude an item
         # that fits without them. Never mask a secret or invalid template.
-        generic = [{k: v for k, v in item.items()
-                    if k not in {"_notification_title", "_notification_event", "_notification_question"}} for item in items]
+        generic = [{k: v for k, v in item.items() if not k.startswith("_notification_")} for item in items]
         baseline = self._render_once(generic, language=language, max_lines=max_lines, max_chars=max_chars)
-        if not self.show_notification_details or not any("_notification_title" in item or "_notification_event" in item for item in items):
+        if not self.show_notification_details or not any(
+            k in item for item in items for k in ("_notification_title", "_notification_event", "_notification_mode")
+        ):
             return baseline
         detailed = [{k: v for k, v in item.items() if k != "_notification_question"} for item in items]
         try:
@@ -292,10 +310,30 @@ class NotificationRenderer:
                 if isinstance(event, str) and re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}(?:, [0-9]{2}:[0-9]{2})?", event):
                     question += " (" + event + ")"
                 return question
+            mode = self._appointment_mode(item)
+            if mode == "appointment_upcoming":
+                if lang == "el":
+                    return f"Υπενθύμιση: «{label}». Ισχύει κανονικά;"
+                return f'Reminder: "{label}". Still on as planned?'
+            if mode == "appointment_prep":
+                if lang == "el":
+                    return f"Είσαι έτοιμος για «{label}» ή εκκρεμεί κάτι;"
+                return f'All set for "{label}", or is anything still pending?'
             # Legacy title-only facts remain useful without rewriting memories.
             if lang == "el":
                 return "Τι έγινε τελικά με το θέμα «" + label + "»;"
             return "Any news on " + '"' + label + '"?'
+
+        def template_for(item, key):
+            if key == "scheduled_recheck" and key not in self._custom_override_keys:
+                if self._appointment_mode(item) == "appointment_upcoming":
+                    return ("Υπενθύμιση για «{label}». Ισχύει κανονικά;" if lang == "el"
+                            else 'Reminder for "{label}". Still on as scheduled?')
+            elif key == "bullet_scheduled_recheck" and key not in self._custom_override_keys:
+                if self._appointment_mode(item) == "appointment_upcoming":
+                    return ("• {label} — Ισχύει κανονικά;" if lang == "el"
+                            else "• {label} — Still on as scheduled?")
+            return tpl[key]
 
         if len(items) == 1:
             item = items[0]
@@ -305,7 +343,7 @@ class NotificationRenderer:
             fids.append(fid)
             kind = str(item.get("trigger_kind") or "scheduled_recheck")
             key = kind if kind in tpl else "scheduled_recheck"
-            raw_tpl = tpl[key]
+            raw_tpl = template_for(item, key)
             overhead = len(raw_tpl.replace("{label}", ""))
             label_budget = max(24, eff_max_chars - len(self.prefix) - overhead)
             label = _format_item_label(item, max_len=min(200, label_budget))
@@ -323,7 +361,7 @@ class NotificationRenderer:
                 fids.append(fid)
                 kind = str(item.get("trigger_kind") or "scheduled_recheck")
                 bkey = f"bullet_{kind}" if f"bullet_{kind}" in tpl else "bullet_scheduled_recheck"
-                raw_tpl = tpl[bkey]
+                raw_tpl = template_for(item, bkey)
                 overhead = len(raw_tpl.replace("{label}", ""))
                 label_budget = max(20, per_item_char_budget - overhead - len(f"#{position} "))
                 label = _format_item_label(item, max_len=min(140, label_budget))

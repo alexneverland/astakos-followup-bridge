@@ -50,3 +50,50 @@ class NaturalQuestionTests(unittest.TestCase):
             if baseline:
                 self.assertEqual(actual.followup_ids, baseline.followup_ids)
                 self.assertLessEqual(actual.char_count, cap)
+
+    def test_appointment_upcoming_vs_preparation_natural_wording(self):
+        base_appt = {
+            "id": "appt-1",
+            "title": "Προγραμματισμένο ραντεβού",
+            "owner_user_id": "test-owner",
+            "trigger_kind": "scheduled_recheck",
+            "condition": {"bridge_m5_grant": "test", "category": "appointment"},
+        }
+        upcoming_env = {
+            "status": "scheduled", "category": "appointment", "responsibility": "owner",
+            "start_at": "2026-12-15T15:00:00+02:00", "requires_preparation": False,
+            "notification_title": "Τουρνουά ποδοσφαίρου",
+        }
+        snap = {"verification_state": "user_confirmed", "owner_user_id": "test-owner",
+                "structured_value": {"followup_v1": upcoming_env}, "content": "RAW"}
+        details = verified_notification_details(base_appt, snap, timezone_name="Europe/Athens")
+        self.assertEqual(details.get("_notification_mode"), "appointment_upcoming")
+        # Generic without details uses natural upcoming appointment phrasing instead of "Προετοιμασία ραντεβού"
+        r_plain = NotificationRenderer(show_notification_details=False)
+        plain_el = r_plain.render([base_appt], language="el").text
+        self.assertNotIn("Προετοιμασία", plain_el)
+        self.assertIn("Ισχύει κανονικά;", plain_el)
+        # Detailed + natural question without custom question uses natural upcoming wording
+        item_up = {**base_appt, **details}
+        up_el = self.renderer.render([item_up], language="el").text
+        up_en = self.renderer.render([item_up], language="en").text
+        self.assertIn("Υπενθύμιση:", up_el)
+        self.assertIn("Ισχύει κανονικά;", up_el)
+        self.assertIn("Still on as planned?", up_en)
+        # Preparation-required appointment preserves preparation wording
+        prep_env = {**upcoming_env, "requires_preparation": True, "notification_title": "Παρουσίαση έργου"}
+        snap_prep = {**snap, "structured_value": {"followup_v1": prep_env}}
+        prep_details = verified_notification_details(base_appt, snap_prep, timezone_name="Europe/Athens")
+        self.assertEqual(prep_details.get("_notification_mode"), "appointment_prep")
+        prep_el = self.renderer.render([{**base_appt, "title": "Προετοιμασία ραντεβού", **prep_details}], language="el").text
+        self.assertIn("Είσαι έτοιμος", prep_el)
+        # Render bounded parity preserved for appointment items too
+        items = [{**item_up, "id": f"a{i}"} for i in range(3)]
+        generic = [{k: v for k, v in row.items() if not k.startswith("_notification_")} for row in items]
+        for cap in range(40, 350):
+            actual, deferred = self.renderer.render_bounded(items, language="el", max_chars=cap)
+            baseline, expected = self.renderer.render_bounded(generic, language="el", max_chars=cap)
+            self.assertEqual(deferred, expected)
+            if baseline:
+                self.assertEqual(actual.followup_ids, baseline.followup_ids)
+                self.assertLessEqual(actual.char_count, cap)

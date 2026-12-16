@@ -277,7 +277,7 @@ class CandidateProcessor:
             counts[row["decision"]] = counts.get(row["decision"], 0) + row["n"]
             if row["decision"] == "rejected":
                 reasons[row["reason"]] = reasons.get(row["reason"], 0) + row["n"]
-        return {
+        out = {
             "status": "restore_hold" if state.get("restore_hold") else
                       "enabled" if _state_grant(self.config, state) else "disabled",
             "ceiling": self.config.automatic.ceiling,
@@ -286,6 +286,15 @@ class CandidateProcessor:
             "last_page_size": state.get("last_page_size", 0),
             "processing_failures": state.get("processing_failures", 0),
         }
+        mem_cfg = self.config.home / "astakos_memory" / "config.json"
+        if not self.config.automatic.include_unscoped and mem_cfg.is_file():
+            try:
+                parsed = json.loads(mem_cfg.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("shared_owner_channels") is True:
+                    out["warnings"] = ["shared_owner_channels_requires_include_unscoped"]
+            except Exception:
+                pass
+        return out
 
     def record_failure(self):
         def write(conn):
@@ -379,8 +388,12 @@ class CandidateProcessor:
                WHERE l.scope=? AND l.fact_id=?""", (self.scope_id, fact_id),
         ).fetchone()
 
-    def _fact(self, scope, fact_id):
-        return self.memory.get_candidate_fact(replace(scope, fact_ids=frozenset({fact_id})), fact_id)
+    def _fact(self, scope, fact_id, *, allow_unscoped_lineage=False):
+        return self.memory.get_candidate_fact(
+            replace(scope, fact_ids=frozenset({fact_id})),
+            fact_id,
+            allow_unscoped_lineage=allow_unscoped_lineage,
+        )
 
     def _save_state(self, conn, case, status, reason, now, *, clear=False):
         if case["decision"] == status and case["reason"] == reason and case["classifier"] == CLASSIFIER_VERSION:
@@ -943,6 +956,8 @@ class CandidateProcessor:
         if decision.event_policy_expiry:
             condition["event_policy_expiry"] = decision.event_policy_expiry
         title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
+        if decision.category == "appointment" and (fact.get("structured", {}).get("followup_v1") or {}).get("requires_preparation") is True:
+            title = "Προετοιμασία ραντεβού" if self.config.language == "el" else "Appointment preparation"
         ctx = replace(scope.ctx, scheduled_fact_ids=frozenset({fact["id"]}))
         result = self.store.create_followup(
             ctx=ctx, fact={"id": fact["id"], "revision": fact["revision"], "owner_user_id": ctx.owner_user_id,
@@ -989,22 +1004,72 @@ class CandidateProcessor:
         if not ambiguous and set(parents) == {case["id"]}:
             self._consider(conn, scope, state, case, target, now)
 
+    def _reconcile_superseded_bound_unscoped(self, conn, scope, state, case, fact, bound, now):
+        """Follow a verified reciprocal lineage chain for an already-bound follow-up when scope becomes unscoped."""
+        if (scope.include_unscoped
+                or case["policy_epoch"] != state["epoch"]
+                or case["decision"] not in {"accepted", "enrolled"}
+                or case["reason"] == "ambiguous_lineage"
+                or case["source_fact_id"] != fact["id"]
+                or bound["status"] not in OPEN_STATUSES
+                or bound["owner_user_id"] != scope.ctx.owner_user_id):
+            return
+        cur = fact
+        seen = {fact["id"]}
+        leaf = None
+        for _ in range(PAGE_SIZE):
+            children = [_tracked_id(c) for c in (cur.get("children") or []) if _tracked_id(c)]
+            if len(children) != 1 or cur["status"] != "superseded":
+                break
+            cid = children[0]
+            if cid in seen:
+                break
+            seen.add(cid)
+            nxt = self._fact(scope, cid, allow_unscoped_lineage=True)
+            if (nxt is None or nxt.get("parents") != [cur["id"]]
+                    or int(nxt["revision"]) <= int(cur["revision"])
+                    or nxt["verification_state"] != "user_confirmed"
+                    or nxt.get("source_veto")):
+                break
+            cur = nxt
+            if cur["status"] != "superseded":
+                leaf = cur
+                break
+        if leaf is None or leaf.get("applicable_channel") is not None:
+            return
+        lineage_scope = replace(scope, include_unscoped=True)
+        if leaf["status"] in {"forgotten", "archived"}:
+            self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+            return
+        if leaf["status"] != "active" or not is_interval_current(leaf["valid_from"], leaf["valid_until"], now):
+            self._expire_or_hold_invalid(conn, lineage_scope, state, case, leaf, now)
+            return
+        self._consider(conn, lineage_scope, state, case, leaf, now)
+
     def _sweep(self, conn, scope, state, now):
         rows = conn.execute(
             """SELECT * FROM candidate_cases WHERE scope=? AND id>? AND decision NOT IN ('revoked','suppressed')
                ORDER BY id LIMIT ?""", (self.scope_id, state.get("sweep", ""), SWEEP_SIZE),
         ).fetchall()
         for case in rows:
-            fact = self._fact(scope, case["source_fact_id"])
+            bound = (conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+                     if case["followup_id"] else None)
+            allow_bound_unscoped = bool(
+                not scope.include_unscoped
+                and bound is not None
+                and bound["status"] in OPEN_STATUSES
+                and bound["owner_user_id"] == scope.ctx.owner_user_id
+            )
+            fact = self._fact(scope, case["source_fact_id"], allow_unscoped_lineage=allow_bound_unscoped)
             if fact is None or fact["status"] in {"forgotten", "archived"}:
                 self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
                 continue
-            if case["followup_id"]:
-                bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
-                if bound and bound["status"] == "cancelled":
-                    self._save_state(conn, case, "suppressed", "owner_cancelled", now)
-                elif bound and fact["status"] == "superseded":
-                    self._repair_terminal_binding(conn, scope, state, case, bound, now)
+            if bound and bound["status"] == "cancelled":
+                self._save_state(conn, case, "suppressed", "owner_cancelled", now)
+            elif bound and fact["status"] == "superseded":
+                if not scope.include_unscoped:
+                    self._reconcile_superseded_bound_unscoped(conn, scope, state, case, fact, bound, now)
+                self._repair_terminal_binding(conn, scope, state, case, bound, now)
         state["sweep_pending"] = len(rows) == SWEEP_SIZE
         state["sweep"] = rows[-1]["id"] if state["sweep_pending"] else ""
 
