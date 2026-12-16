@@ -17,7 +17,7 @@ Follow steps 1–8 of the [manual installation guide](M4_ROLLOUT.md) for the sel
 
 ## 3. Opt into automatic tracking
 
-In the chosen profile settings explicitly enable the intended ceilings (detection, creation, enrollment; unscoped facts only if intended). See [M5 architecture](M5_ARCHITECTURE.md). Then in the verified linked DM opt into the desired level using `/bridge auto enable detect`, `/bridge auto enable create` or `/bridge auto enable enroll`. Check `/bridge auto status`. Test with a fictional pending item and inspect its state after a scheduled tick. Do not manually create a parallel memory or follow-up for normal conversational capture.
+In the chosen profile settings explicitly enable the intended ceilings (detection, creation, enrollment; unscoped facts only if intended). See [M5 architecture](M5_ARCHITECTURE.md). Then in the verified linked DM opt into the desired level using `/bridge auto enable detect`, `/bridge auto enable create` or `/bridge auto enable enroll`. Check `/bridge auto status`. Test with a fictional pending item and inspect its state after a scheduled tick. Do not manually create a parallel memory or follow-up for normal conversational capture. Explicit owner-task reminders are channel-neutral and owner-private, so linked Desktop/Telegram memory stays shared. To enroll them automatically, opt into `automatic_include_unscoped: true` in the profile and obtain the corresponding owner grant. This covers eligible unscoped owner facts, not just explicit reminders; leave it false if that broader scope is not intended. With it disabled the reminder may be committed in Memory, but Bridge returns `not_enrolled / unscoped_facts_not_enabled`. No silent scope change or parallel timer is performed.
 
 ## 4. Optional live delivery
 

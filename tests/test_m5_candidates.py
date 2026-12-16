@@ -369,7 +369,7 @@ class M5CandidateTests(unittest.TestCase):
                             p.config, p.owner, store, runner)
             self.assertEqual(held, {"status": "not_enrolled", "reason": "restore_divergence_hold"})
 
-    def test_confirm_explicit_schedule_enrolls_telegram_scoped_reminder_with_include_unscoped_false(self):
+    def test_confirm_explicit_shared_schedule_respects_unscoped_opt_in(self):
         require_paired = os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1"
         try:
             from astakos_memory import AstakosMemoryProvider
@@ -384,61 +384,50 @@ class M5CandidateTests(unittest.TestCase):
         if not has_explicit_tool:
             return
 
-        p = self.profile
-        # Keep automatic_include_unscoped = False (the production default).
-        scoped_settings = {**SETTINGS, "automatic_include_unscoped": False}
-        p.config = Companion.load(p.home, scoped_settings.get)
-        p.enable()
-
-        # Unrelated unscoped fact must remain excluded when automatic_include_unscoped=False.
-        unrelated_id = p.add("unrelated_unscoped_pending")
-        self.assertIsNone(p.memory._active_fact_by_id(unrelated_id, p.memory_scope)["applicable_channel"])
-
-        # Explicit Telegram DM reminder via astakos_schedule_reminder gets applicable_channel="telegram"
-        # and enrolls cleanly via bridge_confirm_schedule without widening automatic_include_unscoped.
-        provider = AstakosMemoryProvider()
-        self.addCleanup(provider.shutdown)
-        provider.initialize(
-            "explicit-scope-session", hermes_home=str(p.home), platform="telegram",
-            gateway_session_key=KEY, is_multiplexed=True,
-            embedder=_SyntheticEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}',
-        )
-        provider.on_turn_start(
-            1, "Remind me to send the invoice in two hours.",
-            author_id="555000111", platform="telegram", session_id="explicit-scope-session", caller_gsk=KEY,
-        )
-        receipt = json.loads(provider.handle_tool_call(
-            "astakos_schedule_reminder",
-            {"action": "create", "content": "Send the invoice.", "title": "Invoice dispatch",
-             "delay_seconds": 7200},
-            caller_gsk=KEY, session_id="explicit-scope-session",
-        ))
-        self.assertEqual(receipt["status"], "committed", receipt)
-        saved = p.memory._active_fact_by_id(receipt["id"], p.memory_scope)
-        self.assertEqual(saved["applicable_channel"], "telegram")
-
-        with p.open(interactive=True) as (_, store, _, runner):
-            confirmed = run_tool(
-                "confirm_schedule",
-                {"fact_id": receipt["id"], "expected_revision": receipt["revision"]},
-                p.config, p.owner, store, runner,
-            )
-            self.assertEqual(confirmed["status"], "enrolled", confirmed)
-            self.assertEqual(confirmed["delivery_channel"], "telegram")
-        self.assertEqual({r["bound_fact_id"] for r in p.rows()}, {receipt["id"]})
-
-        # An unscoped explicit reminder (e.g. legacy or desktop-created) must fail closed clearly
-        # instead of reporting endless awaiting_reconciliation when include_unscoped=False.
-        unscoped_id = p.add("legacy_unscoped_scheduled", {"followup_v1": {
-            "category": "task", "status": "scheduled", "episode_key": "legacy-unscoped",
-            "responsibility": "owner", "check_at": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(),
-        }})
-        with p.open(interactive=True) as (_, store, _, runner):
-            unscoped_res = run_tool(
-                "confirm_schedule", {"fact_id": unscoped_id, "expected_revision": 1},
-                p.config, p.owner, store, runner,
-            )
-            self.assertEqual(unscoped_res, {"status": "not_enrolled", "reason": "unscoped_facts_not_enabled"})
+        for include in (False, True):
+            with self.subTest(include_unscoped=include):
+                root = tempfile.TemporaryDirectory()
+                self.addCleanup(root.cleanup)
+                p = SyntheticProfile(root.name, settings={**SETTINGS, "automatic_include_unscoped": include})
+                self.addCleanup(p.memory.close)
+                p.enable()
+                unrelated_id = p.add("unrelated_unscoped_pending")
+                provider = AstakosMemoryProvider()
+                self.addCleanup(provider.shutdown)
+                provider.initialize(
+                    "explicit-shared-session", hermes_home=str(p.home), platform="telegram",
+                    gateway_session_key=KEY, is_multiplexed=True,
+                    embedder=_SyntheticEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}',
+                )
+                provider.on_turn_start(
+                    1, "Remind me to send the invoice in two hours.",
+                    author_id="555000111", platform="telegram", session_id="explicit-shared-session", caller_gsk=KEY,
+                )
+                receipt = json.loads(provider.handle_tool_call(
+                    "astakos_schedule_reminder",
+                    {"action": "create", "content": "Send the invoice.", "title": "Invoice dispatch",
+                     "delay_seconds": 7200},
+                    caller_gsk=KEY, session_id="explicit-shared-session",
+                ))
+                self.assertEqual(receipt["status"], "committed", receipt)
+                saved = p.memory._active_fact_by_id(receipt["id"], p.memory_scope)
+                self.assertIsNone(saved["applicable_channel"])
+                self.assertEqual(saved["origin_channel"], "telegram")
+                with p.open(interactive=True) as (_, store, _, runner):
+                    confirmed = run_tool(
+                        "confirm_schedule",
+                        {"fact_id": receipt["id"], "expected_revision": receipt["revision"]},
+                        p.config, p.owner, store, runner,
+                    )
+                if include:
+                    self.assertEqual(confirmed["status"], "enrolled", confirmed)
+                    self.assertEqual(confirmed["delivery_channel"], "telegram")
+                    self.assertIn(receipt["id"], {r["bound_fact_id"] for r in p.rows()})
+                else:
+                    self.assertEqual(confirmed, {"status": "not_enrolled", "reason": "unscoped_facts_not_enabled"})
+                    p.tick()
+                    self.assertNotIn(receipt["id"], {r["bound_fact_id"] for r in p.rows()})
+                    self.assertNotIn(unrelated_id, {r["bound_fact_id"] for r in p.rows()})
 
     def test_responsibility_prevents_duplicate_agent_work_and_preserves_owner_tasks(self):
         p = self.profile

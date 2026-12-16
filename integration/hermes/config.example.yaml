@@ -28,6 +28,8 @@ plugins:
         automatic_detection: false
         automatic_creation: false
         automatic_enrollment: false
+        # Owner opt-in for eligible channel-neutral facts, including shared explicit reminders.
+        # False preserves the narrower source scope; explicit reminders remain in Memory only.
         automatic_include_unscoped: false
         # Suggested hours: reply 48, job_application 120, confirmation 48,
         # delivery 48, repair 72, commitment 24, task 24, dependency 72,
