@@ -2728,6 +2728,50 @@ class PreReleaseAuditRegressionTests(unittest.TestCase):
                     finally:
                         p.memory.close()
 
+    def test_future_valid_unscoped_lineage_recovers_when_due(self):
+        for terminal in (False, True):
+            with self.subTest(terminal=terminal):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": False})
+                    try:
+                        p.enable()
+                        env = {"category": "task", "status": "scheduled", "responsibility": "owner",
+                               "check_at": "2026-12-11T09:00:00+00:00"}
+                        root = p.add("Owner task.", {"followup_v1": env}, applicable_channel="telegram")
+                        p.tick()
+                        [original] = p.rows()
+                        p.advance(1)
+                        shared = p.memory.update_fact("Owner task updated.", replaces_id=root,
+                            applicable_channel="", allow_channel_change=True, ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "status": "completed" if terminal else "scheduled"}})
+                        self.assertEqual(shared["status"], "updated", shared)
+                        with closing(sqlite3.connect(str(p.home / "astakos_memory" / "astakos_memory.db"))) as conn:
+                            conn.execute("UPDATE facts SET valid_from=? WHERE id=?",
+                                         ((p.now + timedelta(minutes=5)).isoformat(), shared["id"]))
+                            conn.commit()
+                        p.tick()
+                        [held] = p.rows()
+                        self.assertEqual(held["status"], "needs_recheck")
+                        self.assertEqual(p.cases()[0]["decision"], "stale")
+                        p.advance(5)
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                         (original["id"], shared["id"], "completed" if terminal else "needs_recheck"))
+                        self.assertEqual((row["sends_count"], row["max_sends"]),
+                                         (original["sends_count"], original["max_sends"]))
+                        if not terminal:
+                            p.advance(1)
+                            done = p.memory.update_fact("Owner task completed.", replaces_id=shared["id"],
+                                ctx=p.memory_scope, now=p.now,
+                                structured_value={"followup_v1": {**env, "status": "completed"}})
+                            p.tick()
+                            [row] = p.rows()
+                            self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                             (original["id"], done["id"], "completed"))
+                    finally:
+                        p.memory.close()
+
     def test_generated_legacy_preparation_labels(self):
         for section in ("event", "appointment", "top"):
             with self.subTest(section=section):

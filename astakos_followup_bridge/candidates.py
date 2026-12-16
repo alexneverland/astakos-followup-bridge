@@ -346,6 +346,11 @@ class CandidateProcessor:
             if head[1] != orig_seq:
                 state["sweep"] = ""
                 state["sweep_pending"] = True
+            retry_at = state.get("sweep_retry_at")
+            if retry_at and retry_at <= utc_now(now):
+                state.pop("sweep_retry_at", None)
+                state["sweep"] = ""
+                state["sweep_pending"] = True
             if head[1] != orig_seq or state.get("sweep_pending"):
                 self._sweep(conn, scope, state, now)
             self.config.links()
@@ -587,6 +592,12 @@ class CandidateProcessor:
                             now=now,
                         )
                         self._handle_tx_result(res, bound, scope)
+                        if (not_yet_valid and scope.include_unscoped
+                                and not self.config.automatic.include_unscoped):
+                            retry_at = utc_now(vf_dt)
+                            previous = state.get("sweep_retry_at")
+                            if not previous or retry_at < previous:
+                                state["sweep_retry_at"] = retry_at
         self._save_state(conn, case, "stale", "outside_fact_validity", now, clear=True)
 
     def _rearm_requested_check(self, conn, scope, case, bound, fact, decision, now):
@@ -1032,8 +1043,7 @@ class CandidateProcessor:
     def _reconcile_superseded_bound_unscoped(self, conn, scope, state, case, fact, bound, now):
         """Follow a verified reciprocal lineage chain for an already-bound follow-up when scope becomes unscoped."""
         held_managed = (
-            case["decision"] in {"proposed", "rejected"}
-            and bound["status"] == "needs_recheck"
+            bound["status"] == "needs_recheck"
             and json.loads(bound["condition_json"]).get("bridge_m5_grant") == scope.grant
         )
         if (scope.include_unscoped
