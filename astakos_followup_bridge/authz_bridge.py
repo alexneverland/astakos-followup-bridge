@@ -728,14 +728,14 @@ class AstakosReadOnlyClient:
             finally:
                 self._conn.execute("ROLLBACK")
 
-    def get_candidate_fact(self, scope: "CandidateReadScope", fact_id: str):
+    def get_candidate_fact(self, scope: "CandidateReadScope", fact_id: str, *, allow_unscoped_lineage: bool = False):
         """Read structured evidence only for an explicit event, tracked binding or lineage edge."""
         if fact_id not in scope.fact_ids:
             return None
         ctx = scope.ctx
         clause, args = sql_astakos_retrieval_filter(ctx, delivery_channel=ctx.verified_channel)
-        channel_sql = "" if scope.include_unscoped else " AND f.applicable_channel = ?"
-        channel_args = () if scope.include_unscoped else (ctx.verified_channel,)
+        channel_sql = "" if (scope.include_unscoped or allow_unscoped_lineage) else " AND f.applicable_channel = ?"
+        channel_args = () if (scope.include_unscoped or allow_unscoped_lineage) else (ctx.verified_channel,)
         with self._lock:
             self._ensure_open()
             row = self._conn.execute(

@@ -2506,6 +2506,396 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual((rows_by_id[f3]["max_sends"], rows_by_id[f3]["sends_count"]), (1, 1))
 
 
+class PreReleaseAuditRegressionTests(unittest.TestCase):
+    def test_shared_owner_channels_diagnostic_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": False})
+            try:
+                (p.home / "astakos_memory" / "config.json").write_text(
+                    json.dumps({"shared_owner_channels": True}), encoding="utf-8",
+                )
+                with p.open() as (worker, _, _, _):
+                    diag = worker.diagnostics()
+                    self.assertEqual(diag.get("warnings"), ["shared_owner_channels_requires_include_unscoped"])
+                with tempfile.TemporaryDirectory() as tmp2:
+                    p2 = SyntheticProfile(tmp2, settings={**SETTINGS, "automatic_include_unscoped": True})
+                    try:
+                        (p2.home / "astakos_memory" / "config.json").write_text(
+                            json.dumps({"shared_owner_channels": True}), encoding="utf-8",
+                        )
+                        with p2.open() as (worker2, _, _, _):
+                            self.assertNotIn("warnings", worker2.diagnostics())
+                    finally:
+                        p2.memory.close()
+            finally:
+                p.memory.close()
+
+    def test_bound_scope_change_to_unscoped_reconciles_and_closes_preserving_budget(self):
+        for inc_unscoped, run_reconciler_between in ((False, False), (False, True), (True, False)):
+            with self.subTest(inc_unscoped=inc_unscoped, run_reconciler_between=run_reconciler_between):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "live_delivery_enabled": True,
+                                                        "automatic_include_unscoped": inc_unscoped})
+                    try:
+                        p.enable()
+                        f_id = p.add("Owner searching for used SUV.", {"timezone": "Europe/Athens", "followup_v1": {
+                            "category": "commitment", "status": "pending", "check_at": "2026-12-11T08:05:00+00:00",
+                        }}, applicable_channel="telegram")
+                        p.tick()
+                        # Brand-new unrelated unscoped fact stays unenrolled when include_unscoped=False
+                        new_unscoped = p.add("Unrelated unscoped reminder.", {"timezone": "Europe/Athens", "followup_v1": {
+                            "category": "task", "status": "pending", "check_at": "2026-12-12T09:00:00+00:00",
+                        }}, applicable_channel=None)
+                        p.advance(10)
+                        with p.open(interactive=True) as (_, store, _, _):
+                            p.config.set_live(store, p.owner, enabled=True)
+                        with p.open() as (worker, store, reconciler, runner):
+                            queue = ReviewQueue(p.config, worker.ctx, store, reconciler, runner,
+                                                lambda: p.now, policy_loader=lambda: p.config)
+                            self.assertEqual(queue.review(queue.wake(), lambda payload: canonical({
+                                row["id"]: {"action": "send"} for row in json.loads(payload)["followups"]
+                            })), "sent")
+                        [sent_row] = p.rows()
+                        self.assertEqual((sent_row["sends_count"], sent_row["max_sends"]), (1, 1))
+                        with p.open() as (_, store, _, _):
+                            attempts_before = len(store.get_delivery_attempts(sent_row["id"], ctx=p.owner))
+                            self.assertGreaterEqual(attempts_before, 1)
+
+                        p.advance(5)
+                        u1 = p.memory.update_fact(
+                            "Owner searching for used SUV.",
+                            replaces_id=f_id, applicable_channel="", allow_channel_change=True,
+                            ctx=p.memory_scope, now=p.now,
+                        )
+                        p.advance(5)
+                        p.tick()
+                        if run_reconciler_between:
+                            with p.open() as (_, _, reconciler, _):
+                                reconciler.reconcile(ctx=p.owner, now=p.now)
+                        p.advance(5)
+                        u2 = p.memory.update_fact(
+                            "Owner bought the used SUV, search completed.",
+                            replaces_id=u1["id"],
+                            structured_value={"timezone": "Europe/Athens", "followup_v1": {
+                                "category": "commitment", "status": "completed", "check_at": "2026-12-11T08:05:00+00:00",
+                            }},
+                            ctx=p.memory_scope, now=p.now,
+                        )
+                        p.advance(5)
+                        if run_reconciler_between:
+                            with p.open() as (_, _, reconciler, _):
+                                reconciler.reconcile(ctx=p.owner, now=p.now)
+                        p.tick()
+
+                        rows = p.rows()
+                        self.assertEqual(len(rows), 2 if inc_unscoped else 1)
+                        [closed] = [r for r in rows if r["id"] == sent_row["id"]]
+                        self.assertEqual(closed["status"], "completed")
+                        self.assertEqual(closed["bound_fact_id"], u2["id"])
+                        self.assertIsNone(closed["applicable_channel"])
+                        self.assertEqual((closed["sends_count"], closed["max_sends"]), (1, 1))
+                        with p.open() as (_, store, _, _):
+                            self.assertEqual(len(store.get_delivery_attempts(closed["id"], ctx=p.owner)), attempts_before)
+                        case_by_fact = {c["source_fact_id"]: c["followup_id"] for c in p.cases()}
+                        if inc_unscoped:
+                            self.assertIsNotNone(case_by_fact.get(new_unscoped))
+                        else:
+                            self.assertNotIn(new_unscoped, case_by_fact)
+                    finally:
+                        p.memory.close()
+
+    def test_held_managed_unscoped_lineage_stays_held_until_confirmed_end(self):
+        for ambiguous_status, decision, terminal in (
+            ("unclear", "proposed", "completed"),
+            ("", "rejected", "cancelled"),
+        ):
+            with self.subTest(decision=decision, terminal=terminal):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": False})
+                    try:
+                        p.enable()
+                        env = {"category": "task", "status": "scheduled", "episode_key": "held-scope",
+                               "responsibility": "owner", "check_at": "2026-12-11T08:05:00+00:00"}
+                        root = p.add("Owner task.", {"followup_v1": env}, applicable_channel="telegram")
+                        p.tick()
+                        [original] = p.rows()
+                        p.advance(1)
+                        held = p.memory.update_fact(
+                            "Owner task needs clarification.", replaces_id=root, applicable_channel="",
+                            allow_channel_change=True, ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "status": ambiguous_status}})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["status"], row["bound_fact_id"]), ("needs_recheck", held["id"]))
+                        self.assertEqual(p.cases()[0]["decision"], decision)
+                        p.advance(1)
+                        clarified = p.memory.update_fact(
+                            "Owner task date clarified.", replaces_id=held["id"],
+                            ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": env})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["status"], row["bound_fact_id"]), ("needs_recheck", clarified["id"]))
+                        self.assertEqual((row["sends_count"], row["max_sends"]),
+                                         (original["sends_count"], original["max_sends"]))
+                        p.advance(1)
+                        ended = p.memory.update_fact(
+                            "Owner task ended.", replaces_id=clarified["id"],
+                            ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "status": terminal}})
+                        p.tick()
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["status"], row["bound_fact_id"]),
+                                         (original["id"], terminal, ended["id"]))
+                        self.assertEqual((row["sends_count"], row["max_sends"]),
+                                         (original["sends_count"], original["max_sends"]))
+                    finally:
+                        p.memory.close()
+
+    def test_greek_and_greeklish_confirmed_appointment_statuses_and_tournament_flow(self):
+        from astakos_followup_bridge.delivery import SendGate
+        with tempfile.TemporaryDirectory() as tmp:
+            p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": True})
+            try:
+                p.enable()
+                el_id = p.add("Τουρνουά ποδοσφαίρου το Σάββατο στις 15:00.", {"timezone": "Europe/Athens", "followup_v1": {
+                    "category": "appointment", "status": "προγραμματισμένο", "responsibility": "owner",
+                    "episode_key": "tourn_el", "start_at": "2026-12-15T15:00:00+02:00", "requires_preparation": False,
+                }}, applicable_channel=None)
+                grl_id = p.add("Synantisi gia podosfairo stis 18:00.", {"timezone": "Europe/Athens", "followup_v1": {
+                    "category": "appointment", "status": "programmatismeno", "responsibility": "owner",
+                    "episode_key": "tourn_grl", "start_at": "2026-12-16T18:00:00+02:00", "requires_preparation": False,
+                }}, applicable_channel=None)
+                # Negative controls: third-party, agent-owned, hypothetical, unconfirmed remain ineligible
+                third_id = p.add("Η Μαρία έχει τουρνουά.", {"timezone": "Europe/Athens", "followup_v1": {
+                    "category": "appointment", "status": "προγραμματισμένο", "responsibility": "other",
+                    "episode_key": "third", "start_at": "2026-12-15T15:00:00+02:00",
+                }}, applicable_channel=None)
+                hyp_id = p.add("Ίσως πάω στο τουρνουά.", {"timezone": "Europe/Athens", "followup_v1": {
+                    "category": "appointment", "status": "προγραμματισμένο", "responsibility": "owner",
+                    "episode_key": "hyp", "start_at": "2026-12-15T15:00:00+02:00", "hypothetical": True,
+                }}, applicable_channel=None)
+                p.tick()
+                rows_by_fact = {r["bound_fact_id"]: r for r in p.rows()}
+                self.assertIn(el_id, rows_by_fact)
+                self.assertIn(grl_id, rows_by_fact)
+                self.assertNotIn(third_id, rows_by_fact)
+                self.assertNotIn(hyp_id, rows_by_fact)
+                el_row = rows_by_fact[el_id]
+                self.assertEqual(el_row["title"], "Προγραμματισμένο ραντεβού")
+                self.assertEqual(el_row["next_eval_at_utc"], "2026-12-15T12:30:00+00:00")
+                with p.open() as (_, store, _, _):
+                    gate = SendGate(store)
+                    after_start = datetime(2026, 12, 15, 13, 5, tzinfo=timezone.utc)
+                    self.assertEqual(gate.evaluate_followup(el_row, ctx=p.owner, now=after_start).reason,
+                                     "event_policy_boundary_passed")
+            finally:
+                p.memory.close()
+
+    def test_tracked_lineage_returns_to_telegram_without_duplicate(self):
+        for episode in ({}, {"episode_key": "roundtrip"}):
+            with self.subTest(episode=episode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": False})
+                    try:
+                        p.enable()
+                        env = {"category": "task", "status": "scheduled", "responsibility": "owner",
+                               "check_at": "2026-12-11T08:05:00+00:00", **episode}
+                        root = p.add("Owner task.", {"followup_v1": env}, applicable_channel="telegram")
+                        p.tick()
+                        [original] = p.rows()
+                        p.advance(1)
+                        shared = p.memory.update_fact("Owner task shared.", replaces_id=root,
+                            applicable_channel="", allow_channel_change=True, ctx=p.memory_scope, now=p.now)
+                        p.tick()
+                        self.assertEqual(p.rows()[0]["bound_fact_id"], shared["id"])
+                        p.advance(1)
+                        scoped = p.memory.update_fact("Owner task rescheduled.", replaces_id=shared["id"],
+                            applicable_channel="telegram", allow_channel_change=True, ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "check_at": "2026-12-11T09:00:00+00:00"}})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["bound_fact_id"], row["next_eval_at_utc"]),
+                                         (original["id"], scoped["id"], "2026-12-11T09:00:00+00:00"))
+                        p.advance(1)
+                        done = p.memory.update_fact("Owner task completed.", replaces_id=scoped["id"],
+                            ctx=p.memory_scope, now=p.now, structured_value={"followup_v1": {**env, "status": "completed"}})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                         (original["id"], done["id"], "completed"))
+                    finally:
+                        p.memory.close()
+
+    def test_future_valid_unscoped_lineage_recovers_when_due(self):
+        for terminal in (False, True):
+            with self.subTest(terminal=terminal):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": False})
+                    try:
+                        p.enable()
+                        env = {"category": "task", "status": "scheduled", "responsibility": "owner",
+                               "check_at": "2026-12-11T09:00:00+00:00"}
+                        root = p.add("Owner task.", {"followup_v1": env}, applicable_channel="telegram")
+                        p.tick()
+                        [original] = p.rows()
+                        p.advance(1)
+                        shared = p.memory.update_fact("Owner task updated.", replaces_id=root,
+                            applicable_channel="", allow_channel_change=True, ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "status": "completed" if terminal else "scheduled"}})
+                        self.assertEqual(shared["status"], "updated", shared)
+                        with closing(sqlite3.connect(str(p.home / "astakos_memory" / "astakos_memory.db"))) as conn:
+                            conn.execute("UPDATE facts SET valid_from=? WHERE id=?",
+                                         ((p.now + timedelta(minutes=5)).isoformat(), shared["id"]))
+                            conn.commit()
+                        p.tick()
+                        [held] = p.rows()
+                        self.assertEqual(held["status"], "needs_recheck")
+                        self.assertEqual(p.cases()[0]["decision"], "stale")
+                        p.advance(5)
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                         (original["id"], shared["id"], "completed" if terminal else "needs_recheck"))
+                        self.assertEqual((row["sends_count"], row["max_sends"]),
+                                         (original["sends_count"], original["max_sends"]))
+                        if not terminal:
+                            p.advance(1)
+                            done = p.memory.update_fact("Owner task completed.", replaces_id=shared["id"],
+                                ctx=p.memory_scope, now=p.now,
+                                structured_value={"followup_v1": {**env, "status": "completed"}})
+                            p.tick()
+                            [row] = p.rows()
+                            self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                             (original["id"], done["id"], "completed"))
+                    finally:
+                        p.memory.close()
+
+    def test_generated_legacy_preparation_labels(self):
+        for section in ("event", "appointment", "top"):
+            with self.subTest(section=section):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "language": "en"})
+                    try:
+                        p.enable()
+                        env = {"status": "scheduled", "requires_preparation": True,
+                               "start_at": "2026-12-20T12:00:00+00:00"}
+                        structured = {**env, "category": "appointment"} if section == "top" else {section: env}
+                        fid = p.add("Legacy appointment.", structured, applicable_channel="telegram")
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["bound_fact_id"], row["title"]), (fid, "Appointment preparation"))
+                        p.advance(1)
+                        new = p.update(fid, "Legacy appointment confirmed.", structured)
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["bound_fact_id"], row["title"]), (new, "Appointment preparation"))
+                    finally:
+                        p.memory.close()
+
+    def test_nested_appointment_start_and_preparation_label_reconcile(self):
+        from astakos_followup_bridge.renderer import NotificationRenderer
+        with tempfile.TemporaryDirectory() as tmp:
+            p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": True,
+                                                 "language": "en"})
+            try:
+                p.enable()
+                envelope = {"category": "appointment", "status": "scheduled",
+                            "responsibility": "owner", "episode_key": "nested-appointment",
+                            "event": {"start_at": "2026-12-15T15:00:00+02:00"}}
+                root = p.add("Owner appointment.", {"followup_v1": {**envelope, "requires_preparation": True}},
+                             applicable_channel=None)
+                p.tick()
+                [first] = p.rows()
+                self.assertEqual(first["status"], "active")
+                self.assertEqual(first["next_eval_at_utc"], "2026-12-15T12:30:00+00:00")
+                self.assertEqual(first["condition"]["binding"]["field_path"], "followup_v1.event.start_at")
+                self.assertEqual(first["condition"]["event_policy_expiry"], "2026-12-15T13:00:00+00:00")
+                p.advance(1)
+                updated = p.update(root, "Owner appointment, no preparation needed.",
+                                   {"followup_v1": {**envelope, "requires_preparation": False}})
+                p.tick()
+                [row] = p.rows()
+                self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                 (first["id"], updated, "active"))
+                self.assertNotEqual(row["title"], first["title"])
+                renderer = NotificationRenderer(show_notification_details=False)
+                rendered = renderer.render([row], language="en").text
+                self.assertIn("Still on as scheduled?", rendered)
+                self.assertNotIn("Appointment preparation", rendered)
+                self.assertEqual(row["title"], "Scheduled appointment")
+                self.assertEqual((row["sends_count"], row["max_sends"]),
+                                 (first["sends_count"], first["max_sends"]))
+                # Independently enroll a nested start with no preparation.
+                other = p.add("Second owner appointment.", {"followup_v1": {
+                    **envelope, "episode_key": "nested-no-prep", "requires_preparation": False,
+                    "event": {"start_at": "2026-12-16T18:00:00+02:00"},
+                }}, applicable_channel=None)
+                p.tick()
+                self.assertEqual(next(r for r in p.rows() if r["bound_fact_id"] == other)["status"], "active")
+            finally:
+                p.memory.close()
+
+    def test_shared_tournament_prevents_duplicate_and_preserves_manual_followup(self):
+        from dataclasses import replace
+        from inspect import signature
+        from astakos_memory.curator import AstakosCurator
+        has_shared_capture = "share_owner_channels" in signature(AstakosCurator.curate_turn).parameters
+        if os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1":
+            self.assertTrue(has_shared_capture, "paired Memory must support shared capture")
+        if not has_shared_capture:
+            self.skipTest("legacy Memory fixture lacks shared owner capture; exercised in paired CI")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": True})
+            try:
+                p.enable()
+                # 1. Curator with share_owner_channels=True stores confirmed tournament from Telegram
+                tourn_text = "Το Σάββατο 2026-12-19 στις 09:30 έχουμε τουρνουά ποδοσφαίρου."
+                cur_res = AstakosCurator(p.memory, llm_fn=lambda *_: json.dumps({"ops": [{
+                    "action": "ADD", "entity": "Τουρνουά", "attribute": "schedule",
+                    "content": tourn_text, "memory_type": "fact",
+                    "visibility": "user_private", "applicable_channel": "telegram",
+                    "verification_state": "user_confirmed",
+                    "structured_value": {"timezone": "Europe/Athens", "followup_v1": {
+                        "category": "appointment", "status": "προγραμματισμένο", "responsibility": "owner",
+                        "episode_key": "shared_tourn", "start_at": "2026-12-19T09:30:00+02:00",
+                        "requires_preparation": False,
+                    }},
+                }]})).curate_turn(tourn_text, "Noted.", ctx=p.memory_scope, share_owner_channels=True, now=p.now)
+                self.assertEqual(cur_res["ops_applied"], 1)
+                tourn_id = cur_res["results"][0]["id"]
+                # Visible from Desktop (prevents incomplete duplicate creation)
+                desk_ctx = replace(p.memory_scope, origin_channel="desktop", verified_channel="desktop", session_id="desk-s")
+                desk_hits, _ = p.memory.search_active("τουρνουά ποδοσφαίρου", ctx=desk_ctx, top_k=5, now=p.now)
+                self.assertIn(tourn_id, {h["id"] for h in desk_hits})
+
+                # 2. Separate repaired fact with existing manual follow-up stays deduplicated across ticks
+                repaired_id = p.add("Repaired tournament fact.", {"timezone": "Europe/Athens", "followup_v1": {
+                    "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                    "episode_key": "repaired_tourn", "start_at": "2026-12-19T09:30:00+02:00",
+                    "requires_preparation": False,
+                }}, applicable_channel=None)
+                with p.open(interactive=True) as (_, store, _, _):
+                    manual = store.create_followup(
+                        ctx=p.owner, fact_id=repaired_id, title="Τουρνουά ποδοσφαίρου",
+                        trigger_kind="scheduled_recheck",
+                        next_eval_at="2026-12-19T07:00:00+00:00",
+                        deadline=None,
+                        condition={"category": "appointment", "event_policy_expiry": "2026-12-19T07:30:00+00:00"},
+                        delivery_channel="telegram", timezone_name="Europe/Athens", actor="profile_owner",
+                    )
+                    self.assertEqual(manual["status"], "created")
+                p.tick()
+                repaired_rows = [r for r in p.rows() if r["bound_fact_id"] == repaired_id]
+                self.assertEqual(len(repaired_rows), 1)
+                self.assertEqual(repaired_rows[0]["id"], manual["id"])
+                auto_rows = [r for r in p.rows() if r["bound_fact_id"] == tourn_id]
+                self.assertEqual(len(auto_rows), 1)
+            finally:
+                p.memory.close()
+
+
 @unittest.skipUnless(os.environ.get("BRIDGE_TEST_HERMES") == "1", "requires actual Hermes")
 class M5NativeCronTests(unittest.TestCase):
     def test_isolated_hermes_cron_consumes_a_committed_fact_in_shadow(self):

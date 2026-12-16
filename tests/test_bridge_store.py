@@ -525,14 +525,16 @@ class BridgeStoreTests(unittest.TestCase):
         )
         self.assertEqual(bad_tr["reason"], "secret_detected")
 
-        # Verify raw DB has zero secret substrings
-        raw = json.dumps(
-            [dict(r) for r in store._conn.execute("SELECT * FROM followups").fetchall()]
-            + [dict(r) for r in store._conn.execute("SELECT * FROM followup_events").fetchall()]
-        )
-        self.assertNotIn("sk-proj-", raw)
-        self.assertNotIn("ghp_", raw)
-        self.assertNotIn("Bearer", raw)
+        # Check actual test credentials, not incidental prefixes in temporary paths.
+        raw = json.dumps([
+            dict(r) for table in ("followups", "followup_events", "kv", "cursor_meta")
+            for r in store._conn.execute(f"SELECT * FROM {table}").fetchall()
+        ])
+        for value in (*secret_samples, "sk-proj-abcdefghijklmnopqrstuvwxyz1234",
+                      "ghp_1234567890abcdefghijklmnop", "AIzaSyD1234567890123456789012345",
+                      "abcdefghijklmnopqrstuvwxyz123456", "supersecretpass", "MySecretPass123",
+                      "topsecrettoken1234567890"):
+            self.assertNotIn(value, raw)
 
     def test_timezone_validation_and_dependency_blocking(self) -> None:
         self.assertEqual(validate_timezone("UTC"), "UTC")

@@ -18,7 +18,7 @@ CATEGORIES = {
     "delivery": ("Delivery", "Παράδοση", "waiting_external", 48),
     "repair": ("Repair", "Επισκευή", "waiting_external", 72),
     "deadline": ("Deadline", "Προθεσμία", "deadline_no_reply", None),
-    "appointment": ("Appointment preparation", "Προετοιμασία ραντεβού", "scheduled_recheck", None),
+    "appointment": ("Scheduled appointment", "Προγραμματισμένο ραντεβού", "scheduled_recheck", None),
     "commitment": ("Pending commitment", "Εκκρεμής δέσμευση", "scheduled_recheck", 24),
     "task": ("Pending task", "Εκκρεμής εργασία", "scheduled_recheck", 24),
     "dependency": ("External dependency", "Εξωτερική εξάρτηση", "waiting_external", 72),
@@ -41,6 +41,7 @@ PENDING = frozenset({
     "committed", "blocked", "εκκρεμει", "σε_αναμονη", "αναμονη", "περιμενω", "προγραμματισμενο",
     "ekkremei", "se_anamoni", "anamoni", "perimeno", "programmatismeno",
 })
+CONFIRMED_APPOINTMENT_STATUSES = frozenset({"scheduled", "committed", "προγραμματισμενο", "programmatismeno"})
 COMPLETED = frozenset({
     "completed", "done", "resolved", "received", "delivered", "confirmed", "replied",
     "ολοκληρωθηκε", "παραδοθηκε", "επιβεβαιωθηκε", "επιλυθηκε",
@@ -351,21 +352,13 @@ def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, ga
     return "proposed", "no_pre_event_window", None, None
 
 
-def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
-    """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
-    if fact.get("source_veto"):
-        return Decision("rejected", "source_veto")
-    structured = fact["structured"]
+def candidate_groups(structured):
+    """Select the structured section used for classification and generated labels."""
     envelope = structured.get("followup_v1")
     if envelope is not None and not isinstance(envelope, dict):
-        return Decision("rejected", "invalid_envelope")
+        return []
     base = envelope if envelope is not None else structured
     base_path = "followup_v1." if envelope is not None else ""
-    if _non_assertion(fact, base):
-        return Decision("rejected", "non_assertion")
-    if fact["verification_state"] != "user_confirmed":
-        return Decision("rejected", "unconfirmed")
-
     groups = []
     top_category = _category(base.get("category") or base.get("kind") or base.get("type"))
     if top_category:
@@ -377,6 +370,24 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                 groups.append((key, nested, key + "."))
         if not groups and isinstance(base.get("event"), dict) and base["event"].get("requires_preparation") is True:
             groups.append(("appointment", base["event"], "event."))
+    return groups
+
+
+def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
+    """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
+    if fact.get("source_veto"):
+        return Decision("rejected", "source_veto")
+    structured = fact["structured"]
+    envelope = structured.get("followup_v1")
+    if envelope is not None and not isinstance(envelope, dict):
+        return Decision("rejected", "invalid_envelope")
+    base = envelope if envelope is not None else structured
+    if _non_assertion(fact, base):
+        return Decision("rejected", "non_assertion")
+    if fact["verification_state"] != "user_confirmed":
+        return Decision("rejected", "unconfirmed")
+
+    groups = candidate_groups(structured)
     if len(groups) != 1:
         return Decision("rejected", "ambiguous_structure" if groups else "unsupported_structure")
 
@@ -403,9 +414,11 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         # calendar event, unknown responsibility or vague/pending mention
         # must not turn into a reminder merely because it has a date.
         start = data.get("start_at")
+        if start is None:
+            _, start = extract_json_path(data, "event.start_at")
         attendance = (prefix == "followup_v1."
                       and data.get("responsibility") == "owner"
-                      and status in {"scheduled", "committed"}
+                      and status in CONFIRMED_APPOINTMENT_STATUSES
                       and isinstance(start, str)
                       and (_instant(start) is not None or EVENT_DATE.fullmatch(start)))
         if not attendance:
@@ -415,7 +428,9 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                for found, raw in [extract_json_path(data, field)] if found and raw is not None]
     valid_until = _instant(fact.get("valid_until"))
     start_date = data.get("start_at")
-    if (prefix == "followup_v1." and len(present) == 1 and present[0][0] == "start_at"
+    if start_date is None:
+        _, start_date = extract_json_path(data, "event.start_at")
+    if (prefix == "followup_v1." and len(present) == 1 and present[0][0] in {"start_at", "event.start_at"}
             and isinstance(start_date, str) and EVENT_DATE.fullmatch(start_date)):
         zone_name = data.get("timezone", structured.get("timezone"))
         outcome, reason, next_at, policy_expiry = _date_recheck(
@@ -439,8 +454,9 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         checks = [entry for entry in present if entry[0] in {"check_at", "recheck_at"}]
         etas = [entry for entry in present if entry[0] == "eta"]
         fields = {entry[0] for entry in present}
-        if (fields <= {"start_at", "check_at", "recheck_at", "eta"}
-                and "start_at" in fields and len(checks) <= 1 and (checks or etas)):
+        if (fields <= {"start_at", "event.start_at", "check_at", "recheck_at", "eta"}
+                and len(fields & {"start_at", "event.start_at"}) == 1
+                and len(checks) <= 1 and (checks or etas)):
             # An explicit recheck wins over an expected arrival/reply time.
             # Do not silently schedule an imprecise secondary anchor or conflicting aliases.
             if any(_instant(entry[3]) is None for entry in checks + etas):

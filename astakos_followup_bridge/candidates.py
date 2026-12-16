@@ -9,7 +9,7 @@ from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_c
 from .bridge_store import OPEN_STATUSES, successful_attempt_started_at, utc_now
 from .candidate_rules import (
     CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
-    canonical, classify, fingerprint, confirmed_recheck_anchor,
+    canonical, classify, fingerprint, confirmed_recheck_anchor, candidate_groups,
 )
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
@@ -277,7 +277,7 @@ class CandidateProcessor:
             counts[row["decision"]] = counts.get(row["decision"], 0) + row["n"]
             if row["decision"] == "rejected":
                 reasons[row["reason"]] = reasons.get(row["reason"], 0) + row["n"]
-        return {
+        out = {
             "status": "restore_hold" if state.get("restore_hold") else
                       "enabled" if _state_grant(self.config, state) else "disabled",
             "ceiling": self.config.automatic.ceiling,
@@ -286,6 +286,15 @@ class CandidateProcessor:
             "last_page_size": state.get("last_page_size", 0),
             "processing_failures": state.get("processing_failures", 0),
         }
+        mem_cfg = self.config.home / "astakos_memory" / "config.json"
+        if not self.config.automatic.include_unscoped and mem_cfg.is_file():
+            try:
+                parsed = json.loads(mem_cfg.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("shared_owner_channels") is True:
+                    out["warnings"] = ["shared_owner_channels_requires_include_unscoped"]
+            except Exception:
+                pass
+        return out
 
     def record_failure(self):
         def write(conn):
@@ -337,6 +346,11 @@ class CandidateProcessor:
             if head[1] != orig_seq:
                 state["sweep"] = ""
                 state["sweep_pending"] = True
+            retry_at = state.get("sweep_retry_at")
+            if retry_at and retry_at <= utc_now(now):
+                state.pop("sweep_retry_at", None)
+                state["sweep"] = ""
+                state["sweep_pending"] = True
             if head[1] != orig_seq or state.get("sweep_pending"):
                 self._sweep(conn, scope, state, now)
             self.config.links()
@@ -379,8 +393,12 @@ class CandidateProcessor:
                WHERE l.scope=? AND l.fact_id=?""", (self.scope_id, fact_id),
         ).fetchone()
 
-    def _fact(self, scope, fact_id):
-        return self.memory.get_candidate_fact(replace(scope, fact_ids=frozenset({fact_id})), fact_id)
+    def _fact(self, scope, fact_id, *, allow_unscoped_lineage=False):
+        return self.memory.get_candidate_fact(
+            replace(scope, fact_ids=frozenset({fact_id})),
+            fact_id,
+            allow_unscoped_lineage=allow_unscoped_lineage,
+        )
 
     def _save_state(self, conn, case, status, reason, now, *, clear=False):
         if case["decision"] == status and case["reason"] == reason and case["classifier"] == CLASSIFIER_VERSION:
@@ -469,6 +487,7 @@ class CandidateProcessor:
             # ancestry from an episode-key dedup link.
             child = fact
             seen = {fact_id}
+            crossed_unscoped = False
             for _ in range(PAGE_SIZE):
                 if len(child["parents"]) != 1:
                     break
@@ -477,6 +496,10 @@ class CandidateProcessor:
                     break
                 seen.add(parent_id)
                 parent = self._fact(scope, parent_id)
+                if parent is None and not scope.include_unscoped:
+                    parent = self._fact(scope, parent_id, allow_unscoped_lineage=True)
+                    if parent is not None:
+                        crossed_unscoped = True
                 if (parent is None or parent["status"] != "superseded"
                         or parent["children"] != [child["id"]]
                         or int(parent["revision"]) >= int(child["revision"])
@@ -485,6 +508,12 @@ class CandidateProcessor:
                     break
                 case = self._case(conn, parent_id)
                 if case is not None and case["source_fact_id"] == parent_id:
+                    if crossed_unscoped:
+                        bound = (conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+                                 if case["followup_id"] else None)
+                        if (bound is None or bound["owner_user_id"] != scope.ctx.owner_user_id
+                                or json.loads(bound["condition_json"]).get("bridge_m5_grant") != scope.grant):
+                            break
                     parents[case["id"]] = case
                     break
                 child = parent
@@ -563,6 +592,12 @@ class CandidateProcessor:
                             now=now,
                         )
                         self._handle_tx_result(res, bound, scope)
+                        if (not_yet_valid and scope.include_unscoped
+                                and not self.config.automatic.include_unscoped):
+                            retry_at = utc_now(vf_dt)
+                            previous = state.get("sweep_retry_at")
+                            if not previous or retry_at < previous:
+                                state["sweep_retry_at"] = retry_at
         self._save_state(conn, case, "stale", "outside_fact_validity", now, clear=True)
 
     def _rearm_requested_check(self, conn, scope, case, bound, fact, decision, now):
@@ -630,6 +665,12 @@ class CandidateProcessor:
             else:
                 updated_cond.pop("event_policy_expiry", None)
             target_status = bound["status"] if bound["status"] in NON_AUTO_ACTIVATE_STATUSES else "active"
+            # Only refresh generated appointment labels, never custom titles.
+            title = bound["title"]
+            if decision.category == "appointment" and title in {
+                *CATEGORIES["appointment"][:2], "Appointment preparation", "Προετοιμασία ραντεβού",
+            }:
+                title = self._candidate_title(fact, decision)
             unchanged = (
                 bound["bound_fact_id"] == fact["id"]
                 and int(bound["bound_revision"]) == int(fact["revision"])
@@ -637,6 +678,7 @@ class CandidateProcessor:
                 and bound["status"] == target_status
                 and bound["next_eval_at_utc"] == decision.next_at
                 and bound["deadline_utc"] == decision.deadline
+                and bound["title"] == title
                 and existing_cond == updated_cond
             )
             rearm = self._rearm_requested_check(
@@ -654,6 +696,7 @@ class CandidateProcessor:
                     deadline_utc=decision.deadline,
                     clear_deadline=(decision.deadline is None),
                     condition=updated_cond,
+                    title=title if title != bound["title"] else None,
                     extend_send_budget=rearm,
                     _rearm_scope=scope,
                     _rearm_recipient=scope.verified_recipient,
@@ -933,6 +976,14 @@ class CandidateProcessor:
                 continue
             self._consider(conn, scope, state, case, fact, now, allow_reclassify=True)
 
+    def _candidate_title(self, fact, decision):
+        title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
+        groups = candidate_groups(fact.get("structured", {}))
+        if (decision.category == "appointment" and len(groups) == 1
+                and groups[0][1].get("requires_preparation") is True):
+            title = "Προετοιμασία ραντεβού" if self.config.language == "el" else "Appointment preparation"
+        return title
+
     def _create(self, conn, scope, state, fact, decision, now):
         enrolled = state["level"] == LEVELS["enroll"]
         condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
@@ -942,7 +993,7 @@ class CandidateProcessor:
             condition["binding"] = decision.binding
         if decision.event_policy_expiry:
             condition["event_policy_expiry"] = decision.event_policy_expiry
-        title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
+        title = self._candidate_title(fact, decision)
         ctx = replace(scope.ctx, scheduled_fact_ids=frozenset({fact["id"]}))
         result = self.store.create_followup(
             ctx=ctx, fact={"id": fact["id"], "revision": fact["revision"], "owner_user_id": ctx.owner_user_id,
@@ -989,22 +1040,76 @@ class CandidateProcessor:
         if not ambiguous and set(parents) == {case["id"]}:
             self._consider(conn, scope, state, case, target, now)
 
+    def _reconcile_superseded_bound_unscoped(self, conn, scope, state, case, fact, bound, now):
+        """Follow a verified reciprocal lineage chain for an already-bound follow-up when scope becomes unscoped."""
+        held_managed = (
+            bound["status"] == "needs_recheck"
+            and json.loads(bound["condition_json"]).get("bridge_m5_grant") == scope.grant
+        )
+        if (scope.include_unscoped
+                or case["policy_epoch"] != state["epoch"]
+                or (case["decision"] not in {"accepted", "enrolled"} and not held_managed)
+                or case["reason"] == "ambiguous_lineage"
+                or case["source_fact_id"] != fact["id"]
+                or bound["status"] not in OPEN_STATUSES
+                or bound["owner_user_id"] != scope.ctx.owner_user_id):
+            return
+        cur = fact
+        seen = {fact["id"]}
+        leaf = None
+        for _ in range(PAGE_SIZE):
+            children = [_tracked_id(c) for c in (cur.get("children") or []) if _tracked_id(c)]
+            if len(children) != 1 or cur["status"] != "superseded":
+                break
+            cid = children[0]
+            if cid in seen:
+                break
+            seen.add(cid)
+            nxt = self._fact(scope, cid, allow_unscoped_lineage=True)
+            if (nxt is None or nxt.get("parents") != [cur["id"]]
+                    or int(nxt["revision"]) <= int(cur["revision"])
+                    or nxt["verification_state"] != "user_confirmed"
+                    or nxt.get("source_veto")):
+                break
+            cur = nxt
+            if cur["status"] != "superseded":
+                leaf = cur
+                break
+        if leaf is None or leaf.get("applicable_channel") not in {None, scope.ctx.verified_channel}:
+            return
+        lineage_scope = replace(scope, include_unscoped=True)
+        if leaf["status"] in {"forgotten", "archived"}:
+            self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+            return
+        if leaf["status"] != "active" or not is_interval_current(leaf["valid_from"], leaf["valid_until"], now):
+            self._expire_or_hold_invalid(conn, lineage_scope, state, case, leaf, now)
+            return
+        self._consider(conn, lineage_scope, state, case, leaf, now)
+
     def _sweep(self, conn, scope, state, now):
         rows = conn.execute(
             """SELECT * FROM candidate_cases WHERE scope=? AND id>? AND decision NOT IN ('revoked','suppressed')
                ORDER BY id LIMIT ?""", (self.scope_id, state.get("sweep", ""), SWEEP_SIZE),
         ).fetchall()
         for case in rows:
-            fact = self._fact(scope, case["source_fact_id"])
+            bound = (conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+                     if case["followup_id"] else None)
+            allow_bound_unscoped = bool(
+                not scope.include_unscoped
+                and bound is not None
+                and bound["status"] in OPEN_STATUSES
+                and bound["owner_user_id"] == scope.ctx.owner_user_id
+            )
+            fact = self._fact(scope, case["source_fact_id"], allow_unscoped_lineage=allow_bound_unscoped)
             if fact is None or fact["status"] in {"forgotten", "archived"}:
                 self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
                 continue
-            if case["followup_id"]:
-                bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
-                if bound and bound["status"] == "cancelled":
-                    self._save_state(conn, case, "suppressed", "owner_cancelled", now)
-                elif bound and fact["status"] == "superseded":
-                    self._repair_terminal_binding(conn, scope, state, case, bound, now)
+            if bound and bound["status"] == "cancelled":
+                self._save_state(conn, case, "suppressed", "owner_cancelled", now)
+            elif bound and fact["status"] == "superseded":
+                if not scope.include_unscoped:
+                    self._reconcile_superseded_bound_unscoped(conn, scope, state, case, fact, bound, now)
+                self._repair_terminal_binding(conn, scope, state, case, bound, now)
         state["sweep_pending"] = len(rows) == SWEEP_SIZE
         state["sweep"] = rows[-1]["id"] if state["sweep_pending"] else ""
 
