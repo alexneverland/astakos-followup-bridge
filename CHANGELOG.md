@@ -4,6 +4,14 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0.dev13] - 2026-12-16
+
+- Confirmed owner appointments without preparation, including nested event starts and Greek/Greeklish statuses.
+- Preserve preparation labels for supported legacy appointments and refresh generated labels on revision changes.
+- Reconcile existing tracked shared/channel-scoped lineage, including held and future-valid cases, without duplicate enrollment or resetting delivery history.
+- Document shared-owner configuration pairing and preserve existing grants and send budgets.
+- No schema migration, additional routine inference, or automatic live activation.
+
 ## [0.1.0.dev12] - 2026-12-16
 
 - Optional conversational questions and owner/agent/unknown responsibility boundary.
