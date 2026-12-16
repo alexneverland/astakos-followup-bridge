@@ -48,7 +48,7 @@ jobs:
     env:
       # Immutable paired Memory SHA (pre-release audit fixes PR #28).
       # Re-pin to the final merged Memory main commit if Memory is squash-merged before Bridge.
-      PAIRED_MEMORY_SHA: 1c03f774144ca55921726f36ed6b51eea3696c1d
+      PAIRED_MEMORY_SHA: ae08aad7a42aff670cd830665752e6c2c352105b
     strategy:
       fail-fast: false
       matrix:
