@@ -5,7 +5,7 @@ The configured Hermes profile keeps cron output local. An approved SEND from the
 | Active Autonomous v0.7.2 | Bridge |
 |---|---|
 | Personal Telegram DM, groups off, Europe/Athens | Same configured DM, verified against Astakos owner links. Europe/Athens default. |
-| Quiet 23:00–08:00, cooldown 90 minutes | Same hours and interval. The Bridge journal supplies its own cooldown. Autonomous overlap and counterfactual holds are diagnostic. |
+| Quiet 23:00–08:00, cooldown 90 minutes | Defaults are the same, but the Bridge can independently configure quiet hours and cooldown. A zero cooldown removes the owner-wide time interval, not delivery fencing. Autonomous overlap and counterfactual holds are diagnostic. |
 | One DM, up to 3 topics and 6 nonblank lines. The review prompt asks for short owner-language messages. 1,200 characters is the stored-text cap. | Same topic and line limits, isolated by verified destination and fact scope. A deterministic Greek/English summary starts with `Astakos ·` and enforces a 1,200-character outbound cap. |
 | Send schedules a revisit after 24 hours. Silent checks back off 1, 2, 4 and 7 days, or use a specified snooze. Repeated notifications need new information. | Live skips use 1, 2, 4 and 7 days. Review snooze remains 15 minutes to 24 hours. An automatic item sends at most once. Confirmed source closure is reconciled. |
 | Feedback in a 30-day window mutes the motivation category after one annoyed or three ignored. Later conversation supplies accepted, useless and other feedback. | Owner commands mute/unmute Bridge categories and resolve/cancel items. Review has authorized fact evidence and a preview. Automatic conversation-feedback scoring, timed auto-mutes and repeat reminders are outside this pipeline. |
@@ -28,6 +28,25 @@ Every final transport attempt still requires a fresh review generation, current 
 2. In the intended Hermes profile run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled true`. Leave `shadow_mode: true` to retain local cron output.
 3. From the linked DM run `/bridge live on`, then `/bridge live status`, for a one-DM pilot. After a successful pilot and separate approval, run `hermes config set plugins.entries.astakos-followup-bridge.settings.continuous_delivery_enabled true` and `/bridge live continuous`, then verify `/bridge live status`.
 4. To stop dispatch, run `/bridge live off`. For an operator-level stop, run `hermes config set plugins.entries.astakos-followup-bridge.settings.live_delivery_enabled false`. Use `/bridge mute CATEGORY` and `/bridge unmute CATEGORY` for narrower controls. Use `/bridge resolve ID` to close an item after an owner-confirmed outcome.
+
+## Optional delivery timing
+
+The defaults remain 23:00-08:00 and 90 minutes for existing profiles. To opt in to
+midnight-08:00 and no owner-wide cooldown, set the following integer values in
+the Bridge plugin settings:
+
+- quiet_start_hour: 0
+- quiet_end_hour: 8
+- cooldown_minutes: 0
+
+Zero disables only the time-based owner cooldown. Due times, category mutes,
+quiet hours, max sends, owner reservation mutex, receipt and uncertain-delivery
+fences, and bounded batching remain enforced. Both the SendGate and the atomic
+owner reservation use the same configured interval. Changing the gate policy
+invalidates the prior live consent fingerprint; changing quiet hours also
+invalidates the automatic policy grant. Reauthorize through the linked owner DM,
+and review existing managed follow-ups under the new grant rather than assuming
+automatic backfill. The scheduler still determines actual delivery latency.
 
 ## Optional conversational notifications
 

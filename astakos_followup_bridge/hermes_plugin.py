@@ -4,7 +4,8 @@ from dataclasses import replace
 import re
 import threading
 
-from .candidates import CATEGORIES, CandidateProcessor, LEVELS, automatic_creation_authorized
+from .candidates import CATEGORIES, CandidateProcessor, LEVELS, automatic_creation_authorized, current_grant
+from .candidate_rules import is_owner_scheduled_recheck
 from .bridge_store import (
     OPEN_STATUSES, TRIGGER_KINDS, TimezoneDatabaseUnavailableError, normalize_utc_iso, validate_timezone,
 )
@@ -20,6 +21,7 @@ ID = re.compile(r"[A-Za-z0-9._:-]{1,160}")
 FIELDS = {
     "id": {"type": "string", "maxLength": 160},
     "fact_id": {"type": "string", "maxLength": 160, "description": "ID of an existing authorized fact; never create a parallel plain memory just to obtain this ID."},
+    "expected_revision": {"type": "integer", "minimum": 1},
     "title": {"type": "string", "maxLength": 300},
     "trigger_kind": {"enum": sorted(TRIGGER_KINDS)},
     "next_eval_at": {"type": "string", "maxLength": 40, "description": "Explicit recheck time, ISO 8601 with offset."},
@@ -38,6 +40,13 @@ TOOLS = {
                ("fact_id", "title", "trigger_kind", "next_eval_at"),
                ("deadline", "condition", "dependency_followup_id", "dependency_fact_id", "manual_override")),
     "view": ("View authorized follow-ups or one follow-up by ID.", (), ("id",)),
+    "confirm_schedule": (
+        "Verify automatic Bridge enrollment for the exact Memory receipt just committed by "
+        "astakos_schedule_reminder in this same owner turn. Performs at most one ordinary bounded "
+        "candidate reconciliation pass under existing grants. Never sends a notification or grants "
+        "permission. Use only after that explicit scheduling tool, not on normal chat or implicit reminders. "
+        "Enrollment is not a guarantee of exact delivery time; existing quiet hours and polling still apply.",
+        ("fact_id", "expected_revision"), ()),
     "update": ("Change an open follow-up's evaluation time or deadline.", ("id",),
                ("next_eval_at", "deadline", "clear_deadline")),
     "resolve": ("Complete a follow-up when the owner confirms the outcome.", ("id",), ()),
@@ -90,6 +99,9 @@ def validate_args(operation, args):
             if (type(value) is not dict or not value.keys() <= {"binding", "dependency", "category"}
                     or len(canonical(value)) > 8192):
                 raise ValueError("invalid_condition")
+        elif key == "expected_revision":
+            if type(value) is not int or value < 1:
+                raise ValueError("invalid_revision")
         elif key in {"clear_deadline", "manual_override"}:
             if type(value) is not bool:
                 raise ValueError("invalid_arguments")
@@ -99,7 +111,64 @@ def validate_args(operation, args):
             raise ValueError("invalid_id")
 
 
-def run_tool(operation, args, config, ctx, store, runner):
+def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
+    """Reuse the normal candidate path; do not send or create a manual bypass."""
+    fid, rev = args["fact_id"], args["expected_revision"]
+
+    def current_fact():
+        fact = runner.astakos_client.get_authorized_fact(fid, ctx, delivery_channel=config.channel)
+        if (not fact or fact.get("owner_user_id") != ctx.owner_user_id
+                or fact.get("revision") != rev or not is_owner_scheduled_recheck(fact)):
+            return None
+        return fact
+
+    def receipt(fact, grant):
+        if not fact or not grant:
+            return None
+        scope = replace(ctx, scheduled_review_only=True, candidate_grant=grant)
+        rows = store.list_followups(ctx=scope, bound_fact_id=fid, channel=config.channel, limit=2)
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if (row["status"] != "active" or row["bound_revision"] != rev
+                or row["bound_content_sha256"] != fact["content_sha256"]
+                or row["bound_structured_sha256"] != fact["structured_sha256"]):
+            return None
+        return {"status": "enrolled", "id": row["id"], "fact_id": fid, "revision": rev,
+                "next_eval_at": row["next_eval_at_utc"],
+                "delivery_channel": row["delivery_channel"],
+                "live_delivery_authorized": bool(config.cron_enabled and config.live_grant(store))}
+
+    fact = current_fact()
+    if not fact:
+        return {"status": "rejected", "reason": "schedule_unavailable_or_stale"}
+    if not config.cron_enabled:
+        return {"status": "not_enrolled", "reason": "scheduler_disabled"}
+    processor = CandidateProcessor(config, config.cron_context(), store, runner.astakos_client,
+                                   policy_loader=policy_loader, gate_policy=runner.gate.policy)
+    diagnostics = processor.diagnostics()
+    grant = current_grant(config, store)
+    if not grant or diagnostics["level"] < LEVELS["enroll"]:
+        return {"status": "not_enrolled", "reason": "automatic_enrollment_not_authorized"}
+    result = receipt(fact, grant)
+    if result:
+        return result
+    # The same bounded transaction the five-minute job would run. No direct
+    # creation, no cursor shortcut, no LLM/review/dispatch. A backlog or hold
+    # remains pending and is never falsely reported as enrolled.
+    processor.tick()
+    grant = current_grant(config, store)
+    fact = current_fact()
+    if not fact:
+        return {"status": "rejected", "reason": "schedule_unavailable_or_stale"}
+    if not grant:
+        return {"status": "not_enrolled", "reason": "automatic_enrollment_not_authorized"}
+    return receipt(fact, grant) or {"status": "awaiting_reconciliation", "fact_id": fid, "revision": rev}
+
+
+def run_tool(operation, args, config, ctx, store, runner, *, policy_loader=None):
+    if operation == "confirm_schedule":
+        return confirm_schedule(args, config, ctx, store, runner, policy_loader=policy_loader)
     try:
         schedule = {
             key: normalize_utc_iso(args[key], tz_name="Europe/Athens") if key in args else None
@@ -265,6 +334,18 @@ def _agent_write_allowed(access):
         return False
 
 
+def _schedule_commit_allowed(access, args):
+    try:
+        from plugins.memory import import_provider_module
+
+        policy = import_provider_module("astakos-memory", "batch_confirmation")
+        return policy.current_schedule_commit(
+            access.profile_id, access.gateway_session_key, access.owner_user_id,
+            args["fact_id"], args["expected_revision"]) is True
+    except Exception:
+        return False
+
+
 def register(ctx):
     """Register via the real Hermes PluginContext, with lazy per-call profile resources."""
     from gateway.session_context import bound_session_env
@@ -315,7 +396,10 @@ def register(ctx):
             def authorized_tool(config, access, store, _reconciler, runner):
                 if operation != "view" and not _agent_write_allowed(access):
                     return {"status": "rejected", "reason": "ordinary_turn_write_not_authorized"}
-                return run_tool(operation, args, config, access, store, runner)
+                if operation == "confirm_schedule" and not _schedule_commit_allowed(access, args):
+                    return {"status": "rejected", "reason": "same_turn_schedule_commit_required"}
+                return run_tool(operation, args, config, access, store, runner,
+                                policy_loader=lambda: Companion.load(home, ctx.get_config))
 
             return invoke(authorized_tool)
         return handler
