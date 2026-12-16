@@ -2646,7 +2646,13 @@ class PreReleaseAuditRegressionTests(unittest.TestCase):
 
     def test_shared_tournament_prevents_duplicate_and_preserves_manual_followup(self):
         from dataclasses import replace
+        from inspect import signature
         from astakos_memory.curator import AstakosCurator
+        has_shared_capture = "share_owner_channels" in signature(AstakosCurator.curate_turn).parameters
+        if os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1":
+            self.assertTrue(has_shared_capture, "paired Memory must support shared capture")
+        if not has_shared_capture:
+            self.skipTest("legacy Memory fixture lacks shared owner capture; exercised in paired CI")
         with tempfile.TemporaryDirectory() as tmp:
             p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": True})
             try:
