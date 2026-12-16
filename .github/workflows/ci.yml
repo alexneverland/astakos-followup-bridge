@@ -46,9 +46,9 @@ jobs:
 
   paired-memory-tests:
     env:
-      # Immutable 40-hex Memory commit SHA (fix/pre-release-audit-20261216 PR commit).
+      # Immutable paired Memory SHA (shared-owner capture PR #27).
       # Re-pin to the final merged Memory main commit if Memory is squash-merged before Bridge.
-      PAIRED_MEMORY_SHA: f3f4ebb6bf4eb3f318403ba6887d8b0e40d50ae7
+      PAIRED_MEMORY_SHA: a953ec2abaed8c5f60beef8422de95692fa4d0a7
     strategy:
       fail-fast: false
       matrix:

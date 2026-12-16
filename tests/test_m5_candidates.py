@@ -262,6 +262,39 @@ class M5CandidateTests(unittest.TestCase):
         self.profile = SyntheticProfile(root.name)
         self.addCleanup(self.profile.memory.close)
 
+    def test_scheduled_owner_appointment_without_preparation_enrolls(self):
+        p=self.profile
+        p.enable()
+        start=p.now+timedelta(days=3)
+        env={"category":"appointment","status":"scheduled","episode_key":"tournament",
+             "responsibility":"owner","start_at":start.isoformat()}
+        fid=p.add("tournament",{"followup_v1":env})
+        p.tick()
+        case=next(c for c in p.cases() if c["source_fact_id"]==fid)
+        self.assertEqual("enrolled",case["decision"],case)
+        row=next(r for r in p.rows() if r["root_fact_id"]==fid)
+        self.assertEqual("active",row["status"])
+        self.assertEqual((start-timedelta(minutes=30)).isoformat(),row["next_eval_at_utc"])
+        p.tick()
+        self.assertEqual(1,len(p.rows()))
+
+    def test_appointment_attendance_does_not_promote_legacy_or_unconfirmed_events(self):
+        base={"category":"appointment","status":"scheduled","responsibility":"owner",
+              "start_at":(NOW+timedelta(days=3)).isoformat()}
+        for patch in ({"responsibility":"unknown"},{"responsibility":"agent"},
+                      {"status":"pending"},{"start_at":"unknown"}):
+            fact={"structured":{"followup_v1":{**base,**patch}},"markers":[],
+                  "verification_state":"user_confirmed","observed_at":NOW.isoformat(),"valid_until":None}
+            self.assertNotEqual("eligible",classify(fact,{},NOW).status,patch)
+        for structured,verification in (({"event":{**base,"requires_preparation":False}},"user_confirmed"),
+                                        ({"followup_v1":base},"assistant_inferred")):
+            fact={"structured":structured,"markers":[],"verification_state":verification,
+                  "observed_at":NOW.isoformat(),"valid_until":None}
+            self.assertNotEqual("eligible",classify(fact,{},NOW).status)
+        fact={"structured":{"followup_v1":{**base,"start_at":(NOW-timedelta(seconds=1)).isoformat()}},
+              "markers":[],"verification_state":"user_confirmed","observed_at":NOW.isoformat(),"valid_until":None}
+        self.assertEqual("stale",classify(fact,{},NOW).status)
+
     def test_confirm_schedule_uses_delivery_appointment_boundary_before_next_poll(self):
         p = self.profile
         p.enable()

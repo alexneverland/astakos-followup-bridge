@@ -398,7 +398,18 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
     if not owner_checkin_allowed(structured):
         return Decision("rejected", "not_owner_responsibility", category, trigger, episode=episode)
     if category == "appointment" and data.get("requires_preparation") is not True:
-        return Decision("rejected", "preparation_not_confirmed", category, trigger, episode=episode)
+        # A versioned, explicitly owner-facing scheduled appointment is a real
+        # attendance obligation even when no preparation is needed. A legacy
+        # calendar event, unknown responsibility or vague/pending mention
+        # must not turn into a reminder merely because it has a date.
+        start = data.get("start_at")
+        attendance = (prefix == "followup_v1."
+                      and data.get("responsibility") == "owner"
+                      and status in {"scheduled", "committed"}
+                      and isinstance(start, str)
+                      and (_instant(start) is not None or EVENT_DATE.fullmatch(start)))
+        if not attendance:
+            return Decision("rejected", "preparation_not_confirmed", category, trigger, episode=episode)
 
     present = [(field, rule, offset, raw) for field, rule, offset in SCHEDULE_FIELDS
                for found, raw in [extract_json_path(data, field)] if found and raw is not None]
