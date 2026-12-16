@@ -1,6 +1,6 @@
 # M4 shadow installation and rollback
 
-Historical M4 procedures below describe the shadow foundation; for current dev11 setup, see [Installation](INSTALLATION.md) and [M6 consent](M6_LIVE_DELIVERY.md).
+Historical M4 procedures below describe the shadow foundation; for current dev12 setup, see [Installation](INSTALLATION.md) and [M6 consent](M6_LIVE_DELIVERY.md).
 
 ## Installation
 

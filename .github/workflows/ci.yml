@@ -48,7 +48,7 @@ jobs:
     env:
       # Immutable 40-hex Memory commit SHA (fix/pre-release-audit-20261216 PR commit).
       # Re-pin to the final merged Memory main commit if Memory is squash-merged before Bridge.
-      PAIRED_MEMORY_SHA: 1ba7fe1e772d55513c872ec9dea97d7b29986adc
+      PAIRED_MEMORY_SHA: f3f4ebb6bf4eb3f318403ba6887d8b0e40d50ae7
     strategy:
       fail-fast: false
       matrix:
