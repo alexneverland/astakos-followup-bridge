@@ -2,6 +2,14 @@
 
 All notable milestones for `astakos-followup-bridge` are documented here.
 
+## [Unreleased]
+
+- Optional conversational questions and owner/agent/unknown responsibility boundary.
+- Immutable ordered batch receipt evidence, paired Memory confirmation fences and verified explicit owner rechecks after successful delivery.
+- Profile-configurable quiet hours and owner cooldown, including a zero interval without weakening delivery fencing.
+- Verify same-turn explicit Memory scheduling through the bounded bridge_confirm_schedule enrollment check. No immediate send, new authorization or additional inference solely for enrollment.
+- No new version, schema migration or automatic live activation. Actual grouped approval and clean-host distribution remain verification gates.
+
 ## [0.1.0.dev11] - Verified notification details (2026-12-13)
 
 - With explicit opt-in and renewed live consent, render bounded subjects and typed event times from authorized current owner-confirmed follow-up facts. Old or invalid titles retain the generic fallback.

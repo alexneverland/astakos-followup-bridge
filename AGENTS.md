@@ -39,6 +39,9 @@
 - Manual bridge_create must not compete with an active owner automatic creation/enrollment grant by default. Preserve explicitly requested manual_override as unenrolled, reject impossible hard-deadline/recheck combinations on create, owner edits and enrollment, and do not infer deadlines from ETA or prose.
 - Follow multi-revision updates only along bounded reciprocal single-parent lineage; episode aliases are not lineage. For a confirmed terminal candidate, rebind and close atomically with CAS and lease fencing, without requiring the obsolete scheduling field. Upgrade recovery is restricted to already tracked managed needs_recheck cases under the current grant/epoch; preserve restore and ambiguous-lineage holds.
 - Preserve the Windows bootstrap workaround and delivery barriers.
+- bridge_confirm_schedule verifies only the exact current-turn explicit Memory scheduling receipt (ID and revision), and may perform one bounded ordinary candidate reconciliation pass under existing grants. Never use it to create authorization or send a notification. Support native deferred tool discovery without modifying Hermes core.
+- For grouped replies, verify the paired Memory turn verdict before any agent mutation; keep host-approved atomic Memory changes separate from Bridge enrollment, and do not bypass the receipt fence. Preserve the authenticated standalone slash-command path.
+- Verified explicit owner rechecks may add one allowance within the existing lifetime ceiling, with exact recipient/receipt/lineage evidence; keep cooldown, quiet hours, max sends and delivery fencing independent.
 
 ## M6 live delivery
 
@@ -63,3 +66,5 @@ Use synthetic storage and mocked inference and transports. Keep work on its feat
 ## Distribution
 
 The repository-root plugin.yaml and __init__.py mirror the existing manual integration entrypoint and manifest. Keep both pairs identical and validate the root in an isolated Hermes environment. The root candidate is not a one-click catalog release: launcher provisioning, public API migration and clean dependency validation remain separate gates. CI pins the Memory beta.9 commit and runs the offline synthetic suite on Linux and Windows; Hermes-only tests still require a separately prepared host.
+
+The development integration has six Bridge tool schemas. Do not treat the older beta.9 release pin in offline CI as proof that current paired reminder changes were exercised; the paired matrix must also use an immutable compatible Memory SHA containing the intended integration. Check the actual pin before release.

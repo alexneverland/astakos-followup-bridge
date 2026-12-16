@@ -38,11 +38,11 @@ Independent community pre-release. Not an official Nous Research product or an a
 
 ## Current status
 
-The self-contained Hermes companion defaults to shadow mode (`live_delivery_enabled: false`). The [M6 pilot](docs/M6_LIVE_DELIVERY.md) allows one outbound DM attempt per explicit owner activation. With the additional disabled-by-default continuous_delivery_enabled ceiling and explicit /bridge live continuous consent, future eligible batches may dispatch without rearming. Each automatic item remains limited to one send; quiet hours, Bridge cooldown and all delivery fences remain in effect. Owner-authorized follow-ups use `/bridge` tools or committed Astakos `curator_log` changes with explicit consent (`/bridge auto enable detect|create|enroll`). Bridge and **Hermes Autonomous (`v0.7.2`)** run in parallel.
+The self-contained Hermes companion defaults to shadow mode (`live_delivery_enabled: false`). The [M6 pilot](docs/M6_LIVE_DELIVERY.md) allows one outbound DM attempt per explicit owner activation. With the additional disabled-by-default continuous_delivery_enabled ceiling and explicit /bridge live continuous consent, future eligible batches may dispatch without rearming. Each automatic item starts with one send allowance; a verified explicit owner recheck can add one allowance within the lifetime ceiling; quiet hours, Bridge cooldown and all delivery fences remain in effect. Owner-authorized follow-ups use `/bridge` tools or committed Astakos `curator_log` changes with explicit consent (`/bridge auto enable detect|create|enroll`). Bridge and **Hermes Autonomous (`v0.7.2`)** run in parallel.
 
 See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration example](integration/hermes/config.example.yaml), [installation and rollback guide](docs/M4_ROLLOUT.md), [M5 architecture](docs/M5_ARCHITECTURE.md), and [M5 benchmark](docs/M5_BENCHMARK.md).
 
-Optional [notification details](docs/NOTIFICATION-RENDERING.md) are disabled by default; enabling them can reveal sensitive subjects/times in the linked Telegram DM and requires fresh live consent.
+Optional [notification details](docs/NOTIFICATION-RENDERING.md) and conversational questions are disabled by default; enabling them can reveal sensitive subjects/times in the linked Telegram DM and requires fresh live consent. The current development tree adds explicit scheduling receipt verification via bridge_confirm_schedule, configurable quiet hours/cooldown and receipt-bound grouped replies with the paired Memory provider. Enrollment is not delivery; actual dispatch depends on the scheduler and gates. These changes are newer than the published dev11 tag.
 
 ### M5 automatic follow-up intelligence (`schema v6`, `0.1.0.dev11`)
 
