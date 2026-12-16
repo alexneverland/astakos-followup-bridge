@@ -352,21 +352,13 @@ def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, ga
     return "proposed", "no_pre_event_window", None, None
 
 
-def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
-    """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
-    if fact.get("source_veto"):
-        return Decision("rejected", "source_veto")
-    structured = fact["structured"]
+def candidate_groups(structured):
+    """Select the structured section used for classification and generated labels."""
     envelope = structured.get("followup_v1")
     if envelope is not None and not isinstance(envelope, dict):
-        return Decision("rejected", "invalid_envelope")
+        return []
     base = envelope if envelope is not None else structured
     base_path = "followup_v1." if envelope is not None else ""
-    if _non_assertion(fact, base):
-        return Decision("rejected", "non_assertion")
-    if fact["verification_state"] != "user_confirmed":
-        return Decision("rejected", "unconfirmed")
-
     groups = []
     top_category = _category(base.get("category") or base.get("kind") or base.get("type"))
     if top_category:
@@ -378,6 +370,24 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                 groups.append((key, nested, key + "."))
         if not groups and isinstance(base.get("event"), dict) and base["event"].get("requires_preparation") is True:
             groups.append(("appointment", base["event"], "event."))
+    return groups
+
+
+def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
+    """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
+    if fact.get("source_veto"):
+        return Decision("rejected", "source_veto")
+    structured = fact["structured"]
+    envelope = structured.get("followup_v1")
+    if envelope is not None and not isinstance(envelope, dict):
+        return Decision("rejected", "invalid_envelope")
+    base = envelope if envelope is not None else structured
+    if _non_assertion(fact, base):
+        return Decision("rejected", "non_assertion")
+    if fact["verification_state"] != "user_confirmed":
+        return Decision("rejected", "unconfirmed")
+
+    groups = candidate_groups(structured)
     if len(groups) != 1:
         return Decision("rejected", "ambiguous_structure" if groups else "unsupported_structure")
 

@@ -9,7 +9,7 @@ from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_c
 from .bridge_store import OPEN_STATUSES, successful_attempt_started_at, utc_now
 from .candidate_rules import (
     CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
-    canonical, classify, fingerprint, confirmed_recheck_anchor,
+    canonical, classify, fingerprint, confirmed_recheck_anchor, candidate_groups,
 )
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
@@ -482,6 +482,7 @@ class CandidateProcessor:
             # ancestry from an episode-key dedup link.
             child = fact
             seen = {fact_id}
+            crossed_unscoped = False
             for _ in range(PAGE_SIZE):
                 if len(child["parents"]) != 1:
                     break
@@ -490,6 +491,10 @@ class CandidateProcessor:
                     break
                 seen.add(parent_id)
                 parent = self._fact(scope, parent_id)
+                if parent is None and not scope.include_unscoped:
+                    parent = self._fact(scope, parent_id, allow_unscoped_lineage=True)
+                    if parent is not None:
+                        crossed_unscoped = True
                 if (parent is None or parent["status"] != "superseded"
                         or parent["children"] != [child["id"]]
                         or int(parent["revision"]) >= int(child["revision"])
@@ -498,6 +503,12 @@ class CandidateProcessor:
                     break
                 case = self._case(conn, parent_id)
                 if case is not None and case["source_fact_id"] == parent_id:
+                    if crossed_unscoped:
+                        bound = (conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+                                 if case["followup_id"] else None)
+                        if (bound is None or bound["owner_user_id"] != scope.ctx.owner_user_id
+                                or json.loads(bound["condition_json"]).get("bridge_m5_grant") != scope.grant):
+                            break
                     parents[case["id"]] = case
                     break
                 child = parent
@@ -956,7 +967,9 @@ class CandidateProcessor:
 
     def _candidate_title(self, fact, decision):
         title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
-        if decision.category == "appointment" and (fact.get("structured", {}).get("followup_v1") or {}).get("requires_preparation") is True:
+        groups = candidate_groups(fact.get("structured", {}))
+        if (decision.category == "appointment" and len(groups) == 1
+                and groups[0][1].get("requires_preparation") is True):
             title = "Προετοιμασία ραντεβού" if self.config.language == "el" else "Appointment preparation"
         return title
 
@@ -1052,7 +1065,7 @@ class CandidateProcessor:
             if cur["status"] != "superseded":
                 leaf = cur
                 break
-        if leaf is None or leaf.get("applicable_channel") is not None:
+        if leaf is None or leaf.get("applicable_channel") not in {None, scope.ctx.verified_channel}:
             return
         lineage_scope = replace(scope, include_unscoped=True)
         if leaf["status"] in {"forgotten", "archived"}:

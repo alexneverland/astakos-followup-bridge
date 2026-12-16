@@ -2693,6 +2693,63 @@ class PreReleaseAuditRegressionTests(unittest.TestCase):
             finally:
                 p.memory.close()
 
+    def test_tracked_lineage_returns_to_telegram_without_duplicate(self):
+        for episode in ({}, {"episode_key": "roundtrip"}):
+            with self.subTest(episode=episode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": False})
+                    try:
+                        p.enable()
+                        env = {"category": "task", "status": "scheduled", "responsibility": "owner",
+                               "check_at": "2026-12-11T08:05:00+00:00", **episode}
+                        root = p.add("Owner task.", {"followup_v1": env}, applicable_channel="telegram")
+                        p.tick()
+                        [original] = p.rows()
+                        p.advance(1)
+                        shared = p.memory.update_fact("Owner task shared.", replaces_id=root,
+                            applicable_channel="", allow_channel_change=True, ctx=p.memory_scope, now=p.now)
+                        p.tick()
+                        self.assertEqual(p.rows()[0]["bound_fact_id"], shared["id"])
+                        p.advance(1)
+                        scoped = p.memory.update_fact("Owner task rescheduled.", replaces_id=shared["id"],
+                            applicable_channel="telegram", allow_channel_change=True, ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "check_at": "2026-12-11T09:00:00+00:00"}})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["bound_fact_id"], row["next_eval_at_utc"]),
+                                         (original["id"], scoped["id"], "2026-12-11T09:00:00+00:00"))
+                        p.advance(1)
+                        done = p.memory.update_fact("Owner task completed.", replaces_id=scoped["id"],
+                            ctx=p.memory_scope, now=p.now, structured_value={"followup_v1": {**env, "status": "completed"}})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["bound_fact_id"], row["status"]),
+                                         (original["id"], done["id"], "completed"))
+                    finally:
+                        p.memory.close()
+
+    def test_generated_legacy_preparation_labels(self):
+        for section in ("event", "appointment", "top"):
+            with self.subTest(section=section):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "language": "en"})
+                    try:
+                        p.enable()
+                        env = {"status": "scheduled", "requires_preparation": True,
+                               "start_at": "2026-12-20T12:00:00+00:00"}
+                        structured = {**env, "category": "appointment"} if section == "top" else {section: env}
+                        fid = p.add("Legacy appointment.", structured, applicable_channel="telegram")
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["bound_fact_id"], row["title"]), (fid, "Appointment preparation"))
+                        p.advance(1)
+                        new = p.update(fid, "Legacy appointment confirmed.", structured)
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["bound_fact_id"], row["title"]), (new, "Appointment preparation"))
+                    finally:
+                        p.memory.close()
+
     def test_nested_appointment_start_and_preparation_label_reconcile(self):
         from astakos_followup_bridge.renderer import NotificationRenderer
         with tempfile.TemporaryDirectory() as tmp:
