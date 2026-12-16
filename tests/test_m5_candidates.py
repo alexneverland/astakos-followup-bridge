@@ -2604,6 +2604,55 @@ class PreReleaseAuditRegressionTests(unittest.TestCase):
                     finally:
                         p.memory.close()
 
+    def test_held_managed_unscoped_lineage_stays_held_until_confirmed_end(self):
+        for ambiguous_status, decision, terminal in (
+            ("unclear", "proposed", "completed"),
+            ("", "rejected", "cancelled"),
+        ):
+            with self.subTest(decision=decision, terminal=terminal):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = SyntheticProfile(tmp, settings={**SETTINGS, "automatic_include_unscoped": False})
+                    try:
+                        p.enable()
+                        env = {"category": "task", "status": "scheduled", "episode_key": "held-scope",
+                               "responsibility": "owner", "check_at": "2026-12-11T08:05:00+00:00"}
+                        root = p.add("Owner task.", {"followup_v1": env}, applicable_channel="telegram")
+                        p.tick()
+                        [original] = p.rows()
+                        p.advance(1)
+                        held = p.memory.update_fact(
+                            "Owner task needs clarification.", replaces_id=root, applicable_channel="",
+                            allow_channel_change=True, ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "status": ambiguous_status}})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["status"], row["bound_fact_id"]), ("needs_recheck", held["id"]))
+                        self.assertEqual(p.cases()[0]["decision"], decision)
+                        p.advance(1)
+                        clarified = p.memory.update_fact(
+                            "Owner task date clarified.", replaces_id=held["id"],
+                            ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": env})
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["status"], row["bound_fact_id"]), ("needs_recheck", clarified["id"]))
+                        self.assertEqual((row["sends_count"], row["max_sends"]),
+                                         (original["sends_count"], original["max_sends"]))
+                        p.advance(1)
+                        ended = p.memory.update_fact(
+                            "Owner task ended.", replaces_id=clarified["id"],
+                            ctx=p.memory_scope, now=p.now,
+                            structured_value={"followup_v1": {**env, "status": terminal}})
+                        p.tick()
+                        p.tick()
+                        [row] = p.rows()
+                        self.assertEqual((row["id"], row["status"], row["bound_fact_id"]),
+                                         (original["id"], terminal, ended["id"]))
+                        self.assertEqual((row["sends_count"], row["max_sends"]),
+                                         (original["sends_count"], original["max_sends"]))
+                    finally:
+                        p.memory.close()
+
     def test_greek_and_greeklish_confirmed_appointment_statuses_and_tournament_flow(self):
         from astakos_followup_bridge.delivery import SendGate
         with tempfile.TemporaryDirectory() as tmp:

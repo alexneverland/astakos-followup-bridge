@@ -1006,9 +1006,14 @@ class CandidateProcessor:
 
     def _reconcile_superseded_bound_unscoped(self, conn, scope, state, case, fact, bound, now):
         """Follow a verified reciprocal lineage chain for an already-bound follow-up when scope becomes unscoped."""
+        held_managed = (
+            case["decision"] in {"proposed", "rejected"}
+            and bound["status"] == "needs_recheck"
+            and json.loads(bound["condition_json"]).get("bridge_m5_grant") == scope.grant
+        )
         if (scope.include_unscoped
                 or case["policy_epoch"] != state["epoch"]
-                or case["decision"] not in {"accepted", "enrolled"}
+                or (case["decision"] not in {"accepted", "enrolled"} and not held_managed)
                 or case["reason"] == "ambiguous_lineage"
                 or case["source_fact_id"] != fact["id"]
                 or bound["status"] not in OPEN_STATUSES
