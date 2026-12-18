@@ -4,6 +4,14 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.1] - 2026-12-18
+
+- First release candidate, paired with Astakos Memory v0.2.0-rc.1.
+- Pin cross-repository CI to the immutable merged Memory release commit.
+- Retain the existing schema v6, manual installation layout, owner grants, delivery fences and recovery semantics.
+- Independently audited together with Memory; production observation remains required before a stable release.
+- No new dependencies, routine model calls, migrations or automatic live activation.
+
 ## [0.1.0.dev13] - 2026-12-16
 
 - Confirmed owner appointments without preparation, including nested event starts and Greek/Greeklish statuses.
