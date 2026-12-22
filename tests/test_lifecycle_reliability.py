@@ -1913,6 +1913,402 @@ class TestLifecycleReliability(unittest.TestCase):
             self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-25T22:00:00+00:00")
             self.assertGreater(datetime.fromisoformat(row["next_eval_at_utc"]), t_resch)
 
+    def _build_origin_main_legacy_db(self, target_dir: Path) -> Dict[str, Any]:
+        """Generate a real SQLite schema-v6 database using the actual origin/main BridgeStore code."""
+        import shutil
+        import subprocess
+        import sys
+        import tarfile
+
+        repo_root = Path(__file__).resolve().parent.parent
+        archive_dir = target_dir / "origin_main_src"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        tar_path = target_dir / "origin_main.tar"
+        subprocess.run(
+            ["git", "-C", str(repo_root), "archive", "--format=tar", "-o", str(tar_path), "origin/main", "astakos_followup_bridge"],
+            check=True,
+        )
+        with tarfile.open(tar_path, "r:") as tf:
+            tf.extractall(archive_dir)
+
+        legacy_mem_db = target_dir / "legacy_mem.db"
+        _create_astakos_db(legacy_mem_db)
+        t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        for tag in ("ev", "msg", "openunc", "multi", "mix"):
+            _insert_fact(
+                legacy_mem_db,
+                fact_id=f"f_{tag}",
+                profile_id="prof-life",
+                owner_user_id="owner-1",
+                visibility="user_private",
+                applicable_channel="telegram",
+                origin_channel="telegram",
+                slot_key=f"ep.{tag}",
+                content=f"Legacy case {tag}",
+                revision=1,
+                valid_from=utc_now(t0),
+                observed_at=utc_now(t0),
+                created_at=utc_now(t0),
+            )
+        _insert_fact(
+            legacy_mem_db,
+            fact_id="f_ev_succ",
+            profile_id="prof-life",
+            owner_user_id="owner-1",
+            visibility="user_private",
+            applicable_channel="telegram",
+            origin_channel="telegram",
+            slot_key="ep.ev",
+            content="Legacy case ev rescheduled",
+            revision=2,
+            valid_from=utc_now(datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)),
+            observed_at=utc_now(datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)),
+            created_at=utc_now(datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)),
+        )
+
+        db_path = target_dir / "legacy_origin_main.db"
+        meta_path = target_dir / "legacy_meta.json"
+        script = r"""
+import json, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from astakos_followup_bridge.authz_bridge import AstakosReadOnlyClient, BridgeAccessContext
+from astakos_followup_bridge.bridge_store import BridgeStore, utc_now
+
+db_path = Path(sys.argv[2])
+mem_db_path = Path(sys.argv[3])
+meta_path = Path(sys.argv[4])
+astakos = AstakosReadOnlyClient(mem_db_path)
+store = BridgeStore(db_path, astakos_client=astakos)
+ctx = BridgeAccessContext(
+    profile_id="prof-life",
+    owner_user_id="owner-1",
+    verified_channel="telegram",
+    origin_channel="telegram",
+)
+t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+
+def _seed_uncertain(tag, dk, sends_before, extra_unc=False):
+    fu = store.create_followup(
+        ctx=ctx,
+        fact_id=f"f_{tag}",
+        title=f"Legacy {tag}",
+        trigger_kind="scheduled_recheck",
+        next_eval_at=utc_now(t0),
+        delivery_channel="telegram",
+        timezone_name="Europe/Athens",
+        max_sends=1,
+        dedup_key=dk,
+        initial_status="active",
+        astakos_client=astakos,
+        now=t0,
+        condition={"recipient": "telegram:555000111"},
+    )
+    assert fu["status"] == "created", fu
+    fid = fu["id"]
+    with store._lock:
+        store._conn.execute(
+            "UPDATE followups SET status='uncertain_sent', sends_count=?, updated_at_utc=? WHERE id=?",
+            (sends_before, utc_now(t0 + timedelta(minutes=5)), fid),
+        )
+        store._conn.execute(
+            '''INSERT INTO delivery_attempts (
+                   attempt_id, followup_id, idempotency_key, bound_fact_id, bound_revision,
+                   target_channel, target_recipient, status, created_at_utc, worker_id, lease_generation
+               ) VALUES (?, ?, ?, ?, 1, 'telegram', 'telegram:555000111', 'uncertain', ?, 'w-old', 1)''',
+            (f"att_{tag}_1", fid, f"idem_{tag}_1", f"f_{tag}", utc_now(t0 + timedelta(minutes=1))),
+        )
+        if extra_unc:
+            store._conn.execute(
+                '''INSERT INTO delivery_attempts (
+                       attempt_id, followup_id, idempotency_key, bound_fact_id, bound_revision,
+                       target_channel, target_recipient, status, created_at_utc, worker_id, lease_generation
+                   ) VALUES (?, ?, ?, ?, 1, 'telegram', 'telegram:555000111', 'uncertain', ?, 'w-old', 2)''',
+                (f"att_{tag}_2", fid, f"idem_{tag}_2", f"f_{tag}", utc_now(t0 + timedelta(minutes=2))),
+            )
+        store._conn.commit()
+    return fid
+
+# (a) evidence_id-backed confirm_sent under origin/main (8 + 1 = 9 committed, 1 stale uncertain row)
+fid_ev = _seed_uncertain("ev", "dk-leg-ev", 8)
+ev = store.record_late_delivery_evidence(
+    attempt_id="att_ev_1",
+    ctx=ctx,
+    worker_id="w-old",
+    lease_generation=1,
+    evidence_kind="late_confirmed_receipt",
+    message_id="tg-leg-ev-9",
+    target_recipient="telegram:555000111",
+    observed_at=t0 + timedelta(minutes=10),
+    now=t0 + timedelta(minutes=10),
+)
+assert ev["status"] == "recorded", ev
+res_ev = store.resolve_uncertain_delivery(
+    fid_ev, ctx=ctx, resolution="confirm_sent", evidence_id=ev["evidence_id"],
+    now=t0 + timedelta(minutes=11),
+)
+assert res_ev["status"] == "resolved", res_ev
+
+# (b) direct message_id-backed confirm_sent under origin/main (8 + 1 = 9 committed, 1 stale uncertain row)
+fid_msg = _seed_uncertain("msg", "dk-leg-msg", 8)
+res_msg = store.resolve_uncertain_delivery(
+    fid_msg, ctx=ctx, resolution="confirm_sent", message_id="tg-leg-msg-9",
+    now=t0 + timedelta(minutes=11),
+)
+assert res_msg["status"] == "resolved", res_msg
+
+# (c) genuinely unresolved uncertain_sent (must remain reserved!)
+fid_open_unc = _seed_uncertain("openunc", "dk-leg-open", 8)
+
+# (d) ambiguous multi-uncertain without evidence_id (must fail closed!)
+fid_multi = _seed_uncertain("multi", "dk-leg-multi", 8, extra_unc=True)
+res_multi = store.resolve_uncertain_delivery(
+    fid_multi, ctx=ctx, resolution="confirm_sent", message_id="tg-leg-multi-9",
+    now=t0 + timedelta(minutes=11),
+)
+assert res_multi["status"] == "resolved", res_multi
+
+# (e) evidence_id settled att_mix_1 PLUS unrelated uncertain att_mix_2 (ONLY att_mix_1 may settle!)
+fid_mix = _seed_uncertain("mix", "dk-leg-mix", 8, extra_unc=True)
+ev_mix = store.record_late_delivery_evidence(
+    attempt_id="att_mix_1",
+    ctx=ctx,
+    worker_id="w-old",
+    lease_generation=1,
+    evidence_kind="late_confirmed_receipt",
+    message_id="tg-leg-mix-9",
+    target_recipient="telegram:555000111",
+    observed_at=t0 + timedelta(minutes=10),
+    now=t0 + timedelta(minutes=10),
+)
+assert ev_mix["status"] == "recorded", ev_mix
+res_mix = store.resolve_uncertain_delivery(
+    fid_mix, ctx=ctx, resolution="confirm_sent", evidence_id=ev_mix["evidence_id"],
+    now=t0 + timedelta(minutes=11),
+)
+assert res_mix["status"] == "resolved", res_mix
+
+store.close()
+astakos.close()
+meta_path.write_text(json.dumps({
+    "db_path": str(db_path),
+    "mem_db_path": str(mem_db_path),
+    "fid_ev": fid_ev,
+    "ev_id": ev["evidence_id"],
+    "fid_msg": fid_msg,
+    "fid_open_unc": fid_open_unc,
+    "fid_multi": fid_multi,
+    "fid_mix": fid_mix,
+    "ev_mix_id": ev_mix["evidence_id"],
+}), encoding="utf-8")
+"""
+        subprocess.run(
+            [sys.executable, "-c", script, str(archive_dir), str(db_path), str(legacy_mem_db), str(meta_path)],
+            check=True,
+        )
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+
+    def test_legacy_origin_main_receipt_compatibility_startup_replay_and_negative_controls(self) -> None:
+        """origin/main DBs with settled legacy uncertain rows never double-count; unresolved/ambiguous stay reserved."""
+        import shutil
+        from astakos_followup_bridge import (
+            DeliveryRunner,
+            NotificationRenderer,
+            ParsedTransportResult,
+            RecipientAuthorizer,
+        )
+        from astakos_followup_bridge.gate import SendGate, SendGatePolicy
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            meta = self._build_origin_main_legacy_db(td_path)
+            raw_db = Path(meta["db_path"])
+            replay_db = td_path / "legacy_replay.db"
+            shutil.copy2(raw_db, replay_db)
+
+            # Confirm raw origin/main DB REALLY left delivery_attempts at status='uncertain' with sends_count=9.
+            with closing(sqlite3.connect(str(raw_db))) as c:
+                for key in ("fid_ev", "fid_msg", "fid_multi", "fid_mix"):
+                    sc = c.execute("SELECT sends_count, status FROM followups WHERE id=?", (meta[key],)).fetchone()
+                    self.assertEqual((sc[0], sc[1]), (9, "completed"))
+                self.assertEqual(
+                    c.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_ev_1'").fetchone(),
+                    ("uncertain", None),
+                )
+                self.assertEqual(
+                    c.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_msg_1'").fetchone(),
+                    ("uncertain", None),
+                )
+
+            leg_ctx = BridgeAccessContext(
+                profile_id="prof-life", owner_user_id="owner-1",
+                verified_channel="telegram", origin_channel="telegram",
+            )
+
+            # 1) Startup/upgrade compatibility on genuine origin/main DB.
+            leg_astakos = AstakosReadOnlyClient(Path(meta["mem_db_path"]))
+            leg_store = BridgeStore(raw_db, astakos_client=leg_astakos)
+            try:
+                # (a) evidence_id settled row healed without changing sends_count
+                fu_ev = leg_store.get_followup(meta["fid_ev"], ctx=leg_ctx)
+                self.assertEqual((fu_ev["status"], fu_ev["sends_count"]), ("completed", 9))
+                acct_ev = leg_store.get_lifetime_delivery_account(fu_ev, ctx=leg_ctx)
+                self.assertEqual((acct_ev.committed_sends, acct_ev.reserved_attempts, acct_ev.total_used, acct_ev.exhausted), (9, 0, 9, False))
+                with leg_store._lock:
+                    self.assertEqual(
+                        leg_store._conn.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_ev_1'").fetchone()[:],
+                        ("sent", "tg-leg-ev-9"),
+                    )
+
+                # (b) direct message_id settled row healed without changing sends_count
+                fu_msg = leg_store.get_followup(meta["fid_msg"], ctx=leg_ctx)
+                self.assertEqual((fu_msg["status"], fu_msg["sends_count"]), ("completed", 9))
+                acct_msg = leg_store.get_lifetime_delivery_account(fu_msg, ctx=leg_ctx)
+                self.assertEqual((acct_msg.committed_sends, acct_msg.reserved_attempts, acct_msg.total_used, acct_msg.exhausted), (9, 0, 9, False))
+                with leg_store._lock:
+                    self.assertEqual(
+                        leg_store._conn.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_msg_1'").fetchone()[:],
+                        ("sent", "tg-leg-msg-9"),
+                    )
+
+                # (c) genuinely unresolved uncertain_sent stays uncertain & reserved!
+                fu_open = leg_store.get_followup(meta["fid_open_unc"], ctx=leg_ctx)
+                self.assertEqual(fu_open["status"], "uncertain_sent")
+                acct_open = leg_store.get_lifetime_delivery_account(fu_open, ctx=leg_ctx)
+                self.assertEqual((acct_open.committed_sends, acct_open.reserved_attempts, acct_open.total_used, acct_open.exhausted), (8, 1, 9, False))
+                with leg_store._lock:
+                    self.assertEqual(
+                        leg_store._conn.execute("SELECT status FROM delivery_attempts WHERE attempt_id='att_openunc_1'").fetchone()[0],
+                        "uncertain",
+                    )
+
+                # (d) ambiguous multi-uncertain without evidence_id stays reserved (fail closed!)
+                fu_multi = leg_store.get_followup(meta["fid_multi"], ctx=leg_ctx)
+                acct_multi = leg_store.get_lifetime_delivery_account(fu_multi, ctx=leg_ctx)
+                self.assertEqual((acct_multi.committed_sends, acct_multi.reserved_attempts, acct_multi.total_used, acct_multi.exhausted), (9, 2, 11, True))
+                with leg_store._lock:
+                    statuses = [r[0] for r in leg_store._conn.execute(
+                        "SELECT status FROM delivery_attempts WHERE followup_id=? ORDER BY attempt_id", (meta["fid_multi"],)
+                    ).fetchall()]
+                    self.assertEqual(statuses, ["uncertain", "uncertain"])
+
+                # (e) evidence_id settled att_mix_1 ONLY; unrelated att_mix_2 stays uncertain & reserved!
+                fu_mix = leg_store.get_followup(meta["fid_mix"], ctx=leg_ctx)
+                acct_mix = leg_store.get_lifetime_delivery_account(fu_mix, ctx=leg_ctx)
+                self.assertEqual((acct_mix.committed_sends, acct_mix.reserved_attempts, acct_mix.total_used, acct_mix.exhausted), (9, 1, 10, True))
+                with leg_store._lock:
+                    self.assertEqual(
+                        leg_store._conn.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_mix_1'").fetchone()[:],
+                        ("sent", "tg-leg-mix-9"),
+                    )
+                    self.assertEqual(
+                        leg_store._conn.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_mix_2'").fetchone()[:],
+                        ("uncertain", None),
+                    )
+
+                # Prove legitimate 10th send succeeds and 11th is refused on successor of (a)
+                t_now = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+                succ_ev = leg_store.create_followup(
+                    ctx=leg_ctx,
+                    fact_id="f_ev_succ",
+                    title="Legacy ev 10th", trigger_kind="scheduled_recheck",
+                    next_eval_at=utc_now(t_now), delivery_channel="telegram",
+                    timezone_name="Europe/Athens", max_sends=1,
+                    dedup_key="dk-leg-ev", initial_status="active",
+                    astakos_client=leg_astakos, now=t_now,
+                    condition={"recipient": "telegram:555000111", "predecessor_followup_id": meta["fid_ev"]},
+                )
+                self.assertEqual(succ_ev["status"], "created", succ_ev)
+
+                sent_calls: List[str] = []
+
+                class _SeqTransport:
+                    def send(self_t, *, target: str, message: str, channel: str, idempotency_key: str, timeout_seconds: int = 120):
+                        sent_calls.append(idempotency_key)
+                        return ParsedTransportResult(outcome="sent", message_id=f"tg-10-{len(sent_calls)}")
+
+                gate_policy = SendGatePolicy(
+                    timezone="Europe/Athens",
+                    quiet_start_hour=0, quiet_end_hour=0,
+                )
+                gate = SendGate(leg_store, policy=gate_policy)
+                recip_auth = RecipientAuthorizer({("owner-1", "telegram"): "telegram:555000111"})
+                runner = DeliveryRunner(
+                    leg_store, leg_astakos, gate, NotificationRenderer(), recip_auth,
+                    _SeqTransport(), live_delivery_enabled=True,
+                )
+                r10 = runner.deliver_followup(succ_ev["id"], ctx=leg_ctx, worker_id="w-10", now=t_now)
+                self.assertEqual(r10.status, "sent", r10)
+                self.assertEqual(len(sent_calls), 1)
+                self.assertEqual(
+                    leg_store.get_lifetime_delivery_account(leg_store.get_followup(succ_ev["id"], ctx=leg_ctx), ctx=leg_ctx).total_used,
+                    10,
+                )
+
+                # 11th attempt must be refused (lifetime ceiling = 10)
+                t_11 = t_now + timedelta(hours=3)
+                with leg_store._lock:
+                    leg_store._conn.execute(
+                        "UPDATE followups SET max_sends=15, next_eval_at_utc=? WHERE id=?",
+                        (utc_now(t_11), succ_ev["id"]),
+                    )
+                    leg_store._conn.commit()
+                r11 = runner.deliver_followup(succ_ev["id"], ctx=leg_ctx, worker_id="w-11", now=t_11)
+                self.assertNotEqual(r11.status, "sent", r11)
+                self.assertEqual(len(sent_calls), 1)
+            finally:
+                leg_store.close()
+                leg_astakos.close()
+
+            # 2) Idempotent confirmation replay on unhealed legacy rows (without incrementing sends_count).
+            rep_store = BridgeStore(replay_db)
+            try:
+                # Re-stage the exact unhealed origin/main state on att_ev_1 & att_msg_1 to test replay path directly.
+                with rep_store._lock:
+                    rep_store._conn.execute(
+                        "UPDATE delivery_attempts SET status='uncertain', message_id=NULL WHERE attempt_id IN ('att_ev_1', 'att_msg_1')"
+                    )
+                    rep_store._conn.commit()
+
+                # Conflict replay must fail closed
+                conf = rep_store.resolve_uncertain_delivery(
+                    meta["fid_ev"], ctx=leg_ctx, resolution="confirm_sent",
+                    message_id="tg-WRONG-id", now=datetime(2026, 12, 12, 11, 0, tzinfo=timezone.utc),
+                )
+                self.assertEqual((conf["status"], conf["reason"]), ("rejected", "receipt_conflict"))
+
+                # Valid evidence_id replay settles att_ev_1 atomically with sends_count unchanged
+                rep_ev = rep_store.resolve_uncertain_delivery(
+                    meta["fid_ev"], ctx=leg_ctx, resolution="confirm_sent",
+                    evidence_id=meta["ev_id"], now=datetime(2026, 12, 12, 11, 1, tzinfo=timezone.utc),
+                )
+                self.assertEqual(rep_ev["status"], "already_resolved")
+                self.assertEqual(rep_ev["sends_count"], 9)
+                self.assertEqual(rep_ev.get("settled_attempt_id"), "att_ev_1")
+
+                # Valid message_id replay settles att_msg_1 atomically with sends_count unchanged
+                rep_msg = rep_store.resolve_uncertain_delivery(
+                    meta["fid_msg"], ctx=leg_ctx, resolution="confirm_sent",
+                    message_id="tg-leg-msg-9", now=datetime(2026, 12, 12, 11, 1, tzinfo=timezone.utc),
+                )
+                self.assertEqual(rep_msg["status"], "already_resolved")
+                self.assertEqual(rep_msg["sends_count"], 9)
+                self.assertEqual(rep_msg.get("settled_attempt_id"), "att_msg_1")
+
+                with rep_store._lock:
+                    self.assertEqual(
+                        rep_store._conn.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_ev_1'").fetchone()[:],
+                        ("sent", "tg-leg-ev-9"),
+                    )
+                    self.assertEqual(
+                        rep_store._conn.execute("SELECT status, message_id FROM delivery_attempts WHERE attempt_id='att_msg_1'").fetchone()[:],
+                        ("sent", "tg-leg-msg-9"),
+                    )
+            finally:
+                rep_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

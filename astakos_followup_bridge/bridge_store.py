@@ -747,6 +747,23 @@ class BridgeStore:
                 _apply_migration_v6(conn, now_iso)
 
         self._write_tx("migrate_schema", _migrate)
+        # Idempotent startup compatibility: settle verified legacy uncertain attempts
+        # left behind by origin/main's resolve_uncertain_delivery(confirm_sent).
+        with self._lock:
+            has_legacy_candidate = (
+                self._conn.execute(
+                    """SELECT 1 FROM delivery_attempts da
+                       JOIN followups f ON f.id = da.followup_id
+                       WHERE da.status = 'uncertain' AND f.status = 'completed'
+                       LIMIT 1"""
+                ).fetchone()
+                is not None
+            )
+        if has_legacy_candidate:
+            self._write_tx(
+                "reconcile_legacy_settled_uncertain_attempts",
+                self._reconcile_legacy_settled_uncertain_attempts_tx,
+            )
 
     def get_schema_version(self) -> int:
         self._ensure_open()
@@ -809,7 +826,196 @@ class BridgeStore:
         return int(cur.lastrowid)
 
     @staticmethod
+    def _parse_aware_utc(raw: Any) -> Optional[datetime]:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc)
+
+    @classmethod
+    def _verified_legacy_settled_uncertain_attempts_tx(
+        cls,
+        conn: sqlite3.Connection,
+        followup_ids: Sequence[str],
+    ) -> Dict[str, Tuple[str, str, str]]:
+        """Identify legacy origin/main 'uncertain' attempt rows already settled by UNCERTAIN_RESOLVED_SENT.
+
+        Returns {attempt_id: (followup_id, message_id, finished_at_iso)} ONLY when exact persisted
+        receipt evidence proves the reservation was already committed to followups.sends_count.
+        Fails closed on any ambiguity, conflict, or missing proof.
+        """
+        clean_ids = [str(fid).strip() for fid in followup_ids if str(fid or "").strip()]
+        if not clean_ids:
+            return {}
+        ph = ",".join("?" for _ in clean_ids)
+        cand_rows = conn.execute(
+            f"""SELECT attempt_id, followup_id, bound_fact_id, bound_revision,
+                       target_channel, created_at_utc, finished_at_utc
+                FROM delivery_attempts
+                WHERE followup_id IN ({ph}) AND status = 'uncertain'
+                ORDER BY created_at_utc ASC, attempt_id ASC""",
+            clean_ids,
+        ).fetchall()
+        if not cand_rows:
+            return {}
+
+        unc_by_fu: Dict[str, List[sqlite3.Row]] = {}
+        for ar in cand_rows:
+            unc_by_fu.setdefault(str(ar["followup_id"]), []).append(ar)
+
+        verified: Dict[str, Tuple[str, str, str]] = {}
+        for fid, unc_rows in unc_by_fu.items():
+            fu = conn.execute(
+                """SELECT status, sends_count, last_sent_msg_id, last_sent_at_utc,
+                          last_sent_fact_id, last_sent_revision, bound_fact_id,
+                          bound_revision, delivery_channel
+                   FROM followups WHERE id = ?""",
+                (fid,),
+            ).fetchone()
+            if fu is None or str(fu["status"] or "") != "completed":
+                continue
+            if int(fu["sends_count"] or 0) < 1:
+                continue
+            rec_msg = str(fu["last_sent_msg_id"] or "").strip()
+            if not rec_msg:
+                continue
+
+            ev_row = conn.execute(
+                """SELECT ts_utc, detail_json FROM followup_events
+                   WHERE followup_id = ?
+                     AND event_type = 'UNCERTAIN_RESOLVED_SENT'
+                     AND old_status = 'uncertain_sent'
+                     AND new_status = 'completed'
+                   ORDER BY id DESC LIMIT 1""",
+                (fid,),
+            ).fetchone()
+            if ev_row is None:
+                continue
+            try:
+                detail = json.loads(ev_row["detail_json"] or "{}")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(detail, dict):
+                continue
+            if str(detail.get("message_id") or "").strip() != rec_msg:
+                continue
+            # New-format resolutions already record settled_attempt_id; never exempt unrelated rows.
+            if str(detail.get("settled_attempt_id") or "").strip():
+                continue
+
+            already_sent = conn.execute(
+                """SELECT 1 FROM delivery_attempts
+                   WHERE followup_id = ? AND status = 'sent' AND message_id = ?
+                   LIMIT 1""",
+                (fid, rec_msg),
+            ).fetchone()
+            if already_sent is not None:
+                continue
+
+            unc_by_id = {str(ar["attempt_id"]): ar for ar in unc_rows}
+            eff_finished = str(fu["last_sent_at_utc"] or ev_row["ts_utc"] or "").strip()
+            ev_id_raw = detail.get("evidence_id")
+
+            # Case A: explicit receipt evidence_id bound to an exact attempt row.
+            if ev_id_raw is not None:
+                if not (isinstance(ev_id_raw, int) and not isinstance(ev_id_raw, bool) and ev_id_raw > 0):
+                    continue
+                dre = conn.execute(
+                    """SELECT attempt_id, target_channel, message_id
+                       FROM delivery_receipt_evidence
+                       WHERE id = ? AND followup_id = ? AND evidence_kind = 'late_confirmed_receipt'""",
+                    (ev_id_raw, fid),
+                ).fetchone()
+                if dre is None or str(dre["message_id"] or "").strip() != rec_msg:
+                    continue
+                att_id = str(dre["attempt_id"] or "").strip()
+                ar = unc_by_id.get(att_id)
+                if ar is None:
+                    continue
+                if str(dre["target_channel"] or "").strip().lower() != str(ar["target_channel"] or "").strip().lower():
+                    continue
+                verified[att_id] = (fid, rec_msg, eff_finished)
+                continue
+
+            # Case B: legacy direct message_id resolution (no evidence_id recorded in event detail).
+            dre_matches = conn.execute(
+                """SELECT DISTINCT attempt_id, target_channel
+                   FROM delivery_receipt_evidence
+                   WHERE followup_id = ? AND evidence_kind = 'late_confirmed_receipt' AND message_id = ?""",
+                (fid, rec_msg),
+            ).fetchall()
+            matched_ids = [
+                str(r["attempt_id"] or "").strip()
+                for r in dre_matches
+                if str(r["attempt_id"] or "").strip() in unc_by_id
+                and str(r["target_channel"] or "").strip().lower()
+                == str(unc_by_id[str(r["attempt_id"] or "").strip()]["target_channel"] or "").strip().lower()
+            ]
+            if dre_matches:
+                unique_ids = sorted(set(matched_ids))
+                if len(unique_ids) == 1:
+                    verified[unique_ids[0]] = (fid, rec_msg, eff_finished)
+                continue
+
+            if len(unc_rows) != 1:
+                continue
+            ar = unc_rows[0]
+            exp_fact_id = str(fu["last_sent_fact_id"] or fu["bound_fact_id"] or "")
+            exp_rev = fu["last_sent_revision"] if fu["last_sent_revision"] is not None else fu["bound_revision"]
+            if exp_rev is None:
+                continue
+            if str(ar["bound_fact_id"] or "") != exp_fact_id:
+                continue
+            if int(ar["bound_revision"]) != int(exp_rev):
+                continue
+            if str(ar["target_channel"] or "").strip().lower() != str(fu["delivery_channel"] or "").strip().lower():
+                continue
+            ev_dt = cls._parse_aware_utc(ev_row["ts_utc"])
+            att_dt = cls._parse_aware_utc(ar["created_at_utc"])
+            if ev_dt is None or att_dt is None or ev_dt < att_dt:
+                continue
+            att_id = str(ar["attempt_id"])
+            verified[att_id] = (fid, rec_msg, eff_finished)
+
+        return verified
+
+    @classmethod
+    def _reconcile_legacy_settled_uncertain_attempts_tx(cls, conn: sqlite3.Connection) -> int:
+        rows = conn.execute(
+            """SELECT DISTINCT da.followup_id
+               FROM delivery_attempts da
+               JOIN followups f ON f.id = da.followup_id
+               WHERE da.status = 'uncertain' AND f.status = 'completed'"""
+        ).fetchall()
+        if not rows:
+            return 0
+        verified = cls._verified_legacy_settled_uncertain_attempts_tx(
+            conn, [str(r["followup_id"]) for r in rows]
+        )
+        settled = 0
+        for att_id, (fid, rec_msg, eff_ts) in verified.items():
+            upd = conn.execute(
+                """UPDATE delivery_attempts
+                   SET status = 'sent',
+                       message_id = ?,
+                       finished_at_utc = COALESCE(finished_at_utc, ?)
+                   WHERE attempt_id = ? AND followup_id = ? AND status = 'uncertain'""",
+                (rec_msg, eff_ts, att_id, fid),
+            )
+            settled += int(upd.rowcount or 0)
+        return settled
+
+    @classmethod
     def _lifetime_delivery_account_tx(
+        cls,
         conn: sqlite3.Connection,
         *,
         profile_id: str,
@@ -965,6 +1171,7 @@ class BridgeStore:
                     WHERE followup_id IN ({ph}) AND status IN ('claimed', 'uncertain')""",
                 ids,
             ).fetchall()
+            legacy_settled = cls._verified_legacy_settled_uncertain_attempts_tx(conn, ids)
             exempted = False
             auth_att_id = auth_fu_id = auth_worker = ""
             auth_gen = -1
@@ -974,16 +1181,20 @@ class BridgeStore:
                 auth_worker = str(authorized_attempt[2] or "").strip()
                 auth_gen = int(authorized_attempt[3])
             for ar in att_rows:
+                ar_status = str(ar["status"] or "")
+                ar_att_id = str(ar["attempt_id"] or "")
                 if (
                     authorized_attempt is not None
                     and not exempted
-                    and str(ar["status"] or "") == "claimed"
-                    and str(ar["attempt_id"] or "") == auth_att_id
+                    and ar_status == "claimed"
+                    and ar_att_id == auth_att_id
                     and str(ar["followup_id"] or "") == auth_fu_id
                     and str(ar["worker_id"] or "").strip() == auth_worker
                     and int(ar["lease_generation"] or 0) == auth_gen
                 ):
                     exempted = True
+                    continue
+                if ar_status == "uncertain" and ar_att_id in legacy_settled:
                     continue
                 reserved_attempts += 1
 
@@ -4033,8 +4244,9 @@ class BridgeStore:
                 # Idempotent replay handling for already-settled uncertain receipts/cancellations.
                 if clean_res == "confirm_sent" and cur_status == "completed":
                     ev_prev = conn.execute(
-                        """SELECT detail_json FROM followup_events
+                        """SELECT ts_utc, detail_json FROM followup_events
                            WHERE followup_id = ? AND event_type = 'UNCERTAIN_RESOLVED_SENT'
+                             AND old_status = 'uncertain_sent' AND new_status = 'completed'
                            ORDER BY id DESC LIMIT 1""",
                         (followup_id,),
                     ).fetchone()
@@ -4054,6 +4266,21 @@ class BridgeStore:
                         recorded_msg = str(fu.get("last_sent_msg_id") or "").strip()
                         if eff_msg_dup and recorded_msg and eff_msg_dup != recorded_msg:
                             return {"status": "rejected", "reason": "receipt_conflict"}
+                        # Settle any verified legacy origin/main 'uncertain' attempt row on replay
+                        # without incrementing sends_count or triggering any duplicate send.
+                        legacy_settled = self._verified_legacy_settled_uncertain_attempts_tx(conn, [followup_id])
+                        settled_legacy_id: Optional[str] = None
+                        for att_id, (fid_s, rec_msg_s, eff_ts_s) in legacy_settled.items():
+                            upd = conn.execute(
+                                """UPDATE delivery_attempts
+                                   SET status = 'sent',
+                                       message_id = ?,
+                                       finished_at_utc = COALESCE(finished_at_utc, ?)
+                                   WHERE attempt_id = ? AND followup_id = ? AND status = 'uncertain'""",
+                                (rec_msg_s, eff_ts_s, att_id, fid_s),
+                            )
+                            if upd.rowcount == 1:
+                                settled_legacy_id = att_id
                         return {
                             "status": "already_resolved",
                             "id": followup_id,
@@ -4061,6 +4288,8 @@ class BridgeStore:
                             "new_status": "completed",
                             "message_id": recorded_msg or eff_msg_dup,
                             "evidence_id": ev_ref_dup,
+                            "sends_count": int(fu.get("sends_count") or 0),
+                            **({"settled_attempt_id": settled_legacy_id} if settled_legacy_id else {}),
                         }
                 elif clean_res == "cancel" and cur_status == "cancelled":
                     ev_prev_c = conn.execute(
