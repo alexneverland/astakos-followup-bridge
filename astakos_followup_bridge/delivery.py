@@ -748,8 +748,18 @@ class PreSendVerifier:
                 if not dep_eval.get("satisfied"):
                     return PreSendCheckResult(ok=False, reason="dependency_condition_not_satisfied", needs_reconciliation=True, followup=fu)
 
-        # Final SendGate check immediately prior to dispatch
-        gate_dec = self.gate.evaluate_followup(fu, ctx=ctx, now=now_dt)
+        # Final SendGate check immediately prior to dispatch (exempt only this exact verified claimed reservation)
+        auth_att = (
+            (
+                str(matched_attempt["attempt_id"]),
+                followup_id,
+                str(worker_id or "").strip(),
+                int(fu.get("lease_generation") or 0),
+            )
+            if matched_attempt is not None
+            else None
+        )
+        gate_dec = self.gate.evaluate_followup(fu, ctx=ctx, now=now_dt, authorized_attempt=auth_att)
         if not gate_dec.eligible:
             return PreSendCheckResult(
                 ok=False,

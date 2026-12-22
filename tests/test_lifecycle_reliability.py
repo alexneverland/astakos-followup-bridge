@@ -1598,6 +1598,321 @@ class TestLifecycleReliability(unittest.TestCase):
         self.assertEqual(scan1["id"], upg_id)
         self.assertEqual(self.store.claim_next_due(ctx=self.ctx, worker_id="w_scan", delivery_channel="telegram", now=t_check)["status"], "none_due")
 
+    def test_e2e_tenth_delivery_succeeds_eleventh_refused_and_receipt_resolution_idempotent(self) -> None:
+        """Full DeliveryRunner + mock transport proof: 10th sends, 11th refused, post-claim authz exact, uncertain receipt settles atomically."""
+        from astakos_followup_bridge import (
+            DeliveryRunner,
+            NotificationRenderer,
+            ParsedTransportResult,
+            PreSendVerifier,
+            RecipientAuthorizer,
+            load_owner_links,
+        )
+
+        dispatched: list[tuple[str, str]] = []
+        outcomes: list[ParsedTransportResult] = []
+
+        class _SeqTransport:
+            def send(self, *, target: str, message: str, channel: str, idempotency_key: str, timeout_seconds: int = 120):
+                dispatched.append((target, idempotency_key))
+                return outcomes.pop(0)
+
+        owner_links = load_owner_links(self.home / "astakos_memory" / "owner-links.json")
+        recip_auth = RecipientAuthorizer({("owner_1", "telegram"): "telegram:555000111"}, owner_links=owner_links)
+        verifier = PreSendVerifier(self.store, self.astakos, self.gate, recip_auth)
+        renderer = NotificationRenderer()
+        runner = DeliveryRunner(
+            self.store,
+            self.astakos,
+            self.gate,
+            renderer,
+            recip_auth,
+            _SeqTransport(),
+            live_delivery_enabled=True,
+        )
+
+        t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        t_due = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+        t_run = datetime(2026, 12, 10, 10, 30, tzinfo=timezone.utc)
+
+        # 9 committed sends across Gen1 (8 expired) + Gen2 (1 active with max_sends=2 -> 10th slot is legitimate!)
+        g1 = self._create_base("f_e2e_g1", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        g2 = self._create_base(
+            "f_e2e_g2", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1,
+            extra_condition={"predecessor_followup_id": g1},
+        )
+        with self.store._lock:
+            self.store._conn.execute("UPDATE followups SET status='expired', sends_count=8, max_sends=8 WHERE id=?", (g1,))
+            self.store._conn.execute("UPDATE followups SET sends_count=1, max_sends=2 WHERE id=?", (g2,))
+            self.store._conn.commit()
+
+        # Verify post-claim authorized_attempt exemption is EXACT (never exempts wrong worker/gen/attempt or unrelated claim)
+        g2_row = self.store.get_followup(g2, ctx=self.ctx)
+        cl = self.store.claim_due_followup(g2, ctx=self.ctx, worker_id="w_exact", now=t_run)
+        self.assertEqual(cl["status"], "claimed")
+        att_ok = self.store.claim_delivery_attempt(
+            g2, ctx=self.ctx, worker_id="w_exact", idempotency_key="idem-exact-10",
+            bound_fact_id="f_e2e_g2", bound_revision=1, target_channel="telegram",
+            target_recipient="telegram:555000111", lease_generation=cl["lease_generation"], now=t_run,
+        )
+        self.assertEqual(att_ok["status"], "claimed")
+        g2_leased = self.store.get_followup(g2, ctx=self.ctx)
+        self.assertTrue(
+            self.gate.evaluate_followup(
+                g2_leased, ctx=self.ctx, now=t_run,
+                authorized_attempt=(att_ok["attempt_id"], g2, "w_exact", cl["lease_generation"]),
+            ).eligible
+        )
+        # Wrong attempt_id / worker / lease_gen / missing exemption MUST be denied
+        for bad in (
+            None,
+            ("wrong-att", g2, "w_exact", cl["lease_generation"]),
+            (att_ok["attempt_id"], g2, "other-worker", cl["lease_generation"]),
+            (att_ok["attempt_id"], g2, "w_exact", cl["lease_generation"] + 99),
+        ):
+            dec_bad = self.gate.evaluate_followup(g2_leased, ctx=self.ctx, now=t_run, authorized_attempt=bad)
+            self.assertEqual(dec_bad.decision, "max_sends_reached", bad)
+            self.assertEqual(dec_bad.reason, "lifetime_send_limit_reached", bad)
+
+        # Abort the probe attempt so DeliveryRunner drives the real 10th send end-to-end
+        aborted = self.store.abort_pre_dispatch_attempt(
+            att_ok["attempt_id"], ctx=self.ctx, worker_id="w_exact",
+            lease_generation=cl["lease_generation"], error_code="probe_done", now=t_run,
+        )
+        self.assertEqual(aborted["status"], "aborted")
+
+        # 10th delivery via actual DeliveryRunner + mock transport SUCCEEDS!
+        outcomes.append(ParsedTransportResult(outcome="sent", message_id="tg-10th-ok"))
+        rep10 = runner.deliver_followup(g2, ctx=self.ctx, worker_id="w_real_10", now=t_run)
+        self.assertEqual(rep10.status, "sent", rep10)
+        self.assertEqual(rep10.message_id, "tg-10th-ok")
+        self.assertEqual(len(dispatched), 1)
+        acct10 = self.store.get_lifetime_delivery_account(self.store.get_followup(g2, ctx=self.ctx), ctx=self.ctx)
+        self.assertEqual((acct10.committed_sends, acct10.reserved_attempts, acct10.total_used), (10, 0, 10))
+        self.assertTrue(acct10.exhausted)
+
+        # Attempt 11th delivery on legacy row with max_sends=15 -> REFUSED, transport NEVER called again!
+        t_11 = t_run + timedelta(hours=3)
+        with self.store._lock:
+            self.store._conn.execute("UPDATE followups SET max_sends=15, next_eval_at_utc=? WHERE id=?", (utc_now(t_11), g2))
+            self.store._conn.commit()
+        rep11 = runner.deliver_followup(g2, ctx=self.ctx, worker_id="w_real_11", now=t_11)
+        self.assertNotEqual(rep11.status, "sent", rep11)
+        self.assertEqual(len(dispatched), 1, "11th send must never hit transport")
+
+        # Uncertain delivery receipt confirmation settles reservation atomically & is idempotent
+        u1 = self._create_base("f_u_g1", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        u2 = self._create_base(
+            "f_u_g2", category="reply", created_at=t0, next_eval_at=t_11, max_sends=1,
+            extra_condition={"predecessor_followup_id": u1},
+        )
+        with self.store._lock:
+            self.store._conn.execute("UPDATE followups SET status='expired', sends_count=9, max_sends=9 WHERE id=?", (u1,))
+            self.store._conn.commit()
+        t_u = t_11 + timedelta(hours=3)
+        outcomes.append(ParsedTransportResult(outcome="uncertain", error_code="timeout"))
+        rep_u = runner.deliver_followup(u2, ctx=self.ctx, worker_id="w_unc_10", now=t_u)
+        self.assertEqual(rep_u.status, "uncertain", rep_u)
+        u2_att_id = rep_u.attempt_ids[0]
+        acct_u = self.store.get_lifetime_delivery_account(self.store.get_followup(u2, ctx=self.ctx), ctx=self.ctx)
+        self.assertEqual((acct_u.committed_sends, acct_u.reserved_attempts, acct_u.total_used), (9, 1, 10))
+        self.assertTrue(acct_u.exhausted)
+
+        # Record late confirmed receipt and resolve uncertain -> completed
+        ev = self.store.record_late_delivery_evidence(
+            u2_att_id, ctx=self.ctx, worker_id="w_unc_10",
+            lease_generation=self.store.get_followup(u2, ctx=self.ctx)["lease_generation"] - 1,
+            evidence_kind="late_confirmed_receipt", message_id="tg-unc-late-10",
+            target_recipient="telegram:555000111", now=t_u + timedelta(minutes=1),
+        )
+        self.assertEqual(ev["status"], "recorded", ev)
+        s1 = self.store.resolve_uncertain_delivery(
+            u2, ctx=self.ctx, resolution="confirm_sent", evidence_id=ev["evidence_id"], now=t_u + timedelta(minutes=2),
+        )
+        self.assertEqual(s1["status"], "resolved", s1)
+        self.assertEqual(s1["settled_attempt_id"], u2_att_id)
+        u2_after = self.store.get_followup(u2, ctx=self.ctx)
+        acct_settled = self.store.get_lifetime_delivery_account(u2_after, ctx=self.ctx)
+        self.assertEqual((acct_settled.committed_sends, acct_settled.reserved_attempts, acct_settled.total_used), (10, 0, 10))
+        sv_after = u2_after["state_version"]
+
+        # Repeat exact receipt resolution twice -> idempotent already_resolved, zero mutation
+        for _ in range(2):
+            s_dup = self.store.resolve_uncertain_delivery(
+                u2, ctx=self.ctx, resolution="confirm_sent", evidence_id=ev["evidence_id"], now=t_u + timedelta(minutes=3),
+            )
+            self.assertEqual(s_dup["status"], "already_resolved", s_dup)
+        self.assertEqual(self.store.get_followup(u2, ctx=self.ctx)["sends_count"], 1)
+        self.assertEqual(self.store.get_followup(u2, ctx=self.ctx)["state_version"], sv_after)
+        # Conflicting message_id MUST be rejected
+        s_conf = self.store.resolve_uncertain_delivery(
+            u2, ctx=self.ctx, resolution="confirm_sent", message_id="tg-other-999", now=t_u + timedelta(minutes=4),
+        )
+        self.assertEqual(s_conf["status"], "rejected")
+        self.assertEqual(s_conf["reason"], "receipt_conflict")
+
+    def test_incomplete_lineage_fails_closed_and_legacy_same_key_history_included(self) -> None:
+        """Missing predecessor, corrupt condition_json, >64-node cap fail closed; legacy same-key ancestors included."""
+        t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        t_due = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+
+        # (a) Missing predecessor fails closed everywhere
+        miss = self._create_base("f_miss_pred", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        with self.store._lock:
+            self.store._conn.execute(
+                "UPDATE followups SET condition_json = ? WHERE id = ?",
+                (json.dumps({"category": "reply", "predecessor_followup_id": "nonexistent_pred_id"}), miss),
+            )
+            self.store._conn.commit()
+        miss_row = self.store.get_followup(miss, ctx=self.ctx)
+        acct_m = self.store.get_lifetime_delivery_account(miss_row, ctx=self.ctx)
+        self.assertFalse(acct_m.lineage_complete)
+        self.assertTrue(acct_m.exhausted)
+        self.assertEqual(self.gate.evaluate_followup(miss_row, ctx=self.ctx, now=t_due).decision, "max_sends_reached")
+        self.assertEqual(self.store.claim_due_followup(miss, ctx=self.ctx, worker_id="w", now=t_due)["reason"], "lifetime_send_limit_reached")
+
+        # (b) Corrupt condition_json on an ancestor fails closed
+        bad_anc = self._create_base("f_bad_anc", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        bad_cur = self._create_base(
+            "f_bad_cur", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1,
+            extra_condition={"predecessor_followup_id": bad_anc},
+        )
+        with self.store._lock:
+            self.store._conn.execute("UPDATE followups SET status='expired', condition_json='{not-json' WHERE id=?", (bad_anc,))
+            self.store._conn.commit()
+        acct_b = self.store.get_lifetime_delivery_account(self.store.get_followup(bad_cur, ctx=self.ctx), ctx=self.ctx)
+        self.assertFalse(acct_b.lineage_complete)
+        self.assertTrue(acct_b.exhausted)
+
+        # (c) >64-node chain hitting BFS cap fails closed
+        prev_id = None
+        last_id = None
+        for i in range(66):
+            fid_i = self._create_base(f"f_chain_{i}", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+            with self.store._lock:
+                cond_i = {"category": "reply"}
+                if prev_id is not None:
+                    cond_i["predecessor_followup_id"] = prev_id
+                self.store._conn.execute(
+                    "UPDATE followups SET status=?, condition_json=? WHERE id=?",
+                    ("active" if i == 65 else "expired", json.dumps(cond_i), fid_i),
+                )
+                self.store._conn.commit()
+            prev_id = fid_i
+            last_id = fid_i
+        acct_c = self.store.get_lifetime_delivery_account(self.store.get_followup(last_id, ctx=self.ctx), ctx=self.ctx)
+        self.assertFalse(acct_c.lineage_complete)
+        self.assertTrue(acct_c.exhausted)
+
+        # (d) Legacy same-key history on an ancestor is traversed in a clean store (Gen1=6 + Gen2=4 sharing dk-legacy -> Gen3 dk-new = 10!)
+        with tempfile.TemporaryDirectory() as td_leg:
+            leg_store = BridgeStore(Path(td_leg) / "leg.db", astakos_client=self.astakos)
+            try:
+                def _mk_leg(fid: str, pred: str | None = None) -> str:
+                    _insert_fact(
+                        self.mem_db, fact_id=fid, profile_id=self.profile_id, slot_key=f"slot.{fid}",
+                        structured_value={"followup_v1": {"category": "reply", "status": "scheduled"}},
+                        content=f"Legacy fact {fid}", valid_from=utc_now(t0), created_at=utc_now(t0),
+                    )
+                    cond = {"category": "reply"}
+                    if pred:
+                        cond["predecessor_followup_id"] = pred
+                    res = leg_store.create_followup(
+                        ctx=self.ctx, fact_id=fid, title=f"Legacy {fid}", trigger_kind="scheduled_recheck",
+                        next_eval_at=utc_now(t_due), delivery_channel="telegram", timezone_name="Europe/Athens",
+                        condition=cond, max_sends=1, actor="m5_policy", astakos_client=self.astakos, now=t0,
+                    )
+                    self.assertEqual(res["status"], "created", res)
+                    return res["id"]
+
+                leg1 = _mk_leg("f_ls_1")
+                leg2 = _mk_leg("f_ls_2")
+                leg3 = _mk_leg("f_ls_3", pred=leg2)
+                with leg_store._lock:
+                    leg_store._conn.execute("UPDATE followups SET status='expired', dedup_key='dk-legacy', sends_count=6, max_sends=6 WHERE id=?", (leg1,))
+                    leg_store._conn.execute("UPDATE followups SET status='expired', dedup_key='dk-legacy', sends_count=4, max_sends=4 WHERE id=?", (leg2,))
+                    leg_store._conn.execute("UPDATE followups SET dedup_key='dk-new', sends_count=0, max_sends=1 WHERE id=?", (leg3,))
+                    leg_store._conn.commit()
+                acct_l = leg_store.get_lifetime_delivery_account(leg_store.get_followup(leg3, ctx=self.ctx), ctx=self.ctx)
+                self.assertTrue(acct_l.lineage_complete)
+                self.assertEqual(acct_l.committed_sends, 10)
+                self.assertTrue(acct_l.exhausted)
+            finally:
+                leg_store.close()
+
+    def test_carried_forward_check_at_race_converges_in_both_orderings(self) -> None:
+        """Carried-forward check_at reschedule converges whether Reconciler runs with/without grant before CandidateProcessor."""
+        from dataclasses import replace as _dc_replace
+
+        settings = {
+            "owner_id": "owner_1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True,
+            "automatic_detection": True, "automatic_creation": True, "automatic_enrollment": True,
+            "automatic_include_unscoped": True, "automatic_recheck_hours": {"appointment": 24},
+        }
+        cfg = Companion.load(self.home, lambda k, d=None: settings.get(k, d))
+        interactive_ctx = cfg.interactive_context(
+            "telegram", "dm", "555000111", "agent:main:telegram:dm:555000111", "555000111"
+        )
+        adapter = _MiniMemoryAdapter(self.mem_db, self.astakos)
+        now0 = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+        proc = CandidateProcessor(cfg, interactive_ctx, self.store, adapter, clock=lambda: now0)
+        proc.set_policy(LEVELS["enroll"])
+
+        for tag in ("a1", "a2"):
+            _insert_fact(
+                self.mem_db, fact_id=f"f_cf_{tag}_1", profile_id=self.profile_id, slot_key=f"ep.cf.{tag}",
+                structured_value={"followup_v1": {
+                    "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                    "episode_key": f"ep_cf_{tag}", "start_at": "2026-12-19",
+                    "check_at": "2026-12-18T16:00:00+00:00",
+                }},
+                content=f"Tournament {tag} Dec 19", valid_from=utc_now(now0),
+                observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+            )
+        proc.tick()
+        by_slot = {f["bound_slot_key"]: f for f in self.store.list_followups(ctx=self.ctx)}
+        fu_a1, fu_a2 = by_slot["ep.cf.a1"], by_slot["ep.cf.a2"]
+        sent_at = datetime(2026, 12, 18, 16, 5, tzinfo=timezone.utc)
+        self._record_sent(fu_a1["id"], "f_cf_a1_1", sent_at, rev=1, msg_id="tg-cf-a1")
+        self._record_sent(fu_a2["id"], "f_cf_a2_1", sent_at, rev=1, msg_id="tg-cf-a2")
+
+        # Update BOTH to Dec 26 carrying forward unchanged stale check_at
+        t_resch = datetime(2026, 12, 18, 17, 0, tzinfo=timezone.utc)
+        for tag in ("a1", "a2"):
+            with closing(sqlite3.connect(str(self.mem_db))) as c:
+                c.execute(f"UPDATE facts SET status='superseded', superseded_by='f_cf_{tag}_2', superseded_by_ids_json='[\"f_cf_{tag}_2\"]' WHERE id='f_cf_{tag}_1'")
+                c.commit()
+            _insert_fact(
+                self.mem_db, fact_id=f"f_cf_{tag}_2", profile_id=self.profile_id, slot_key=f"ep.cf.{tag}",
+                structured_value={"followup_v1": {
+                    "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                    "episode_key": f"ep_cf_{tag}", "start_at": "2026-12-26",
+                    "check_at": "2026-12-18T16:00:00+00:00",
+                }},
+                content=f"Tournament {tag} moved to Dec 26", revision=2,
+                valid_from=utc_now(t_resch), observed_at=utc_now(t_resch), created_at=utc_now(t_resch), log_action="UPDATE",
+            )
+
+        # Ordering A1: Reconciler WITH candidate_grant defers cleanly
+        grant = fu_a1["condition"]["bridge_m5_grant"]
+        self.reconciler.reconcile(ctx=_dc_replace(self.ctx, candidate_grant=grant), now=t_resch)
+        self.assertEqual(self.store.get_followup(fu_a1["id"], ctx=self.ctx)["status"], "active")
+        # Ordering A2: Reconciler WITHOUT candidate_grant moves fu_a2 to needs_recheck (NOT leaving stale Dec 19 expiry active!)
+        self.reconciler.reconcile(ctx=self.ctx, now=t_resch)
+        self.assertEqual(self.store.get_followup(fu_a2["id"], ctx=self.ctx)["status"], "needs_recheck")
+        self.assertEqual(self.store.get_followup(fu_a2["id"], ctx=self.ctx)["bound_fact_id"], "f_cf_a2_2")
+
+        # Now CandidateProcessor ticks -> BOTH A1 and A2 converge to active, rearmed Dec 26!
+        proc.clock = lambda: t_resch + timedelta(minutes=2)
+        proc.tick()
+        for fid, exp_fact in ((fu_a1["id"], "f_cf_a1_2"), (fu_a2["id"], "f_cf_a2_2")):
+            row = self.store.get_followup(fid, ctx=self.ctx)
+            self.assertEqual(row["status"], "active", f"{fid} failed to converge: {row}")
+            self.assertEqual(row["bound_fact_id"], exp_fact)
+            self.assertEqual((row["sends_count"], row["max_sends"]), (1, 2))
+            self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-25T22:00:00+00:00")
+            self.assertGreater(datetime.fromisoformat(row["next_eval_at_utc"]), t_resch)
+
 
 if __name__ == "__main__":
     unittest.main()

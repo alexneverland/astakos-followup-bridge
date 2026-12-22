@@ -371,6 +371,7 @@ class SendGate:
         ctx: BridgeAccessContext,
         now: Optional[datetime] = None,
         autonomous_snap: Optional[AutonomousSnapshot] = None,
+        authorized_attempt: Optional[Tuple[str, str, str, int]] = None,
     ) -> GateDecision:
         now_dt = _norm_utc_dt(now)
         now_iso = now_dt.isoformat()
@@ -451,7 +452,8 @@ class SendGate:
 
         if int(fu.get("sends_count") or 0) >= LIFETIME_MAX_SENDS:
             return _dec("max_sends_reached", "lifetime_send_limit_reached")
-        if self.store.get_cumulative_lifetime_sends(fu, ctx=ctx) >= LIFETIME_MAX_SENDS:
+        acct = self.store.get_lifetime_delivery_account(fu, ctx=ctx, authorized_attempt=authorized_attempt)
+        if acct.exhausted:
             return _dec("max_sends_reached", "lifetime_send_limit_reached")
         if int(fu.get("sends_count") or 0) >= int(fu.get("max_sends") or 0):
             return _dec("max_sends_reached", "max_sends_reached")

@@ -645,13 +645,58 @@ class CandidateProcessor:
             return False
         return _is_race_induced_needs_recheck_tx(conn, bound["id"])
 
-    def _resolve_carried_forward_decision(self, scope, bound, fact, decision, now):
+    def _verified_prior_schedule_fact(self, conn, scope, case, bound, fact):
+        """Return the nearest verified superseded pre-rebind ancestor of fact, distinct from fact itself."""
+        if bound is None or fact is None:
+            return None
+        candidate_ids = set()
+        for raw_id in (
+            bound["bound_fact_id"],
+            case["source_fact_id"] if case is not None else None,
+            bound["last_sent_fact_id"],
+        ):
+            cid = str(raw_id or "").strip()
+            if cid and cid != fact["id"]:
+                candidate_ids.add(cid)
+        for lr in conn.execute(
+            """SELECT fact_id FROM followup_fact_links
+               WHERE followup_id = ? AND role = 'previous_version' AND fact_id != ?
+               ORDER BY fact_revision DESC, linked_at_utc DESC, fact_id DESC LIMIT 10""",
+            (bound["id"], fact["id"]),
+        ).fetchall():
+            cid = str(lr["fact_id"] or "").strip()
+            if cid and cid != fact["id"]:
+                candidate_ids.add(cid)
+        if not candidate_ids:
+            return None
+        child = fact
+        seen = {fact["id"]}
+        for _ in range(50):
+            if len(child["parents"]) != 1:
+                return None
+            parent_id = child["parents"][0]
+            if not isinstance(parent_id, str) or not SAFE_ID.fullmatch(parent_id) or parent_id in seen:
+                return None
+            seen.add(parent_id)
+            parent = self._fact(scope, parent_id, allow_unscoped_lineage=True)
+            if (parent is None or parent["status"] != "superseded"
+                    or parent["children"] != [child["id"]]
+                    or int(parent["revision"]) >= int(child["revision"])
+                    or parent["verification_state"] != "user_confirmed"
+                    or parent.get("source_veto")):
+                return None
+            if parent_id in candidate_ids:
+                return parent
+            child = parent
+        return None
+
+    def _resolve_carried_forward_decision(self, conn, scope, case, bound, fact, decision, now):
         """When an update changes start_at/due_at/deadline while carrying forward an unchanged stale check_at, reclassify without check_at."""
-        if (bound is None or fact is None or fact["id"] == bound["bound_fact_id"]
+        if (bound is None or fact is None
                 or not decision.binding
                 or decision.binding.get("field_path") not in {"followup_v1.check_at", "followup_v1.recheck_at"}):
             return decision
-        old_fact = self._fact(scope, str(bound["bound_fact_id"]), allow_unscoped_lineage=True)
+        old_fact = self._verified_prior_schedule_fact(conn, scope, case, bound, fact)
         if old_fact is None:
             return decision
         old_groups = candidate_groups(old_fact.get("structured") or {})
@@ -708,14 +753,20 @@ class CandidateProcessor:
             decision.binding
             and decision.binding.get("field_path") in {"followup_v1.check_at", "followup_v1.recheck_at"}
         )
-        is_reschedule = self._has_changed_future_schedule(scope, bound, fact, decision, now)
+        is_reschedule = self._has_changed_future_schedule(conn, scope, case, bound, fact, decision, now)
         if not (is_explicit_check or is_reschedule):
             return False
         if not decision.episode:
             return False
-        raw_cond = json.loads(bound["condition_json"] or "{}")
-        pred_id = str(raw_cond.get("predecessor_followup_id") or "").strip() if isinstance(raw_cond, dict) else None
-        lifetime_sends = self.store._cumulative_lifetime_sends_tx(
+        try:
+            raw_cond = json.loads(bound["condition_json"] or "{}")
+            cond_ok = isinstance(raw_cond, dict)
+            pred_id = str(raw_cond.get("predecessor_followup_id") or "").strip() if cond_ok else None
+        except (ValueError, TypeError):
+            return False
+        if not cond_ok:
+            return False
+        acct = self.store._lifetime_delivery_account_tx(
             conn,
             profile_id=scope.ctx.profile_id,
             owner_user_id=scope.ctx.owner_user_id,
@@ -724,7 +775,7 @@ class CandidateProcessor:
             predecessor_followup_id=pred_id or None,
             followup_id=str(bound["id"]),
         )
-        if lifetime_sends >= LIFETIME_MAX_SENDS:
+        if acct.exhausted:
             return False
         expected_recipient = f"{scope.ctx.verified_channel}:{self.config.recipient}"
         if not scope.verified_recipient or scope.verified_recipient != expected_recipient:
@@ -761,11 +812,13 @@ class CandidateProcessor:
             anchors["event.start_at"] = ev["start_at"].strip()
         return (cat, str(data.get("episode_key") or "").strip(), anchors)
 
-    def _has_changed_future_schedule(self, scope, bound, fact, decision, now):
+    def _has_changed_future_schedule(self, conn, scope, case, bound, fact, decision, now):
         """Return True iff fact changes an episode's primary schedule anchor to a newer eligible future date/time."""
         if decision.status != "eligible" or not decision.next_at:
             return False
-        old_fact = self._fact(scope, str(bound["bound_fact_id"]), allow_unscoped_lineage=True)
+        old_fact = self._verified_prior_schedule_fact(conn, scope, case, bound, fact)
+        if old_fact is None and fact["id"] != bound["bound_fact_id"]:
+            old_fact = self._fact(scope, str(bound["bound_fact_id"]), allow_unscoped_lineage=True)
         old_sig = self._extract_schedule_anchors(old_fact)
         new_sig = self._extract_schedule_anchors(fact)
         if old_sig is None or new_sig is None:
@@ -848,14 +901,14 @@ class CandidateProcessor:
             return False, "followup_terminal", 0, decision
         if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
             return False, "restore_hold", 0, decision
-        eff_decision = self._resolve_carried_forward_decision(scope, bound, fact, decision, now)
+        eff_decision = self._resolve_carried_forward_decision(conn, scope, case, bound, fact, decision, now)
         is_explicit_recheck = bool(
             eff_decision.binding
             and eff_decision.binding.get("field_path") in {"followup_v1.check_at", "followup_v1.recheck_at"}
         )
         is_future_reschedule = bool(
             str(bound["close_reason"] or "") in _AUTO_EXPIRED_CLOSE_REASONS
-            and self._has_changed_future_schedule(scope, bound, fact, eff_decision, now)
+            and self._has_changed_future_schedule(conn, scope, case, bound, fact, eff_decision, now)
         )
         if (eff_decision.status != "eligible"
                 or not (is_explicit_recheck or is_future_reschedule)
@@ -905,7 +958,7 @@ class CandidateProcessor:
                 return False, "followup_terminal", 0, eff_decision
             is_explicit_recheck = recheck_ok
         dedup_key = fingerprint(["m5", self.scope_id, eff_decision.episode or fact["id"]])
-        lifetime_sends = self.store._cumulative_lifetime_sends_tx(
+        acct = self.store._lifetime_delivery_account_tx(
             conn,
             profile_id=scope.ctx.profile_id,
             owner_user_id=scope.ctx.owner_user_id,
@@ -914,10 +967,10 @@ class CandidateProcessor:
             predecessor_followup_id=str(bound["id"]),
             followup_id=str(bound["id"]),
         )
-        if lifetime_sends >= LIFETIME_MAX_SENDS:
-            return False, "lifetime_send_limit_reached", lifetime_sends, eff_decision
+        if acct.exhausted:
+            return False, "lifetime_send_limit_reached", acct.total_used, eff_decision
         reason_tag = "explicit_recheck_after_expired" if is_explicit_recheck else "rescheduled_after_expired"
-        return True, reason_tag, lifetime_sends, eff_decision
+        return True, reason_tag, acct.total_used, eff_decision
 
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(
@@ -944,7 +997,7 @@ class CandidateProcessor:
         if decision.category:
             updated_cond["category"] = decision.category
 
-        decision = self._resolve_carried_forward_decision(scope, bound, fact, decision, now)
+        decision = self._resolve_carried_forward_decision(conn, scope, case, bound, fact, decision, now)
         if decision.status == "eligible":
             if decision.binding:
                 updated_cond["binding"] = decision.binding
@@ -1338,11 +1391,11 @@ class CandidateProcessor:
         return "stale", "binding_rejected", None
 
     def _repair_terminal_binding(self, conn, scope, state, case, bound, now):
-        """Recover a previously held managed item, never create or re-enroll."""
+        """Recover a previously held managed item (or reconciler-rebound active item), never create or re-enroll."""
         if (case["policy_epoch"] != state["epoch"]
                 or case["decision"] not in {"accepted", "enrolled"}
                 or case["reason"] == "ambiguous_lineage"
-                or bound["status"] != "needs_recheck"
+                or bound["status"] not in {"needs_recheck", "active"}
                 or bound["bound_fact_id"] == case["source_fact_id"]
                 or json.loads(bound["condition_json"]).get("bridge_m5_grant") != scope.grant):
             return
@@ -1363,7 +1416,7 @@ class CandidateProcessor:
         )
         if decision.status != "resolved" and not (
             decision.status == "eligible"
-            and self._is_race_induced_needs_recheck(conn, scope, state, case, bound)
+            and (bound["status"] == "active" or self._is_race_induced_needs_recheck(conn, scope, state, case, bound))
         ):
             return
         parents, ambiguous = self._resolve_parents(conn, scope, target, now)

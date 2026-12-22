@@ -25,7 +25,12 @@ from .bridge_store import (
     utc_now,
     validate_timezone,
 )
-from .candidate_rules import is_owner_followup_reschedule, is_owner_scheduled_recheck
+from .candidate_rules import (
+    _primary_schedule_signature,
+    is_owner_followup_reschedule,
+    is_owner_scheduled_recheck,
+    project_structure,
+)
 from .gate import event_policy_expired
 from .structured_rules import (
     evaluate_binding_rule,
@@ -136,6 +141,25 @@ def _parse_utc_dt(value: Any) -> Optional[datetime]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _primary_anchors_changed(old_snap: Dict[str, Any], target: Dict[str, Any]) -> bool:
+    """True when primary schedule anchors (start_at/event.start_at/due_at/deadline) differ between revisions."""
+    old_sv = old_snap.get("structured_value")
+    new_sv = target.get("structured_value")
+    if not isinstance(old_sv, dict) or not isinstance(new_sv, dict):
+        return False
+    old_proj = {"structured": project_structure(old_sv), "markers": list(old_snap.get("state_markers") or ())}
+    new_proj = {"structured": project_structure(new_sv), "markers": list(target.get("state_markers") or ())}
+    old_sig = _primary_schedule_signature(old_proj)
+    new_sig = _primary_schedule_signature(new_proj)
+    if old_sig is None or new_sig is None:
+        return False
+    if old_sig[0] != new_sig[0]:
+        return False
+    if old_sig[1] and new_sig[1] and old_sig[1] != new_sig[1]:
+        return False
+    return old_sig[2] != new_sig[2]
 
 
 def _cas_kwargs(fu: Dict[str, Any], *, respect_active_lease: bool = True) -> Dict[str, Any]:
@@ -525,17 +549,31 @@ class Reconciler:
                 else "needs_recheck"
             )
 
-        # Do not prematurely downgrade an active M5-managed follow-up to
-        # needs_recheck ahead of CandidateProcessor when the replacement is an
-        # owner-scheduled explicit check or a confirmed followup reschedule.
-        if (
-            target_status == "needs_recheck"
-            and old_status == "active"
+        # Do not prematurely downgrade or leave stale event_policy_expiry on an
+        # active M5-managed follow-up when a replacement moves primary schedule
+        # anchors or carries an owner-scheduled explicit check/reschedule.
+        anchors_changed = _primary_anchors_changed(old_snap, target)
+        is_managed_owner_update = bool(
+            old_status == "active"
             and cond.get("bridge_m5_grant")
-            and ctx.candidate_grant == cond.get("bridge_m5_grant")
             and (is_owner_scheduled_recheck(target) or is_owner_followup_reschedule(target))
-        ):
-            return "deferred", None
+        )
+        check_binding_path = str((binding_rule or {}).get("field_path") or "")
+        stale_check_reschedule = bool(
+            is_managed_owner_update
+            and anchors_changed
+            and check_binding_path in {"followup_v1.check_at", "followup_v1.recheck_at"}
+            and target_status == "active"
+        )
+        if is_managed_owner_update and (target_status == "needs_recheck" or stale_check_reschedule):
+            if ctx.candidate_grant == cond.get("bridge_m5_grant"):
+                return "deferred", None
+            if stale_check_reschedule:
+                target_status = "needs_recheck"
+                ev_type = "REBOUND_UPDATE"
+                act_name = "rebound_update"
+                next_eval_override = None
+                deadline_override = None
 
         res = self.store.rebind_followup(
             fu["id"],
