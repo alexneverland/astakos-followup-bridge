@@ -14,6 +14,10 @@ All notable milestones for `astakos-followup-bridge` are documented here.
     - Revalidate bound fact status, revision, and content/structured hashes inside `BridgeStore.transition_status()` (`verify_bound_fact_unchanged=True`) for all automatic expiry transitions, retrying reconciliation cleanly on concurrent Memory reschedules; allow verified post-expiry future schedule reschedules (with reciprocal lineage and exact recipient verification) to create a bounded `max_sends=1` successor.
     - Never apply inactivity cleanup before a valid future `deadline_utc`, `next_eval_at_utc`, or `event_policy_expiry` boundary (preserving legitimate long-term commitments).
     - Include `completed` follow-ups in `terminal_drift` sweeping without requiring Memory mutations.
+  - **Rescheduling reliability & lifetime send-ceiling enforcement**:
+    - Detect authorized event-date reschedules (`start_at`/`event.start_at`/`due_at`/`deadline`) independently of carried-forward unchanged stale `check_at`/`recheck_at` values (`_resolve_carried_forward_decision`, `confirmed_reschedule_anchor`, `is_owner_followup_reschedule`).
+    - Defer active M5-managed follow-ups in `Reconciler._evaluate_and_rebind()` on confirmed reschedules, recover race-induced `REBOUND_UPDATE`/`REBOUND_MERGE` `needs_recheck` holds in `CandidateProcessor` (while strictly preserving manual/restore/uncertain/ambiguous holds), and sweep expired superseded single-parent lineages so both orderings around `verify_bound_fact_unchanged=True` converge cleanly.
+    - Enforce `LIFETIME_MAX_SENDS = 10` (counting committed `sends_count` plus `'claimed'`/`'uncertain'` `delivery_attempts` across `dedup_key` and `predecessor_followup_id` parent/child chains) at `SendGate.evaluate_followup()`, `BridgeStore.claim_due_followup()`, `BridgeStore.claim_next_due()`, `BridgeStore.claim_delivery_attempt()`, and `BridgeStore.rebind_followup()`, covering legacy rows with excessive `max_sends` and concurrent claims without resending on upgrade.
 
 
 ## [0.1.0-rc.1] - 2026-12-18

@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from .authz_bridge import BridgeAccessContext, _norm_channel, can_access_followup
-from .bridge_store import BridgeStore, TERMINAL_STATUSES, _tzdb_available, validate_timezone
+from .bridge_store import BridgeStore, LIFETIME_MAX_SENDS, TERMINAL_STATUSES, _tzdb_available, validate_timezone
 from .secrets import fold_greek
 
 
@@ -449,6 +449,10 @@ class SendGate:
         if bound_vf and str(bound_vf) > now_iso:
             return _dec("held_dependency", "bound_fact_not_yet_valid")
 
+        if int(fu.get("sends_count") or 0) >= LIFETIME_MAX_SENDS:
+            return _dec("max_sends_reached", "lifetime_send_limit_reached")
+        if self.store.get_cumulative_lifetime_sends(fu, ctx=ctx) >= LIFETIME_MAX_SENDS:
+            return _dec("max_sends_reached", "lifetime_send_limit_reached")
         if int(fu.get("sends_count") or 0) >= int(fu.get("max_sends") or 0):
             return _dec("max_sends_reached", "max_sends_reached")
 

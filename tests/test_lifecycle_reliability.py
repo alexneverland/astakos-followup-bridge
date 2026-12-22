@@ -1167,6 +1167,437 @@ class TestLifecycleReliability(unittest.TestCase):
         self.assertNotEqual(row["status"], "expired")
         self.assertEqual(row["bound_fact_id"], "f_xp_2")
 
+    def test_blocker1a_event_date_reschedule_with_carried_forward_check_at(self) -> None:
+        """Expired item with both start_at and check_at must recreate when start_at moves and check_at is carried forward."""
+        settings = {
+            "owner_id": "owner_1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True,
+            "automatic_detection": True, "automatic_creation": True, "automatic_enrollment": True,
+            "automatic_include_unscoped": True, "automatic_recheck_hours": {"appointment": 24},
+        }
+        cfg = Companion.load(self.home, lambda k, d=None: settings.get(k, d))
+        interactive_ctx = cfg.interactive_context(
+            "telegram", "dm", "555000111", "agent:main:telegram:dm:555000111", "555000111"
+        )
+        adapter = _MiniMemoryAdapter(self.mem_db, self.astakos)
+        now0 = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+        proc = CandidateProcessor(cfg, interactive_ctx, self.store, adapter, clock=lambda: now0)
+        proc.set_policy(LEVELS["enroll"])
+
+        _insert_fact(
+            self.mem_db, fact_id="f_cf_1", profile_id=self.profile_id, slot_key="ep.carried",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_carried_fwd", "start_at": "2026-12-19",
+                "check_at": "2026-12-18T16:00:00+00:00",
+            }},
+            content="Tournament Dec 19 with explicit check_at", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        proc.tick()
+        old_fu = self.store.list_followups(ctx=self.ctx)[0]
+        self._record_sent(old_fu["id"], "f_cf_1", datetime(2026, 12, 18, 16, 5, tzinfo=timezone.utc), rev=1, msg_id="tg-cf-1")
+
+        # Expire on Dec 19 after event_policy_expiry
+        t_exp = datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc)
+        self.reconciler.reconcile(ctx=self.ctx, now=t_exp)
+        self.assertEqual(self.store.get_followup(old_fu["id"], ctx=self.ctx)["status"], "expired")
+
+        # Text-only update keeping BOTH start_at and carried-forward check_at MUST NOT recreate
+        t_text = datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc)
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_cf_2', superseded_by_ids_json='[\"f_cf_2\"]' WHERE id='f_cf_1'")
+            c.commit()
+        _insert_fact(
+            self.mem_db, fact_id="f_cf_2", profile_id=self.profile_id, slot_key="ep.carried",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_carried_fwd", "start_at": "2026-12-19",
+                "check_at": "2026-12-18T16:00:00+00:00",
+            }},
+            content="Tournament Dec 19 note edit only", revision=2,
+            valid_from=utc_now(t_text), observed_at=utc_now(t_text), created_at=utc_now(t_text), log_action="UPDATE",
+        )
+        proc.clock = lambda: t_text
+        proc.tick()
+        self.assertEqual(len(self.store.list_followups(ctx=self.ctx)), 1)
+
+        # Event-date reschedule to Dec 26 while carrying forward the unchanged old check_at
+        t_resch = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_cf_3', superseded_by_ids_json='[\"f_cf_3\"]' WHERE id='f_cf_2'")
+            c.commit()
+        _insert_fact(
+            self.mem_db, fact_id="f_cf_3", profile_id=self.profile_id, slot_key="ep.carried",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_carried_fwd", "start_at": "2026-12-26",
+                "check_at": "2026-12-18T16:00:00+00:00",
+            }},
+            content="Tournament moved to Dec 26 (carried check_at)", revision=3,
+            valid_from=utc_now(t_resch), observed_at=utc_now(t_resch), created_at=utc_now(t_resch), log_action="UPDATE",
+        )
+        proc.clock = lambda: t_resch
+        proc.tick()
+
+        fus = self.store.list_followups(ctx=self.ctx)
+        self.assertEqual(len(fus), 2, "reschedule with carried-forward check_at did not create successor")
+        succ = [f for f in fus if f["id"] != old_fu["id"]][0]
+        self.assertEqual(succ["status"], "active")
+        self.assertEqual(succ["bound_fact_id"], "f_cf_3")
+        self.assertEqual(succ["max_sends"], 1)
+        self.assertEqual(succ["condition"]["predecessor_followup_id"], old_fu["id"])
+        self.assertEqual(succ["condition"]["prior_lifetime_sends"], 1)
+        next_dt = datetime.fromisoformat(succ["next_eval_at_utc"])
+        self.assertGreater(next_dt, t_resch, "successor must be scheduled for new future Dec 26 window, not stale check_at")
+        self.assertEqual(str(succ["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+
+    def test_blocker1b_race_induced_needs_recheck_recovers_and_genuine_holds_preserved(self) -> None:
+        """Race-induced REBOUND_UPDATE needs_recheck recovers to active on reschedule; genuine holds remain held."""
+        settings = {
+            "owner_id": "owner_1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True,
+            "automatic_detection": True, "automatic_creation": True, "automatic_enrollment": True,
+            "automatic_include_unscoped": True, "automatic_recheck_hours": {"appointment": 24},
+        }
+        cfg = Companion.load(self.home, lambda k, d=None: settings.get(k, d))
+        interactive_ctx = cfg.interactive_context(
+            "telegram", "dm", "555000111", "agent:main:telegram:dm:555000111", "555000111"
+        )
+        adapter = _MiniMemoryAdapter(self.mem_db, self.astakos)
+        now0 = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+        proc = CandidateProcessor(cfg, interactive_ctx, self.store, adapter, clock=lambda: now0)
+        proc.set_policy(LEVELS["enroll"])
+
+        # Case 1: Reconciler WITH candidate_grant defers cleanly
+        _insert_fact(
+            self.mem_db, fact_id="f_nr_1", profile_id=self.profile_id, slot_key="ep.nr1",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_nr_1", "start_at": "2026-12-19",
+            }},
+            content="Appt NR1 Dec 19", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        # Case 2: Reconciler WITHOUT candidate_grant forces race-induced REBOUND_UPDATE -> needs_recheck
+        _insert_fact(
+            self.mem_db, fact_id="f_nr_2", profile_id=self.profile_id, slot_key="ep.nr2",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_nr_2", "start_at": "2026-12-19",
+            }},
+            content="Appt NR2 Dec 19", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        # Case 3: Genuine manual hold (user_tool) MUST NOT auto-recover
+        _insert_fact(
+            self.mem_db, fact_id="f_nr_3", profile_id=self.profile_id, slot_key="ep.nr3",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_nr_3", "start_at": "2026-12-19",
+            }},
+            content="Appt NR3 Dec 19", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        proc.tick()
+        by_slot = {f["bound_slot_key"]: f for f in self.store.list_followups(ctx=self.ctx)}
+        fu1_id, fu2_id, fu3_id = by_slot["ep.nr1"]["id"], by_slot["ep.nr2"]["id"], by_slot["ep.nr3"]["id"]
+
+        t_resch = datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc)
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_nr_1b', superseded_by_ids_json='[\"f_nr_1b\"]' WHERE id='f_nr_1'")
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_nr_2b', superseded_by_ids_json='[\"f_nr_2b\"]' WHERE id='f_nr_2'")
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_nr_3b', superseded_by_ids_json='[\"f_nr_3b\"]' WHERE id='f_nr_3'")
+            c.commit()
+        for new_id, slot, ep in (
+            ("f_nr_1b", "ep.nr1", "ep_nr_1"),
+            ("f_nr_2b", "ep.nr2", "ep_nr_2"),
+            ("f_nr_3b", "ep.nr3", "ep_nr_3"),
+        ):
+            _insert_fact(
+                self.mem_db, fact_id=new_id, profile_id=self.profile_id, slot_key=slot,
+                structured_value={"followup_v1": {
+                    "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                    "episode_key": ep, "start_at": "2026-12-26",
+                }},
+                content=f"Appt {ep} moved to Dec 26", revision=2,
+                valid_from=utc_now(t_resch), observed_at=utc_now(t_resch), created_at=utc_now(t_resch), log_action="UPDATE",
+            )
+
+        # Run Reconciler WITHOUT candidate_grant (forces REBOUND_UPDATE -> needs_recheck on fu1, fu2, fu3)
+        # First check WITH candidate_grant on fu1 using a fresh reconciler run after marking fu3 manual hold
+        with self.store._lock:
+            grant = json.loads(self.store.get_followup(fu1_id, ctx=self.ctx)["condition_json"])["bridge_m5_grant"] if "condition_json" in self.store.get_followup(fu1_id, ctx=self.ctx) else self.store.get_followup(fu1_id, ctx=self.ctx)["condition"]["bridge_m5_grant"]
+        from dataclasses import replace as _dc_replace
+        grant_ctx = _dc_replace(self.ctx, candidate_grant=grant)
+        # Reconcile fu2 without grant so it lands in race-induced needs_recheck
+        self.reconciler.reconcile(ctx=self.ctx, now=t_resch)
+        fu2_mid = self.store.get_followup(fu2_id, ctx=self.ctx)
+        self.assertEqual(fu2_mid["status"], "needs_recheck")
+        self.assertEqual(fu2_mid["bound_fact_id"], "f_nr_2b")
+
+        # Overwrite fu3's latest needs_recheck event with a manual hold (must remain held)
+        self.store.transition_status(
+            fu3_id, "needs_recheck", ctx=self.ctx, actor="user_tool",
+            event_type="MANUAL_HOLD", reason="owner_paused_for_review",
+            record_event_if_same_status=True, now=t_resch,
+        )
+
+        # Now run CandidateProcessor.tick() -> fu2 MUST recover to active on Dec 26; fu3 MUST stay needs_recheck
+        proc.clock = lambda: t_resch + timedelta(minutes=1)
+        proc.tick()
+        fu1_end = self.store.get_followup(fu1_id, ctx=self.ctx)
+        fu2_end = self.store.get_followup(fu2_id, ctx=self.ctx)
+        fu3_end = self.store.get_followup(fu3_id, ctx=self.ctx)
+        self.assertEqual(fu1_end["status"], "active", "fu1 should recover from race-induced needs_recheck")
+        self.assertEqual(fu2_end["status"], "active", "fu2 should recover from race-induced needs_recheck")
+        self.assertEqual(str(fu2_end["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(fu3_end["status"], "needs_recheck", "manual user_tool hold must NOT auto-recover")
+
+        # Also verify Reconciler WITH candidate_grant defers instead of downgrading to needs_recheck
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_nr_1c', superseded_by_ids_json='[\"f_nr_1c\"]' WHERE id='f_nr_1b'")
+            c.commit()
+        t_resch2 = t_resch + timedelta(hours=1)
+        _insert_fact(
+            self.mem_db, fact_id="f_nr_1c", profile_id=self.profile_id, slot_key="ep.nr1",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_nr_1", "start_at": "2026-12-28",
+            }},
+            content="Appt ep_nr_1 moved to Dec 28", revision=3,
+            valid_from=utc_now(t_resch2), observed_at=utc_now(t_resch2), created_at=utc_now(t_resch2), log_action="UPDATE",
+        )
+        self.reconciler.reconcile(ctx=grant_ctx, now=t_resch2)
+        self.assertEqual(self.store.get_followup(fu1_id, ctx=self.ctx)["status"], "active", "grant-aware reconciler should defer reschedule")
+
+    def test_blocker1c_cross_process_both_orderings_around_final_memory_check(self) -> None:
+        """Both orderings around verify_bound_fact_unchanged converge to an active Dec 26 follow-up."""
+        import subprocess
+        import sys
+
+        settings = {
+            "owner_id": "owner_1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True,
+            "automatic_detection": True, "automatic_creation": True, "automatic_enrollment": True,
+            "automatic_include_unscoped": True, "automatic_recheck_hours": {"appointment": 24},
+        }
+        cfg = Companion.load(self.home, lambda k, d=None: settings.get(k, d))
+        interactive_ctx = cfg.interactive_context(
+            "telegram", "dm", "555000111", "agent:main:telegram:dm:555000111", "555000111"
+        )
+        adapter = _MiniMemoryAdapter(self.mem_db, self.astakos)
+        now0 = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+        proc = CandidateProcessor(cfg, interactive_ctx, self.store, adapter, clock=lambda: now0)
+        proc.set_policy(LEVELS["enroll"])
+
+        # Ordering 1: Memory commits f1 -> f2 BEFORE Bridge final check
+        _insert_fact(
+            self.mem_db, fact_id="f_ord1_1", profile_id=self.profile_id, slot_key="ep.ord1",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_ord1", "start_at": "2026-12-19",
+            }},
+            content="Ord1 Dec 19", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        # Ordering 2: Bridge commits expired BEFORE Memory commits f1 -> f2 (without curator_log!)
+        _insert_fact(
+            self.mem_db, fact_id="f_ord2_1", profile_id=self.profile_id, slot_key="ep.ord2",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_ord2", "start_at": "2026-12-19",
+            }},
+            content="Ord2 Dec 19", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        proc.tick()
+        by_slot = {f["bound_slot_key"]: f for f in self.store.list_followups(ctx=self.ctx)}
+        fu1 = by_slot["ep.ord1"]
+        fu2 = by_slot["ep.ord2"]
+        self._record_sent(fu1["id"], "f_ord1_1", datetime(2026, 12, 18, 18, 5, tzinfo=timezone.utc), rev=1, msg_id="tg-o1")
+        self._record_sent(fu2["id"], "f_ord2_1", datetime(2026, 12, 18, 18, 5, tzinfo=timezone.utc), rev=1, msg_id="tg-o2")
+
+        t_after = datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc)
+        writer_code = (
+            "import json, sqlite3, sys; "
+            "db, pid, old_id, new_id, slot, ep, ts, with_log = sys.argv[1:]; "
+            "c = sqlite3.connect(db, timeout=10); "
+            "c.execute(\"UPDATE facts SET status='superseded', superseded_by=?, superseded_by_ids_json=? WHERE id=?\", (new_id, json.dumps([new_id]), old_id)); "
+            "sv = json.dumps({'followup_v1': {'category': 'appointment', 'status': 'scheduled', 'responsibility': 'owner', 'episode_key': ep, 'start_at': '2026-12-26'}}); "
+            "c.execute(\"INSERT INTO facts (id, profile_id, owner_user_id, visibility, scope, session_id, applicable_channel, origin_channel, memory_type, slot_key, entity, attribute, structured_value_json, content, content_folded, status, superseded_by, superseded_by_ids_json, merged_from_json, revision, observed_at, valid_from, valid_until, created_at, updated_at) VALUES (?, ?, 'owner_1', 'user_private', 'global', '', NULL, 'telegram', 'fact', ?, 'Alexandros', 'tournament', ?, 'Moved to Dec 26', 'moved to dec 26', 'active', NULL, '[]', '[]', 2, ?, ?, NULL, ?, ?)\", (new_id, pid, slot, sv, ts, ts, ts, ts)); "
+            "with_log == '1' and c.execute(\"INSERT INTO curator_log (ts, profile_id, session_id, action, target_id, slot_key, reason, source) VALUES (?, ?, '', 'UPDATE', ?, ?, '', 'curator')\", (ts, pid, new_id, slot)); "
+            "c.execute(\"UPDATE schema_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'mutation_seq'\"); "
+            "c.commit(); c.close()"
+        )
+
+        # Trigger Ordering 1 on fu1 before verify_bound_fact_unchanged runs
+        orig_tx = self.store.transition_status
+        did_ord1 = {"done": False}
+
+        def hook_ord1(fid, *args, **kwargs):
+            if fid == fu1["id"] and not did_ord1["done"] and kwargs.get("event_type") == "EVENT_POLICY_EXPIRED":
+                did_ord1["done"] = True
+                subprocess.run(
+                    [sys.executable, "-c", writer_code, str(self.mem_db), self.profile_id,
+                     "f_ord1_1", "f_ord1_2", "ep.ord1", "ep_ord1", utc_now(t_after), "1"],
+                    check=True, capture_output=True, text=True,
+                )
+            return orig_tx(fid, *args, **kwargs)
+
+        self.store.transition_status = hook_ord1  # type: ignore[method-assign]
+        try:
+            self.reconciler.reconcile(ctx=self.ctx, now=t_after)
+        finally:
+            self.store.transition_status = orig_tx  # type: ignore[method-assign]
+
+        # fu2 was expired by Ordering 2; now Memory commits f_ord2_2 WITHOUT curator_log
+        self.assertEqual(self.store.get_followup(fu2["id"], ctx=self.ctx)["status"], "expired")
+        subprocess.run(
+            [sys.executable, "-c", writer_code, str(self.mem_db), self.profile_id,
+             "f_ord2_1", "f_ord2_2", "ep.ord2", "ep_ord2", utc_now(t_after), "0"],
+            check=True, capture_output=True, text=True,
+        )
+
+        # CandidateProcessor ticks (including sweep) -> BOTH ord1 and ord2 MUST converge to active Dec 26
+        proc.clock = lambda: t_after + timedelta(minutes=2)
+        proc.tick()
+        proc.clock = lambda: t_after + timedelta(minutes=4)
+        proc.tick()
+
+        active_by_slot = {}
+        for f in self.store.list_followups(ctx=self.ctx):
+            if f["status"] == "active":
+                active_by_slot[f["bound_slot_key"]] = f
+        self.assertIn("ep.ord1", active_by_slot, "Ordering 1 failed to converge to active Dec 26 follow-up")
+        self.assertEqual(active_by_slot["ep.ord1"]["bound_fact_id"], "f_ord1_2")
+        self.assertEqual(str(active_by_slot["ep.ord1"]["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+
+        self.assertIn("ep.ord2", active_by_slot, "Ordering 2 (sweep without curator_log) failed to converge")
+        self.assertEqual(active_by_slot["ep.ord2"]["bound_fact_id"], "f_ord2_2")
+        self.assertEqual(str(active_by_slot["ep.ord2"]["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+
+    def test_blocker2_lifetime_ceiling_enforced_at_gate_lease_claim_and_legacy_dbs(self) -> None:
+        """Cumulative ceiling of 10 must be enforced at SendGate, lease acquisition, and delivery attempt claim."""
+        t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        t_due = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+        t_check = datetime(2026, 12, 10, 10, 30, tzinfo=timezone.utc)
+
+        # Fixture A: Legacy row with excessive max_sends=15, sends_count=10
+        leg_a = self._create_base("f_leg_a", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        with self.store._lock:
+            self.store._conn.execute("UPDATE followups SET max_sends = 15, sends_count = 10 WHERE id = ?", (leg_a,))
+            self.store._conn.commit()
+        row_a = self.store.get_followup(leg_a, ctx=self.ctx)
+        dec_a = self.gate.evaluate_followup(row_a, ctx=self.ctx, now=t_check)
+        self.assertEqual(dec_a.decision, "max_sends_reached")
+        self.assertEqual(dec_a.reason, "lifetime_send_limit_reached")
+        self.assertEqual(self.store.claim_due_followup(leg_a, ctx=self.ctx, worker_id="w1", now=t_check)["reason"], "lifetime_send_limit_reached")
+
+        # Fixture B: Two generations sharing dedup_key/predecessor summing to 10 (Gen1=9, Gen2=1, Gen2 max_sends=3)
+        gen1 = self._create_base("f_leg_b1", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        with self.store._lock:
+            self.store._conn.execute(
+                "UPDATE followups SET status='expired', sends_count=9, max_sends=9, dedup_key='dk-leg-b' WHERE id=?",
+                (gen1,),
+            )
+            self.store._conn.commit()
+        gen2 = self._create_base(
+            "f_leg_b2", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1,
+            extra_condition={"predecessor_followup_id": gen1},
+        )
+        with self.store._lock:
+            self.store._conn.execute(
+                "UPDATE followups SET sends_count=1, max_sends=3, dedup_key='dk-leg-b' WHERE id=?",
+                (gen2,),
+            )
+            self.store._conn.commit()
+        row_b2 = self.store.get_followup(gen2, ctx=self.ctx)
+        dec_b = self.gate.evaluate_followup(row_b2, ctx=self.ctx, now=t_check)
+        self.assertEqual(dec_b.decision, "max_sends_reached")
+        self.assertEqual(dec_b.reason, "lifetime_send_limit_reached")
+        self.assertEqual(self.store.claim_due_followup(gen2, ctx=self.ctx, worker_id="w1", now=t_check)["reason"], "lifetime_send_limit_reached")
+
+        # Force lease directly to verify claim_delivery_attempt also enforces ceiling transactionally
+        with self.store._lock:
+            self.store._conn.execute(
+                "UPDATE followups SET lease_owner='w1', lease_until_utc=?, lease_generation=5 WHERE id=?",
+                (utc_now(t_check + timedelta(minutes=5)), gen2),
+            )
+            self.store._conn.commit()
+        att_res = self.store.claim_delivery_attempt(
+            gen2, ctx=self.ctx, worker_id="w1", idempotency_key="idem-b2-11",
+            target_channel="telegram", target_recipient="555000111",
+            bound_fact_id="f_leg_b2", bound_revision=1, lease_generation=5, now=t_check,
+        )
+        self.assertEqual(att_res["status"], "rejected")
+        self.assertEqual(att_res["reason"], "lifetime_send_limit_reached")
+
+        # Fixture C: Upgrade never resends (already-sent row at 1/1 stays max_sends_reached)
+        upg_id = self._create_base("f_upg_no_resend", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        self._record_sent(upg_id, "f_upg_no_resend", t_due + timedelta(minutes=5))
+        dec_u = self.gate.evaluate_followup(self.store.get_followup(upg_id, ctx=self.ctx), ctx=self.ctx, now=t_check)
+        self.assertEqual(dec_u.decision, "max_sends_reached")
+
+        # Fixture D: Uncertain/claimed attempt in Gen1 counts toward ceiling of 10 (9 committed + 1 uncertain = 10)
+        unc1 = self._create_base("f_unc_c1", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        unc2 = self._create_base(
+            "f_unc_c2", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1,
+            extra_condition={"predecessor_followup_id": unc1},
+        )
+        with self.store._lock:
+            self.store._conn.execute(
+                "UPDATE followups SET status='uncertain_sent', sends_count=9, max_sends=10, dedup_key='dk-unc-c' WHERE id=?",
+                (unc1,),
+            )
+            self.store._conn.execute("UPDATE followups SET dedup_key='dk-unc-c-gen2' WHERE id=?", (unc2,))
+            self.store._conn.execute(
+                """INSERT INTO delivery_attempts (
+                       attempt_id, followup_id, idempotency_key, bound_fact_id, bound_revision,
+                       target_channel, target_recipient, status, created_at_utc
+                   ) VALUES ('att-unc-c1', ?, 'idem-unc-c1', 'f_unc_c1', 1, 'telegram', '555000111', 'uncertain', ?)""",
+                (unc1, utc_now(t_due)),
+            )
+            self.store._conn.commit()
+        dec_c = self.gate.evaluate_followup(self.store.get_followup(unc2, ctx=self.ctx), ctx=self.ctx, now=t_check)
+        self.assertEqual(dec_c.decision, "max_sends_reached")
+        self.assertEqual(dec_c.reason, "lifetime_send_limit_reached")
+        self.assertEqual(self.store.claim_due_followup(unc2, ctx=self.ctx, worker_id="w1", now=t_check)["reason"], "lifetime_send_limit_reached")
+
+        # Fixture E: Two concurrent claims at cumulative 9 (two separate active generations linked via predecessor_followup_id)
+        r1 = self._create_base("f_race_c1", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1)
+        r2 = self._create_base(
+            "f_race_c2", category="reply", created_at=t0, next_eval_at=t_due, max_sends=1,
+            extra_condition={"predecessor_followup_id": r1},
+        )
+        with self.store._lock:
+            self.store._conn.execute("UPDATE followups SET sends_count=9, max_sends=10, dedup_key='dk-race-10-g1' WHERE id=?", (r1,))
+            self.store._conn.execute("UPDATE followups SET sends_count=0, max_sends=1, dedup_key='dk-race-10-g2' WHERE id=?", (r2,))
+            self.store._conn.execute("UPDATE followups SET lease_owner='wA', lease_until_utc=?, lease_generation=2 WHERE id=?", (utc_now(t_check + timedelta(minutes=5)), r1))
+            self.store._conn.execute("UPDATE followups SET lease_owner='wB', lease_until_utc=?, lease_generation=2 WHERE id=?", (utc_now(t_check + timedelta(minutes=5)), r2))
+            self.store._conn.commit()
+
+        def _claim_one(args):
+            fid, worker, idem, bfid = args
+            return self.store.claim_delivery_attempt(
+                fid, ctx=self.ctx, worker_id=worker, idempotency_key=idem,
+                target_channel="telegram", target_recipient="555000111",
+                bound_fact_id=bfid, bound_revision=1, lease_generation=2, now=t_check,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_claim_one, [
+                (r1, "wA", "idem-r1-10", "f_race_c1"),
+                (r2, "wB", "idem-r2-10", "f_race_c2"),
+            ]))
+        statuses = sorted(r["status"] for r in results)
+        self.assertEqual(statuses, ["claimed", "rejected"], f"expected exactly 1 claimed + 1 rejected, got {results}")
+        rejected = [r for r in results if r["status"] == "rejected"][0]
+        self.assertEqual(rejected["reason"], "lifetime_send_limit_reached")
+
+        # claim_next_due must skip every legacy/ceiling-reached row; only upg_id (1/1 < 10) is unblocked by the lifetime ceiling
+        scan1 = self.store.claim_next_due(ctx=self.ctx, worker_id="w_scan", delivery_channel="telegram", now=t_check)
+        self.assertEqual(scan1["status"], "claimed")
+        self.assertEqual(scan1["id"], upg_id)
+        self.assertEqual(self.store.claim_next_due(ctx=self.ctx, worker_id="w_scan", delivery_channel="telegram", now=t_check)["status"], "none_due")
+
 
 if __name__ == "__main__":
     unittest.main()
