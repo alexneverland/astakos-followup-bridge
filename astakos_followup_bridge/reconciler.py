@@ -384,7 +384,7 @@ class Reconciler:
                 reason="lease_expired_with_claimed_attempt",
                 curator_log_id=curator_log_id,
             )
-        if rej_reason in {"cas_conflict", "target_fact_stale"}:
+        if rej_reason in {"cas_conflict", "target_fact_stale", "bound_fact_changed_before_expiry"}:
             raise _TransientReconcileConflict(rej_reason)
         if rej_reason.startswith("terminal_status_immutable:") or rej_reason == "followup_uncertain_immutable":
             return "noop", None
@@ -405,6 +405,7 @@ class Reconciler:
         next_eval_at_utc: Optional[str] = None,
         deadline_utc: Optional[str] = None,
         record_event_if_same_status: bool = False,
+        verify_bound_fact_unchanged: bool = False,
     ) -> Tuple[str, Optional[ReconcileAction]]:
         res = self.store.transition_status(
             fu["id"],
@@ -418,6 +419,8 @@ class Reconciler:
             next_eval_at_utc=next_eval_at_utc,
             deadline_utc=deadline_utc,
             record_event_if_same_status=record_event_if_same_status,
+            verify_bound_fact_unchanged=verify_bound_fact_unchanged,
+            astakos_client=self.astakos_client if verify_bound_fact_unchanged else None,
             now=now,
             **_cas_kwargs(fu),
         )
@@ -1113,6 +1116,7 @@ class Reconciler:
                 ctx=ctx,
                 curator_log_id=curator_log_id,
                 detail={"old_fact_id": bound_fact_id, "valid_until": str(snap.get("valid_until"))},
+                verify_bound_fact_unchanged=True,
                 now=now_dt,
             )
 
@@ -1126,6 +1130,7 @@ class Reconciler:
                 ctx=ctx,
                 curator_log_id=curator_log_id,
                 detail={"old_fact_id": bound_fact_id, "deadline_utc": str(fu["deadline_utc"])},
+                verify_bound_fact_unchanged=True,
                 now=now_dt,
             )
 
@@ -1143,6 +1148,7 @@ class Reconciler:
                     "old_fact_id": bound_fact_id,
                     "event_policy_expiry": str(cond.get("event_policy_expiry") or ""),
                 },
+                verify_bound_fact_unchanged=True,
                 now=now_dt,
             )
 
@@ -1256,12 +1262,19 @@ class Reconciler:
 
         # Configurable automatic inactivity cleanup: never infer completion from time,
         # and never expire uncertain_sent, blocked, needs_rebind_review, proposed, restore holds,
-        # active leases, or follow-ups whose scheduled evaluation is still in the future.
+        # active leases, or follow-ups whose scheduled evaluation, hard deadline, or event policy
+        # boundary is still in the future.
         if self.cleanup_policy.enabled and old_status in {"active", "needs_recheck"}:
             tier, threshold_days = self.cleanup_policy.threshold_for(cond)
             if threshold_days > 0:
                 next_eval_dt = _parse_utc_dt(fu.get("next_eval_at_utc"))
-                if next_eval_dt is None or next_eval_dt <= now_dt:
+                deadline_dt = _parse_utc_dt(fu.get("deadline_utc"))
+                policy_exp_dt = _parse_utc_dt(cond.get("event_policy_expiry"))
+                if (
+                    (next_eval_dt is None or next_eval_dt <= now_dt)
+                    and (deadline_dt is None or deadline_dt <= now_dt)
+                    and (policy_exp_dt is None or policy_exp_dt <= now_dt)
+                ):
                     activity_pts = [
                         dt
                         for dt in (
@@ -1269,6 +1282,7 @@ class Reconciler:
                             _parse_utc_dt(fu.get("updated_at_utc")),
                             _parse_utc_dt(fu.get("created_at_utc")),
                             next_eval_dt,
+                            deadline_dt,
                         )
                         if dt is not None
                     ]
@@ -1288,6 +1302,7 @@ class Reconciler:
                                     "cleanup_tier": tier,
                                     "inactivity_days": threshold_days,
                                 },
+                                verify_bound_fact_unchanged=True,
                                 now=now_dt,
                             )
         return "noop", None

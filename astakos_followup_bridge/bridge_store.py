@@ -38,6 +38,7 @@ from .secrets import (
 from .structured_rules import validate_condition_rules
 
 SCHEMA_VERSION = 6
+LIFETIME_MAX_SENDS = 10
 
 OPEN_STATUSES = frozenset(
     {"proposed", "active", "blocked", "needs_recheck", "needs_rebind_review", "uncertain_sent"}
@@ -778,6 +779,63 @@ class BridgeStore:
         return int(cur.lastrowid)
 
     @staticmethod
+    def _cumulative_lifetime_sends_tx(
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        owner_user_id: str,
+        delivery_channel: str,
+        dedup_key: str,
+        predecessor_followup_id: Optional[str] = None,
+    ) -> int:
+        """Sum sends_count across all generations matching dedup_key and predecessor_followup_id links."""
+        seen: Dict[str, int] = {}
+        queue: List[str] = []
+        if dedup_key:
+            rows = conn.execute(
+                """SELECT id, sends_count, condition_json FROM followups
+                   WHERE profile_id = ? AND owner_user_id = ? AND delivery_channel = ? AND dedup_key = ?""",
+                (profile_id, owner_user_id, delivery_channel, dedup_key),
+            ).fetchall()
+            for r in rows:
+                rid = str(r["id"])
+                if rid not in seen:
+                    seen[rid] = int(r["sends_count"] or 0)
+                    try:
+                        c_obj = json.loads(r["condition_json"] or "{}")
+                    except Exception:
+                        c_obj = {}
+                    pred = str(c_obj.get("predecessor_followup_id") or "").strip() if isinstance(c_obj, dict) else ""
+                    if pred and pred not in seen:
+                        queue.append(pred)
+        if predecessor_followup_id and predecessor_followup_id.strip():
+            pred0 = predecessor_followup_id.strip()
+            if pred0 not in seen:
+                queue.append(pred0)
+        steps = 0
+        while queue and steps < 64:
+            cur_id = queue.pop(0)
+            if cur_id in seen:
+                continue
+            steps += 1
+            r = conn.execute(
+                """SELECT id, sends_count, condition_json FROM followups
+                   WHERE id = ? AND profile_id = ? AND owner_user_id = ? AND delivery_channel = ?""",
+                (cur_id, profile_id, owner_user_id, delivery_channel),
+            ).fetchone()
+            if r is None:
+                continue
+            seen[str(r["id"])] = int(r["sends_count"] or 0)
+            try:
+                c_obj = json.loads(r["condition_json"] or "{}")
+            except Exception:
+                c_obj = {}
+            pred = str(c_obj.get("predecessor_followup_id") or "").strip() if isinstance(c_obj, dict) else ""
+            if pred and pred not in seen:
+                queue.append(pred)
+        return sum(seen.values())
+
+    @staticmethod
     def _verify_fact_optimistic_match(
         fact: Mapping[str, Any],
         *,
@@ -1074,6 +1132,18 @@ class BridgeStore:
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             eff_status = initial_status or "active"
+            pred_id_raw = str(cond_obj.get("predecessor_followup_id") or "").strip() or None
+            if actor == "m5_policy" or pred_id_raw:
+                prior_sends = self._cumulative_lifetime_sends_tx(
+                    conn,
+                    profile_id=ctx.profile_id,
+                    owner_user_id=ctx.owner_user_id,
+                    delivery_channel=deliv_ch,
+                    dedup_key=eff_dedup,
+                    predecessor_followup_id=pred_id_raw,
+                )
+                if prior_sends + max_sends > LIFETIME_MAX_SENDS:
+                    return {"status": "rejected", "reason": "lifetime_send_limit_reached"}
             if dependency_followup_id:
                 dep_row = conn.execute(
                     "SELECT * FROM followups WHERE id = ?",
@@ -1592,6 +1662,8 @@ class BridgeStore:
         scheduled_review: Optional[bool] = None,
         condition: Optional[Dict[str, Any]] = None,
         now: Optional[datetime] = None,
+        verify_bound_fact_unchanged: bool = False,
+        astakos_client: Optional[AstakosReadOnlyClient] = None,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         if _candidate_transaction is not None and (
@@ -1654,6 +1726,26 @@ class BridgeStore:
             old_status = cur["status"]
             if old_status in TERMINAL_STATUSES:
                 return {"status": "rejected", "reason": f"terminal_status_immutable:{old_status}"}
+            if verify_bound_fact_unchanged:
+                verifier = self._resolve_astakos_client(astakos_client)
+                if verifier is None:
+                    return {"status": "rejected", "reason": "astakos_verifier_required"}
+                live_snap = verifier.get_fact_lineage_snapshot(
+                    str(cur["bound_fact_id"]),
+                    ctx,
+                    delivery_channel=str(cur["delivery_channel"]),
+                )
+                if (
+                    live_snap is None
+                    or str(live_snap.get("status") or "") != "active"
+                    or int(live_snap.get("revision") or 0) != int(cur["bound_revision"])
+                    or str(live_snap.get("content_sha256") or "") != str(cur["bound_content_sha256"])
+                    or (
+                        bool(cur.get("bound_structured_sha256"))
+                        and str(live_snap.get("structured_sha256") or "") != str(cur["bound_structured_sha256"])
+                    )
+                ):
+                    return {"status": "rejected", "reason": "bound_fact_changed_before_expiry"}
             if (
                 old_status == "uncertain_sent"
                 and new_status != "uncertain_sent"
@@ -1976,11 +2068,24 @@ class BridgeStore:
                 if (requested_at is None or norm_next_eval is None
                         or datetime.fromisoformat(norm_next_eval) != max(tick_at, requested_at)):
                     return {"status": "rejected", "reason": "invalid_send_budget_extension"}
+            if extend_send_budget:
+                raw_fu_cond_cap = json.loads(fu.get("condition_json") or "{}")
+                fu_cond_cap = raw_fu_cond_cap if isinstance(raw_fu_cond_cap, dict) else {}
+                lifetime_sends = self._cumulative_lifetime_sends_tx(
+                    conn,
+                    profile_id=str(fu["profile_id"]),
+                    owner_user_id=str(fu["owner_user_id"]),
+                    delivery_channel=str(fu["delivery_channel"]),
+                    dedup_key=str(fu["dedup_key"]),
+                    predecessor_followup_id=str(fu_cond_cap.get("predecessor_followup_id") or "").strip() or None,
+                )
+                if lifetime_sends >= LIFETIME_MAX_SENDS:
+                    return {"status": "rejected", "reason": "invalid_send_budget_extension"}
             if extend_send_budget and (
                 old_status != "active" or eff_status != "active"
                 or target.get("verification_state") != "user_confirmed"
                 or int(fu["sends_count"]) != int(fu["max_sends"])
-                or int(fu["max_sends"]) >= 10
+                or int(fu["max_sends"]) >= LIFETIME_MAX_SENDS
                 or not fu["last_sent_revision"] or auth_rev <= int(fu["last_sent_revision"])
                 or auth_id == fu["last_sent_fact_id"]
                 or norm_next_eval is None

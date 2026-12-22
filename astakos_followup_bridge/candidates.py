@@ -6,11 +6,21 @@ import json
 from uuid import uuid4
 
 from .authz_bridge import CandidateReadScope, can_access_followup, is_interval_current
-from .bridge_store import OPEN_STATUSES, successful_attempt_started_at, utc_now
+from .bridge_store import LIFETIME_MAX_SENDS, OPEN_STATUSES, successful_attempt_started_at, utc_now
 from .candidate_rules import (
     CATEGORIES, CLASSIFIER_VERSION, DEFAULT_EVENT_RECHECK_CUTOFF, EVENT_CUTOFF, SAFE_ID,
-    canonical, classify, fingerprint, confirmed_recheck_anchor, candidate_groups,
+    canonical, classify, fingerprint, confirmed_recheck_anchor, candidate_groups, _instant,
 )
+
+_AUTO_EXPIRED_CLOSE_REASONS = frozenset({
+    "event_policy_boundary_passed",
+    "stale_temporary_inactive",
+    "stale_commitment_inactive",
+    "followup_deadline_passed",
+    "bound_fact_valid_until_passed",
+    "time_passed",
+    "outside_fact_validity",
+})
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
 CHANGE_ACTIONS = {"ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET", "ARCHIVE", "ARCHIVE_EXPIRED_SLOT"}
@@ -358,10 +368,11 @@ class CandidateProcessor:
                     """SELECT 1 FROM candidate_cases c
                        JOIN followups f ON f.id = c.followup_id
                        WHERE c.scope = ? AND c.decision IN ('accepted', 'enrolled')
-                         AND f.status IN ('expired', 'cancelled') LIMIT 1""",
+                         AND f.status IN ('completed', 'expired', 'cancelled') LIMIT 1""",
                     (self.scope_id,),
                 ).fetchone()
                 if terminal_drift is not None:
+                    state["sweep"] = ""
                     self._sweep(conn, scope, state, now)
             self.config.links()
             if self.policy_loader and _signature(self.policy_loader()) != state["signature"]:
@@ -627,6 +638,18 @@ class CandidateProcessor:
             return False
         if not decision.episode:
             return False
+        raw_cond = json.loads(bound["condition_json"] or "{}")
+        pred_id = str(raw_cond.get("predecessor_followup_id") or "").strip() if isinstance(raw_cond, dict) else None
+        lifetime_sends = self.store._cumulative_lifetime_sends_tx(
+            conn,
+            profile_id=scope.ctx.profile_id,
+            owner_user_id=scope.ctx.owner_user_id,
+            delivery_channel=scope.ctx.verified_channel,
+            dedup_key=str(bound["dedup_key"]),
+            predecessor_followup_id=pred_id or None,
+        )
+        if lifetime_sends >= LIFETIME_MAX_SENDS:
+            return False
         expected_recipient = f"{scope.ctx.verified_channel}:{self.config.recipient}"
         if not scope.verified_recipient or scope.verified_recipient != expected_recipient:
             return False
@@ -640,11 +663,95 @@ class CandidateProcessor:
             attempt_started_at=attempt_started_at,
         ) is not None
 
+    def _extract_schedule_anchors(self, fact):
+        groups = candidate_groups((fact or {}).get("structured") or {})
+        if len(groups) != 1:
+            return None
+        cat, data, _ = groups[0]
+        anchors = {}
+        for key in ("start_at", "due_at", "deadline"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                anchors[key] = val.strip()
+        ev = data.get("event")
+        if isinstance(ev, dict) and isinstance(ev.get("start_at"), str) and ev["start_at"].strip():
+            anchors["event.start_at"] = ev["start_at"].strip()
+        return (cat, str(data.get("episode_key") or "").strip(), anchors)
+
+    def _has_changed_future_schedule(self, scope, bound, fact, decision, now):
+        """Return True iff fact changes an episode's primary schedule anchor to a newer eligible future date/time."""
+        if decision.status != "eligible" or not decision.next_at:
+            return False
+        old_fact = self._fact(scope, str(bound["bound_fact_id"]), allow_unscoped_lineage=True)
+        old_sig = self._extract_schedule_anchors(old_fact)
+        new_sig = self._extract_schedule_anchors(fact)
+        if old_sig is None or new_sig is None:
+            return False
+        if old_sig[0] != new_sig[0] or (old_sig[1] and new_sig[1] and old_sig[1] != new_sig[1]):
+            return False
+        old_anchors, new_anchors = old_sig[2], new_sig[2]
+        if not new_anchors or new_anchors == old_anchors:
+            return False
+        next_dt = _instant(decision.next_at)
+        if next_dt is None or next_dt < now:
+            return False
+        old_exp = _instant(json.loads(bound["condition_json"] or "{}").get("event_policy_expiry"))
+        new_exp = _instant(decision.event_policy_expiry)
+        if new_exp is not None and (old_exp is None or new_exp > old_exp):
+            return True
+        for key in ("start_at", "event.start_at", "due_at", "deadline"):
+            if key in new_anchors and new_anchors[key] != old_anchors.get(key):
+                return True
+        return False
+
+    def _verify_reschedule_lineage(self, scope, fact, bound, now, *, attempt_started_at):
+        """Verify reciprocal single-parent lineage from a post-expiry reschedule back to last_sent_fact_id."""
+        sent_id = bound["last_sent_fact_id"]
+        started_at = _instant(attempt_started_at)
+        if not sent_id or started_at is None:
+            return False
+        new_sig = self._extract_schedule_anchors(fact)
+        if new_sig is None:
+            return False
+        origin = child = fact
+        same_segment = True
+        seen = {fact["id"]}
+        for _ in range(50):
+            if len(child["parents"]) != 1:
+                return False
+            parent_id = child["parents"][0]
+            if not isinstance(parent_id, str) or not SAFE_ID.fullmatch(parent_id) or parent_id in seen:
+                return False
+            seen.add(parent_id)
+            parent = self._fact(scope, parent_id, allow_unscoped_lineage=True)
+            if (parent is None or parent["status"] != "superseded"
+                    or parent["children"] != [child["id"]]
+                    or int(parent["revision"]) >= int(child["revision"])
+                    or parent["verification_state"] != "user_confirmed"
+                    or parent.get("source_veto")):
+                return False
+            if parent_id == sent_id:
+                parent_sig = self._extract_schedule_anchors(parent)
+                if parent_sig is None or parent_sig[0] != new_sig[0]:
+                    return False
+                if parent_sig[1] and new_sig[1] and parent_sig[1] != new_sig[1]:
+                    return False
+                if parent_sig[2] == new_sig[2]:
+                    return False
+                recorded_at = _instant(origin.get("created_at"))
+                return recorded_at is not None and started_at <= recorded_at <= now
+            if same_segment and self._extract_schedule_anchors(parent) == new_sig:
+                origin = parent
+            else:
+                same_segment = False
+            child = parent
+        return False
+
     def _can_recreate_after_expired(self, conn, scope, state, case, bound, fact, decision, now):
-        """Allow a fresh bounded follow-up after an expired item ONLY on an explicit owner recheck.
+        """Allow a fresh bounded follow-up after an expired item on an explicit recheck or future reschedule.
 
         Never reopens owner-cancelled or completed items, never drops lifetime delivery history,
-        and enforces the lifetime send ceiling (<= 10) across the episode's dedup_key.
+        and enforces the cumulative lifetime send ceiling (<= 10) across all generations.
         """
         if (case is None or bound is None or bound["status"] != "expired"
                 or state["level"] < LEVELS["create"]):
@@ -658,9 +765,17 @@ class CandidateProcessor:
             return False, "followup_terminal", 0
         if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
             return False, "restore_hold", 0
+        is_explicit_recheck = bool(
+            decision.binding
+            and decision.binding.get("field_path") in {"followup_v1.check_at", "followup_v1.recheck_at"}
+        )
+        is_future_reschedule = bool(
+            not is_explicit_recheck
+            and str(bound["close_reason"] or "") in _AUTO_EXPIRED_CLOSE_REASONS
+            and self._has_changed_future_schedule(scope, bound, fact, decision, now)
+        )
         if (decision.status != "eligible"
-                or not decision.binding
-                or decision.binding.get("field_path") not in {"followup_v1.check_at", "followup_v1.recheck_at"}
+                or not (is_explicit_recheck or is_future_reschedule)
                 or not decision.episode
                 or fact.get("verification_state") != "user_confirmed"
                 or fact["id"] == bound["bound_fact_id"]
@@ -680,22 +795,27 @@ class CandidateProcessor:
             attempt_started_at = successful_attempt_started_at(conn, bound, expected_recipient)
             if attempt_started_at is None:
                 return False, "followup_terminal", 0
-            if confirmed_recheck_anchor(
-                fact, bound, now, lambda fid: self._fact(scope, fid),
-                attempt_started_at=attempt_started_at,
-            ) is None:
+            if is_explicit_recheck:
+                if confirmed_recheck_anchor(
+                    fact, bound, now, lambda fid: self._fact(scope, fid),
+                    attempt_started_at=attempt_started_at,
+                ) is None:
+                    return False, "followup_terminal", 0
+            elif not self._verify_reschedule_lineage(scope, fact, bound, now, attempt_started_at=attempt_started_at):
                 return False, "followup_terminal", 0
         dedup_key = fingerprint(["m5", self.scope_id, decision.episode or fact["id"]])
-        row = conn.execute(
-            """SELECT COALESCE(SUM(sends_count), 0) AS total_sends
-               FROM followups
-               WHERE profile_id = ? AND owner_user_id = ? AND delivery_channel = ? AND dedup_key = ?""",
-            (scope.ctx.profile_id, scope.ctx.owner_user_id, scope.ctx.verified_channel, dedup_key),
-        ).fetchone()
-        lifetime_sends = int(row["total_sends"] or 0) if row is not None else 0
-        if lifetime_sends >= 10:
+        lifetime_sends = self.store._cumulative_lifetime_sends_tx(
+            conn,
+            profile_id=scope.ctx.profile_id,
+            owner_user_id=scope.ctx.owner_user_id,
+            delivery_channel=scope.ctx.verified_channel,
+            dedup_key=dedup_key,
+            predecessor_followup_id=str(bound["id"]),
+        )
+        if lifetime_sends >= LIFETIME_MAX_SENDS:
             return False, "lifetime_send_limit_reached", lifetime_sends
-        return True, "explicit_recheck_after_expired", lifetime_sends
+        reason_tag = "explicit_recheck_after_expired" if is_explicit_recheck else "rescheduled_after_expired"
+        return True, reason_tag, lifetime_sends
 
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(
@@ -963,6 +1083,7 @@ class CandidateProcessor:
                     conn, scope, state, fact, decision, now,
                     predecessor_followup_id=bound["id"],
                     prior_lifetime_sends=lifetime_sends,
+                    success_reason=recreate_reason,
                 )
             elif bound["status"] == "expired" and recreate_reason == "followup_terminal":
                 status, reason = "stale", "followup_expired"
@@ -1068,7 +1189,7 @@ class CandidateProcessor:
 
     def _create(
         self, conn, scope, state, fact, decision, now,
-        *, predecessor_followup_id=None, prior_lifetime_sends=0,
+        *, predecessor_followup_id=None, prior_lifetime_sends=0, success_reason=None,
     ):
         enrolled = state["level"] == LEVELS["enroll"]
         condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
@@ -1093,10 +1214,12 @@ class CandidateProcessor:
             _candidate_transaction=conn, now=now,
         )
         if result["status"] == "created":
-            eff_reason = "explicit_recheck_after_expired" if predecessor_followup_id else decision.reason
+            eff_reason = success_reason or ("explicit_recheck_after_expired" if predecessor_followup_id else decision.reason)
             return ("enrolled" if enrolled else "accepted"), eff_reason, result["id"]
         if result.get("reason") == "duplicate_open_followup":
             return "accepted", "existing_followup", result.get("existing_id")
+        if result.get("reason") == "lifetime_send_limit_reached":
+            return "suppressed", "lifetime_send_limit_reached", None
         return "stale", "binding_rejected", None
 
     def _repair_terminal_binding(self, conn, scope, state, case, bound, now):
@@ -1195,6 +1318,8 @@ class CandidateProcessor:
                 continue
             if bound and bound["status"] == "cancelled":
                 self._save_state(conn, case, "suppressed", "owner_cancelled", now)
+            elif bound and bound["status"] == "completed":
+                self._save_state(conn, case, "suppressed", bound["close_reason"] or "followup_completed", now)
             elif bound and bound["status"] == "expired" and case["decision"] in {"accepted", "enrolled"}:
                 self._save_state(conn, case, "stale", bound["close_reason"] or "followup_expired", now)
             elif bound and fact["status"] == "superseded":
