@@ -4,6 +4,13 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+- **Follow-up lifecycle reliability (`reconciler.py`, `companion.py`, `candidates.py`)** — Schema v6 unchanged, no new dependencies or LLM calls:
+  - Persist `expired` (`EVENT_POLICY_EXPIRED`, `event_policy_boundary_passed`) in `Reconciler._reconcile_followup_once()` when `event_policy_expiry` passes — idempotently and even with zero new Memory mutations or exhausted send budgets (`sends_count == max_sends`, `deadline_utc = null`).
+  - Add configurable `LifecycleCleanupPolicy` (`lifecycle_cleanup_enabled=True`, `temporary_inactivity_days=7`, `commitment_inactivity_days=30`, validated `0..365`, wired through `Companion.load`/`Companion.open`). Transitions stale unresolved `active`/`needs_recheck` items past `next_eval_at` to `expired` (`STALE_INACTIVITY_EXPIRED`) without inferring completion from elapsed time, while preserving `uncertain_sent`, `blocked`, `needs_rebind_review`, `proposed`, restore holds, active delivery leases, underlying Memory facts, and delivery receipts.
+  - Allow verified explicit owner rechecks (`followup_v1.check_at`/`recheck_at`) after `expired` to create a fresh `max_sends=1` follow-up while preserving the expired predecessor, its events/receipts, exact-recipient receipt verification, and the lifetime send ceiling (`<= 10`). Owner-cancelled and completed items are never reopened.
+  - Add an O(1) `terminal_drift` check in `CandidateProcessor.tick()` so Bridge-side expiry/cancel transitions sweep into `candidate_cases` (`stale`/`suppressed`) even without new Memory mutations.
+
+
 ## [0.1.0-rc.1] - 2026-12-18
 
 - First release candidate, paired with Astakos Memory v0.2.0-rc.1.

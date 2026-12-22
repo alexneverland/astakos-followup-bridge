@@ -353,6 +353,16 @@ class CandidateProcessor:
                 state["sweep_pending"] = True
             if head[1] != orig_seq or state.get("sweep_pending"):
                 self._sweep(conn, scope, state, now)
+            else:
+                terminal_drift = conn.execute(
+                    """SELECT 1 FROM candidate_cases c
+                       JOIN followups f ON f.id = c.followup_id
+                       WHERE c.scope = ? AND c.decision IN ('accepted', 'enrolled')
+                         AND f.status IN ('expired', 'cancelled') LIMIT 1""",
+                    (self.scope_id,),
+                ).fetchone()
+                if terminal_drift is not None:
+                    self._sweep(conn, scope, state, now)
             self.config.links()
             if self.policy_loader and _signature(self.policy_loader()) != state["signature"]:
                 raise PermissionError("candidate_policy_changed")
@@ -630,6 +640,63 @@ class CandidateProcessor:
             attempt_started_at=attempt_started_at,
         ) is not None
 
+    def _can_recreate_after_expired(self, conn, scope, state, case, bound, fact, decision, now):
+        """Allow a fresh bounded follow-up after an expired item ONLY on an explicit owner recheck.
+
+        Never reopens owner-cancelled or completed items, never drops lifetime delivery history,
+        and enforces the lifetime send ceiling (<= 10) across the episode's dedup_key.
+        """
+        if (case is None or bound is None or bound["status"] != "expired"
+                or state["level"] < LEVELS["create"]):
+            return False, "followup_terminal", 0
+        fu_ctx = replace(
+            scope.ctx,
+            review_dependency_ids=frozenset({bound["id"]}),
+            scheduled_fact_ids=frozenset({fact["id"]}),
+        )
+        if not can_access_followup(fu_ctx, dict(bound))[0]:
+            return False, "followup_terminal", 0
+        if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
+            return False, "restore_hold", 0
+        if (decision.status != "eligible"
+                or not decision.binding
+                or decision.binding.get("field_path") not in {"followup_v1.check_at", "followup_v1.recheck_at"}
+                or not decision.episode
+                or fact.get("verification_state") != "user_confirmed"
+                or fact["id"] == bound["bound_fact_id"]
+                or int(fact["revision"]) <= int(bound["bound_revision"])
+                or int(fact["revision"]) <= int(bound["last_sent_revision"] or 0)):
+            return False, "followup_terminal", 0
+        open_attempt = conn.execute(
+            "SELECT 1 FROM delivery_attempts WHERE followup_id = ? AND status IN ('claimed', 'uncertain') LIMIT 1",
+            (bound["id"],),
+        ).fetchone()
+        if open_attempt is not None:
+            return False, "manual_review_required", 0
+        expected_recipient = f"{scope.ctx.verified_channel}:{self.config.recipient}"
+        if int(bound["sends_count"] or 0) > 0 or bound["last_sent_msg_id"]:
+            if not scope.verified_recipient or scope.verified_recipient != expected_recipient:
+                return False, "followup_terminal", 0
+            attempt_started_at = successful_attempt_started_at(conn, bound, expected_recipient)
+            if attempt_started_at is None:
+                return False, "followup_terminal", 0
+            if confirmed_recheck_anchor(
+                fact, bound, now, lambda fid: self._fact(scope, fid),
+                attempt_started_at=attempt_started_at,
+            ) is None:
+                return False, "followup_terminal", 0
+        dedup_key = fingerprint(["m5", self.scope_id, decision.episode or fact["id"]])
+        row = conn.execute(
+            """SELECT COALESCE(SUM(sends_count), 0) AS total_sends
+               FROM followups
+               WHERE profile_id = ? AND owner_user_id = ? AND delivery_channel = ? AND dedup_key = ?""",
+            (scope.ctx.profile_id, scope.ctx.owner_user_id, scope.ctx.verified_channel, dedup_key),
+        ).fetchone()
+        lifetime_sends = int(row["total_sends"] or 0) if row is not None else 0
+        if lifetime_sends >= 10:
+            return False, "lifetime_send_limit_reached", lifetime_sends
+        return True, "explicit_recheck_after_expired", lifetime_sends
+
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
         fu_ctx = replace(
             scope.ctx,
@@ -887,7 +954,22 @@ class CandidateProcessor:
         if bound is not None and bound["status"] == "cancelled":
             status, reason = "suppressed", "owner_cancelled"
         elif bound is not None and bound["status"] not in OPEN_STATUSES:
-            status, reason = "suppressed", "followup_terminal"
+            recreate_ok, recreate_reason, lifetime_sends = (
+                self._can_recreate_after_expired(conn, scope, state, case, bound, fact, decision, now)
+                if managed else (False, "followup_terminal", 0)
+            )
+            if recreate_ok:
+                status, reason, followup_id = self._create(
+                    conn, scope, state, fact, decision, now,
+                    predecessor_followup_id=bound["id"],
+                    prior_lifetime_sends=lifetime_sends,
+                )
+            elif bound["status"] == "expired" and recreate_reason == "followup_terminal":
+                status, reason = "stale", "followup_expired"
+            elif bound["status"] == "expired" and recreate_reason == "restore_hold":
+                status, reason = "stale", "restore_hold"
+            else:
+                status, reason = "suppressed", recreate_reason
         elif decision.status == "resolved":
             fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]})) if bound is not None else None
             if (
@@ -984,7 +1066,10 @@ class CandidateProcessor:
             title = "Προετοιμασία ραντεβού" if self.config.language == "el" else "Appointment preparation"
         return title
 
-    def _create(self, conn, scope, state, fact, decision, now):
+    def _create(
+        self, conn, scope, state, fact, decision, now,
+        *, predecessor_followup_id=None, prior_lifetime_sends=0,
+    ):
         enrolled = state["level"] == LEVELS["enroll"]
         condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
         if enrolled:
@@ -993,6 +1078,9 @@ class CandidateProcessor:
             condition["binding"] = decision.binding
         if decision.event_policy_expiry:
             condition["event_policy_expiry"] = decision.event_policy_expiry
+        if predecessor_followup_id:
+            condition["predecessor_followup_id"] = predecessor_followup_id
+            condition["prior_lifetime_sends"] = int(prior_lifetime_sends)
         title = self._candidate_title(fact, decision)
         ctx = replace(scope.ctx, scheduled_fact_ids=frozenset({fact["id"]}))
         result = self.store.create_followup(
@@ -1005,7 +1093,8 @@ class CandidateProcessor:
             _candidate_transaction=conn, now=now,
         )
         if result["status"] == "created":
-            return ("enrolled" if enrolled else "accepted"), decision.reason, result["id"]
+            eff_reason = "explicit_recheck_after_expired" if predecessor_followup_id else decision.reason
+            return ("enrolled" if enrolled else "accepted"), eff_reason, result["id"]
         if result.get("reason") == "duplicate_open_followup":
             return "accepted", "existing_followup", result.get("existing_id")
         return "stale", "binding_rejected", None
@@ -1106,6 +1195,8 @@ class CandidateProcessor:
                 continue
             if bound and bound["status"] == "cancelled":
                 self._save_state(conn, case, "suppressed", "owner_cancelled", now)
+            elif bound and bound["status"] == "expired" and case["decision"] in {"accepted", "enrolled"}:
+                self._save_state(conn, case, "stale", bound["close_reason"] or "followup_expired", now)
             elif bound and fact["status"] == "superseded":
                 if not scope.include_unscoped:
                     self._reconcile_superseded_bound_unscoped(conn, scope, state, case, fact, bound, now)

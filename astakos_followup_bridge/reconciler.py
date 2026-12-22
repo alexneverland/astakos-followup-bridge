@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import sqlite3
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from .authz_bridge import (
     AstakosReadOnlyClient,
@@ -26,6 +26,7 @@ from .bridge_store import (
     validate_timezone,
 )
 from .candidate_rules import is_owner_scheduled_recheck
+from .gate import event_policy_expired
 from .structured_rules import (
     evaluate_binding_rule,
     evaluate_dependency_rule,
@@ -40,6 +41,42 @@ class _TransientReconcileConflict(RuntimeError):
 NON_AUTO_ACTIVATE_STATUSES = frozenset(
     {"proposed", "blocked", "needs_recheck", "needs_rebind_review"}
 )
+
+TEMPORARY_CLEANUP_CATEGORIES = frozenset(
+    {"reply", "confirmation", "delivery", "repair", "recheck", "task", "dependency"}
+)
+COMMITMENT_CLEANUP_CATEGORIES = frozenset(
+    {"job_application", "commitment", "administrative", "deadline", "appointment"}
+)
+
+
+@dataclass(frozen=True)
+class LifecycleCleanupPolicy:
+    """Configurable inactivity expiry thresholds for unresolved open follow-ups.
+
+    Never infers completion from elapsed time; stale items transition to ``expired``
+    while preserving underlying Memory facts, history, and delivery receipts.
+    """
+
+    enabled: bool = True
+    temporary_inactivity_days: int = 7
+    commitment_inactivity_days: int = 30
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("lifecycle_cleanup.enabled must be a bool")
+        for field_name, val in (
+            ("temporary_inactivity_days", self.temporary_inactivity_days),
+            ("commitment_inactivity_days", self.commitment_inactivity_days),
+        ):
+            if type(val) is not int or not (0 <= val <= 365):
+                raise ValueError(f"lifecycle_cleanup.{field_name} must be an int in 0..365")
+
+    def threshold_for(self, condition: Mapping[str, Any]) -> Tuple[str, int]:
+        cat = str(condition.get("category") or "").strip().lower()
+        if cat in TEMPORARY_CLEANUP_CATEGORIES:
+            return "temporary", self.temporary_inactivity_days
+        return "commitment", self.commitment_inactivity_days
 
 
 @dataclass(frozen=True)
@@ -120,10 +157,12 @@ class Reconciler:
         astakos_client: AstakosReadOnlyClient,
         *,
         max_lineage_depth: int = 16,
+        cleanup_policy: Optional[LifecycleCleanupPolicy] = None,
     ) -> None:
         self.store = store
         self.astakos_client = astakos_client
         self.max_lineage_depth = max(1, int(max_lineage_depth))
+        self.cleanup_policy = cleanup_policy if cleanup_policy is not None else LifecycleCleanupPolicy()
 
     @staticmethod
     def _cursor_key(ctx: BridgeAccessContext) -> str:
@@ -1090,6 +1129,23 @@ class Reconciler:
                 now=now_dt,
             )
 
+        cond = fu.get("condition") if isinstance(fu.get("condition"), dict) else {}
+        if event_policy_expired(cond, now_dt):
+            return self._transition_with_cas(
+                fu=fu,
+                new_status="expired",
+                action_name="expired_event_policy",
+                event_type="EVENT_POLICY_EXPIRED",
+                reason="event_policy_boundary_passed",
+                ctx=ctx,
+                curator_log_id=curator_log_id,
+                detail={
+                    "old_fact_id": bound_fact_id,
+                    "event_policy_expiry": str(cond.get("event_policy_expiry") or ""),
+                },
+                now=now_dt,
+            )
+
         if primary_future_valid:
             if old_status == "active":
                 return self._transition_with_cas(
@@ -1197,6 +1253,43 @@ class Reconciler:
                 now_dt=now_dt,
                 extra_detail={"reason": "same_id_content_or_metadata_drift"},
             )
+
+        # Configurable automatic inactivity cleanup: never infer completion from time,
+        # and never expire uncertain_sent, blocked, needs_rebind_review, proposed, restore holds,
+        # active leases, or follow-ups whose scheduled evaluation is still in the future.
+        if self.cleanup_policy.enabled and old_status in {"active", "needs_recheck"}:
+            tier, threshold_days = self.cleanup_policy.threshold_for(cond)
+            if threshold_days > 0:
+                next_eval_dt = _parse_utc_dt(fu.get("next_eval_at_utc"))
+                if next_eval_dt is None or next_eval_dt <= now_dt:
+                    activity_pts = [
+                        dt
+                        for dt in (
+                            _parse_utc_dt(fu.get("last_sent_at_utc")),
+                            _parse_utc_dt(fu.get("updated_at_utc")),
+                            _parse_utc_dt(fu.get("created_at_utc")),
+                            next_eval_dt,
+                        )
+                        if dt is not None
+                    ]
+                    if activity_pts:
+                        last_activity_dt = max(activity_pts)
+                        if (now_dt - last_activity_dt) >= timedelta(days=threshold_days):
+                            return self._transition_with_cas(
+                                fu=fu,
+                                new_status="expired",
+                                action_name=f"expired_stale_{tier}",
+                                event_type="STALE_INACTIVITY_EXPIRED",
+                                reason=f"stale_{tier}_inactive",
+                                ctx=ctx,
+                                curator_log_id=curator_log_id,
+                                detail={
+                                    "old_fact_id": bound_fact_id,
+                                    "cleanup_tier": tier,
+                                    "inactivity_days": threshold_days,
+                                },
+                                now=now_dt,
+                            )
         return "noop", None
 
     def reconcile_followup(
