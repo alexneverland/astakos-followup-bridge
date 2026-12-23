@@ -126,11 +126,19 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
     def matching_row(fact, grant):
         if not fact or not grant:
             return None
-        scope = replace(ctx, scheduled_review_only=True, candidate_grant=grant)
+        # The scheduler remains scoped to its real configured delivery channel.
+        # A Desktop owner may verify only the same receipt and a row also
+        # readable under their own interactive context.
+        scope = (replace(config.cron_context(), candidate_grant=grant)
+                 if ctx.verified_channel == "desktop" else
+                 replace(ctx, scheduled_review_only=True, candidate_grant=grant))
         rows = store.list_followups(ctx=scope, bound_fact_id=fid, channel=config.channel, limit=2)
         if len(rows) != 1:
             return None
         row = rows[0]
+        if ctx.verified_channel == "desktop" and store.get_followup(
+                row["id"], ctx=ctx, channel=config.channel) is None:
+            return None
         if (row["status"] != "active" or row["bound_revision"] != rev
                 or row["bound_content_sha256"] != fact["content_sha256"]
                 or row["bound_structured_sha256"] != fact["structured_sha256"]):
@@ -450,5 +458,6 @@ def register(ctx):
                 "properties": {key: FIELDS[key] for key in required + optional},
             },
         }
-        ctx.register_tool(name, PLUGIN_ID, schema, handler_for(operation), default_platforms=CHANNELS)
+        ctx.register_tool(name, PLUGIN_ID, schema, handler_for(operation),
+                          default_platforms=(*CHANNELS, "local", "desktop"))
     ctx.register_command("bridge", command, description="Manage Astakos follow-ups and live delivery", args_hint="[action]")

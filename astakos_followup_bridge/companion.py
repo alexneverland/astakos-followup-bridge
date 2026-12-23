@@ -125,6 +125,19 @@ class Companion:
     def interactive_context(
         self, platform: str, chat_type: str, actor: str, key: str, chat_id: str, *, source=None,
     ) -> BridgeAccessContext:
+        # Desktop is an owner control surface, never a delivery transport.
+        # Verify the actual local DM route and explicit owner link; retain the
+        # real desktop channel for all Memory/Bridge visibility checks.
+        if platform in {"local", "desktop"}:
+            if (chat_type != "dm" or not actor or not chat_id or not key
+                    or resolve_verified_channel("desktop", key) != "desktop"
+                    or (platform == "local" and key.split(":", 4)[2] != "local")
+                    or key.split(":", 4)[4] != chat_id):
+                raise PermissionError("unauthorized")
+            owner = self.links().resolve_owner("desktop", actor, gateway_session_key=key)
+            if owner != self.owner:
+                raise PermissionError("unauthorized")
+            return BridgeAccessContext(self.profile_id, owner, "desktop", "desktop", key, True)
         if (
             platform != self.channel or chat_type != "dm" or actor != self.recipient
             or chat_id != actor or not key or resolve_verified_channel(platform, key) != platform

@@ -805,6 +805,59 @@ class M4CompanionTests(unittest.TestCase):
                 self.assertEqual(run_tool("view", {"id": fid}, self.config, access, store, runner),
                                  {"status": "not_found"})
 
+    def test_linked_desktop_owner_can_manage_shared_followups(self):
+        path = self.home / "astakos_memory" / "owner-links.json"
+        links = json.loads(path.read_text(encoding="utf-8"))
+        links["desktop"] = {"local-owner": "owner_1", "other-owner": "owner_2"}
+        path.write_text(json.dumps(links), encoding="utf-8")
+        key = "agent:main:local:dm:desktop-chat"
+        access = self.config.interactive_context("local", "dm", "local-owner", key, "desktop-chat")
+        self.assertEqual(access.verified_channel, "desktop")
+        self.assertEqual(access.owner_user_id, self.owner.owner_user_id)
+        self.assertEqual(self.config.interactive_context(
+            "desktop", "dm", "local-owner", key, "desktop-chat"), access)
+        for args in (
+            ("local", "group", "local-owner", key, "desktop-chat"),
+            ("local", "dm", "other-owner", key, "desktop-chat"),
+            ("local", "dm", "unlinked", key, "desktop-chat"),
+            ("local", "dm", "local-owner", key, "wrong-chat"),
+            ("local", "dm", "local-owner", KEY, "555000111"),
+            ("telegram", "dm", "local-owner", key, "desktop-chat"),
+        ):
+            with self.subTest(args=args), self.assertRaises(PermissionError):
+                self.config.interactive_context(*args)
+        _, shared = self.create("shared", enroll=False)
+        _, scoped = self.create("telegram-only", enroll=False, applicable_channel="telegram")
+        _, cancel_id = self.create("cancel", enroll=False)
+        fact = self.memory.add_fact(
+            "Synthetic shared reminder", ctx=self.memory_scope, slot_key="new-shared",
+            entity="SSD", attribute="new", visibility="user_private", now=self.now,
+        )
+        with self.config.open() as (store, _, runner):
+            runner.transport = _MockTransport()
+            visible = run_tool("view", {}, self.config, access, store, runner)
+            self.assertIn(shared, {x["id"] for x in visible["followups"]})
+            self.assertNotIn(scoped, {x["id"] for x in visible["followups"]})
+            self.assertEqual(run_tool("view", {"id": scoped}, self.config, access, store, runner),
+                             {"status": "not_found"})
+            created = run_tool("create", {"fact_id": fact["id"], "title": "Synthetic shared",
+                "trigger_kind": "waiting_external", "next_eval_at": "2027-01-01T10:00:00+00:00"},
+                self.config, access, store, runner)
+            self.assertEqual(created["status"], "created", created)
+            self.assertEqual(store.get_followup(created["id"], ctx=self.owner)["delivery_channel"], "telegram")
+            updated = run_tool("update", {"id": shared, "next_eval_at": "2027-01-02T10:00:00+00:00"},
+                               self.config, access, store, runner)
+            self.assertEqual(updated["status"], "transitioned", updated)
+            self.assertEqual(run_tool("resolve", {"id": shared}, self.config, access, store, runner)["status"],
+                             "transitioned")
+            self.assertEqual(run_tool("cancel", {"id": cancel_id}, self.config, access, store, runner)["status"],
+                             "transitioned")
+            self.assertEqual(store.get_followup(shared, ctx=self.owner)["status"], "completed")
+            self.assertEqual(store.get_followup(cancel_id, ctx=self.owner)["status"], "cancelled")
+            self.assertEqual(runner.transport.calls, [])
+            with self.assertRaises(PermissionError):
+                self.config.set_live(store, access, enabled=True)
+
     def test_registration_is_lazy_and_unload_invalidates_handlers(self):
         values = {
             "PLATFORM": "telegram", "CHAT_TYPE": "dm", "USER_ID": "555000111",
@@ -823,6 +876,9 @@ class M4CompanionTests(unittest.TestCase):
             self.assertFalse((self.home / "plugin-data").exists())
             calls = {call.args[0]: call for call in ctx.register_tool.call_args_list}
             self.assertEqual(set(calls), {f"bridge_{name}" for name in TOOLS})
+            for call in calls.values():
+                self.assertEqual(set(call.kwargs["default_platforms"]),
+                                 {"telegram", "whatsapp", "local", "desktop"})
             args = calls["bridge_view"].args
             self.assertFalse(args[2]["parameters"]["additionalProperties"])
             view = args[3]
@@ -884,6 +940,30 @@ class M4CompanionTests(unittest.TestCase):
                                      user_id="555000111", chat_id="555000111")
             self.assertEqual(json.loads(command("cancel synthetic", source=source, session_key=KEY))["status"], "executed")
             self.assertEqual(json.loads(command("cancel synthetic"))["status"], "unauthorized")
+            link_path = self.home / "astakos_memory" / "owner-links.json"
+            links = json.loads(link_path.read_text(encoding="utf-8"))
+            links["desktop"] = {"local-owner": "owner_1"}
+            link_path.write_text(json.dumps(links), encoding="utf-8")
+            desktop_key = "agent:main:local:dm:desktop-chat"
+            with patch.dict(values, {"PLATFORM": "local", "CHAT_TYPE": "dm",
+                    "USER_ID": "local-owner", "ACTOR_ID": "local-owner",
+                    "CHAT_ID": "desktop-chat", "KEY": desktop_key}):
+                self.assertEqual(json.loads(tools["bridge_view"]({}))["status"], "executed")
+                self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["reason"],
+                                 "ordinary_turn_write_not_authorized")
+                provider.ordinary_write_allowed.return_value = True
+                self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["status"], "executed")
+                self.assertEqual(provider.ordinary_write_allowed.call_args.args[1], desktop_key)
+                provider.current_schedule_commit.return_value = False
+                self.assertEqual(json.loads(tools["bridge_confirm_schedule"](args))["reason"],
+                                 "same_turn_schedule_commit_required")
+                provider.current_schedule_commit.return_value = True
+                self.assertEqual(json.loads(tools["bridge_confirm_schedule"](args))["status"], "executed")
+                self.assertEqual(provider.current_schedule_commit.call_args.args[1], desktop_key)
+                with patch.dict(values, {"ACTOR_ID": "other"}):
+                    self.assertEqual(json.loads(tools["bridge_view"]({}))["status"], "unauthorized")
+                with patch.dict(values, {"HERMES_CRON_SESSION": "job"}):
+                    self.assertEqual(json.loads(tools["bridge_view"]({}))["status"], "unauthorized")
 
     def test_bridge_agent_guard_reads_paired_memory_turn_verdict(self):
         from astakos_followup_bridge import hermes_plugin
