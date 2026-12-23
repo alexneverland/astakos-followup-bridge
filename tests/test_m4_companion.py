@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from astakos_followup_bridge import BridgeAccessContext
-from astakos_followup_bridge.companion import Companion, PLUGIN_ID, SetupNeeded
+from astakos_followup_bridge.companion import CHANNELS, Companion, PLUGIN_ID, SetupNeeded
 from astakos_followup_bridge.delivery import HermesCliTransport, ParsedTransportResult
 from astakos_followup_bridge.hermes_cron import (
     _reconcile_windows_venv_overlay, execute, hermes_model, provision, script_main,
@@ -805,6 +805,59 @@ class M4CompanionTests(unittest.TestCase):
                 self.assertEqual(run_tool("view", {"id": fid}, self.config, access, store, runner),
                                  {"status": "not_found"})
 
+    def test_linked_desktop_owner_can_manage_shared_followups(self):
+        path = self.home / "astakos_memory" / "owner-links.json"
+        links = json.loads(path.read_text(encoding="utf-8"))
+        links["desktop"] = {"local-owner": "owner_1", "other-owner": "owner_2"}
+        path.write_text(json.dumps(links), encoding="utf-8")
+        key = "agent:main:local:dm:desktop-chat"
+        access = self.config.interactive_context("local", "dm", "local-owner", key, "desktop-chat")
+        self.assertEqual(access.verified_channel, "desktop")
+        self.assertEqual(access.owner_user_id, self.owner.owner_user_id)
+        self.assertEqual(self.config.interactive_context(
+            "desktop", "dm", "local-owner", key, "desktop-chat"), access)
+        for args in (
+            ("local", "group", "local-owner", key, "desktop-chat"),
+            ("local", "dm", "other-owner", key, "desktop-chat"),
+            ("local", "dm", "unlinked", key, "desktop-chat"),
+            ("local", "dm", "local-owner", key, "wrong-chat"),
+            ("local", "dm", "local-owner", KEY, "555000111"),
+            ("telegram", "dm", "local-owner", key, "desktop-chat"),
+        ):
+            with self.subTest(args=args), self.assertRaises(PermissionError):
+                self.config.interactive_context(*args)
+        _, shared = self.create("shared", enroll=False)
+        _, scoped = self.create("telegram-only", enroll=False, applicable_channel="telegram")
+        _, cancel_id = self.create("cancel", enroll=False)
+        fact = self.memory.add_fact(
+            "Synthetic shared reminder", ctx=self.memory_scope, slot_key="new-shared",
+            entity="SSD", attribute="new", visibility="user_private", now=self.now,
+        )
+        with self.config.open() as (store, _, runner):
+            runner.transport = _MockTransport()
+            visible = run_tool("view", {}, self.config, access, store, runner)
+            self.assertIn(shared, {x["id"] for x in visible["followups"]})
+            self.assertNotIn(scoped, {x["id"] for x in visible["followups"]})
+            self.assertEqual(run_tool("view", {"id": scoped}, self.config, access, store, runner),
+                             {"status": "not_found"})
+            created = run_tool("create", {"fact_id": fact["id"], "title": "Synthetic shared",
+                "trigger_kind": "waiting_external", "next_eval_at": "2027-01-01T10:00:00+00:00"},
+                self.config, access, store, runner)
+            self.assertEqual(created["status"], "created", created)
+            self.assertEqual(store.get_followup(created["id"], ctx=self.owner)["delivery_channel"], "telegram")
+            updated = run_tool("update", {"id": shared, "next_eval_at": "2027-01-02T10:00:00+00:00"},
+                               self.config, access, store, runner)
+            self.assertEqual(updated["status"], "transitioned", updated)
+            self.assertEqual(run_tool("resolve", {"id": shared}, self.config, access, store, runner)["status"],
+                             "transitioned")
+            self.assertEqual(run_tool("cancel", {"id": cancel_id}, self.config, access, store, runner)["status"],
+                             "transitioned")
+            self.assertEqual(store.get_followup(shared, ctx=self.owner)["status"], "completed")
+            self.assertEqual(store.get_followup(cancel_id, ctx=self.owner)["status"], "cancelled")
+            self.assertEqual(runner.transport.calls, [])
+            with self.assertRaises(PermissionError):
+                self.config.set_live(store, access, enabled=True)
+
     def test_registration_is_lazy_and_unload_invalidates_handlers(self):
         values = {
             "PLATFORM": "telegram", "CHAT_TYPE": "dm", "USER_ID": "555000111",
@@ -823,6 +876,9 @@ class M4CompanionTests(unittest.TestCase):
             self.assertFalse((self.home / "plugin-data").exists())
             calls = {call.args[0]: call for call in ctx.register_tool.call_args_list}
             self.assertEqual(set(calls), {f"bridge_{name}" for name in TOOLS})
+            for call in calls.values():
+                self.assertEqual(set(call.kwargs["default_platforms"]),
+                                 {"telegram", "whatsapp", "cli", "local", "desktop"})
             args = calls["bridge_view"].args
             self.assertFalse(args[2]["parameters"]["additionalProperties"])
             view = args[3]
@@ -884,6 +940,217 @@ class M4CompanionTests(unittest.TestCase):
                                      user_id="555000111", chat_id="555000111")
             self.assertEqual(json.loads(command("cancel synthetic", source=source, session_key=KEY))["status"], "executed")
             self.assertEqual(json.loads(command("cancel synthetic"))["status"], "unauthorized")
+            link_path = self.home / "astakos_memory" / "owner-links.json"
+            links = json.loads(link_path.read_text(encoding="utf-8"))
+            links["desktop"] = {"local-owner": "owner_1"}
+            link_path.write_text(json.dumps(links), encoding="utf-8")
+            desktop_key = "agent:main:local:dm:desktop-chat"
+            with patch.dict(values, {"PLATFORM": "local", "CHAT_TYPE": "dm",
+                    "USER_ID": "local-owner", "ACTOR_ID": "local-owner",
+                    "CHAT_ID": "desktop-chat", "KEY": desktop_key}):
+                self.assertEqual(json.loads(tools["bridge_view"]({}))["status"], "executed")
+                self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["reason"],
+                                 "ordinary_turn_write_not_authorized")
+                provider.ordinary_write_allowed.return_value = True
+                self.assertEqual(json.loads(tools["bridge_cancel"]({"id": "synthetic"}))["status"], "executed")
+                self.assertEqual(provider.ordinary_write_allowed.call_args.args[1], desktop_key)
+                provider.current_schedule_commit.return_value = False
+                self.assertEqual(json.loads(tools["bridge_confirm_schedule"](args))["reason"],
+                                 "same_turn_schedule_commit_required")
+                provider.current_schedule_commit.return_value = True
+                self.assertEqual(json.loads(tools["bridge_confirm_schedule"](args))["status"], "executed")
+                self.assertEqual(provider.current_schedule_commit.call_args.args[1], desktop_key)
+                with patch.dict(values, {"ACTOR_ID": "other"}):
+                    self.assertEqual(json.loads(tools["bridge_view"]({}))["status"], "unauthorized")
+                with patch.dict(values, {"HERMES_CRON_SESSION": "job"}):
+                    self.assertEqual(json.loads(tools["bridge_view"]({}))["status"], "unauthorized")
+            desktop_source = SimpleNamespace(
+                is_bot=False, platform=SimpleNamespace(value="local"), chat_type="dm",
+                user_id="local-owner", chat_id="desktop-chat",
+            )
+            for cmd in ("status", "live on", "auto enable enroll", "mute task"):
+                self.assertEqual(
+                    json.loads(command(cmd, source=desktop_source, session_key=desktop_key))["status"],
+                    "unauthorized",
+                )
+
+    def test_default_platforms_enables_hermes_local_cli_desktop_and_excludes_api_cron(self):
+        try:
+            from tools.toolsets import _enabled_plugin_toolsets
+        except ImportError:
+            self.skipTest("Hermes host runtime required")
+        scoped = {"astakos-followup-bridge": frozenset((*CHANNELS, "cli", "local", "desktop"))}
+        for plat in ("cli", "local", "desktop", "telegram", "whatsapp"):
+            self.assertEqual(
+                _enabled_plugin_toolsets({}, plat, [], {"astakos-followup-bridge"}, scoped=scoped),
+                {"astakos-followup-bridge"},
+                plat,
+            )
+        for plat in ("api_server", "cron", "webhook", "discord", "slack"):
+            self.assertEqual(
+                _enabled_plugin_toolsets({}, plat, [], {"astakos-followup-bridge"}, scoped=scoped),
+                set(),
+                plat,
+            )
+
+    def test_desktop_end_to_end_paired_memory_and_all_six_bridge_tools(self):
+        try:
+            from gateway.config import Platform
+            from gateway.platforms.event import MessageEvent
+            from gateway.session import SessionSource
+            from gateway.session_context import clear_session_vars, set_session_vars
+            from astakos_memory import AstakosMemoryProvider, batch_confirmation
+        except ImportError:
+            self.skipTest("Hermes host runtime and paired Astakos Memory required")
+
+        from astakos_followup_bridge import hermes_plugin
+        from astakos_followup_bridge.candidates import CandidateProcessor, LEVELS
+
+        desk_actor = "local-owner"
+        sid = "desk-e2e-session"
+        desk_key = f"agent:main:local:dm:{sid}"
+        link_path = self.home / "astakos_memory" / "owner-links.json"
+        links = json.loads(link_path.read_text(encoding="utf-8"))
+        links["desktop"] = {desk_actor: "owner_1"}
+        link_path.write_text(json.dumps(links), encoding="utf-8")
+
+        # Enable M5 enroll grant via the real Telegram owner path.
+        settings = {
+            "owner_id": "owner_1", "channel": "telegram", "recipient": "555000111",
+            "language": "el", "cron_enabled": True, "shadow_mode": True,
+            "automatic_detection": True, "automatic_creation": True,
+            "automatic_enrollment": True, "automatic_include_unscoped": True,
+            "live_delivery_enabled": False, "continuous_delivery_enabled": False,
+        }
+        config = Companion.load(self.home, settings.get)
+        with config.open() as (store, _, runner):
+            CandidateProcessor(config, self.owner, store, runner.astakos_client,
+                               gate_policy=runner.gate.policy).set_policy(LEVELS["enroll"])
+
+        _, shared_id = self.create("shared-e2e", enroll=False)
+        _, scoped_id = self.create("tg-only-e2e", enroll=False, applicable_channel="telegram")
+        _, cancel_id = self.create("cancel-e2e", enroll=False)
+        manual_fact = self.memory.add_fact(
+            "Shared manual desktop reminder", ctx=self.memory_scope, slot_key="desk-manual-e2e",
+            entity="Disk", attribute="check", visibility="user_private", now=self.now,
+        )
+
+        # Initialize real AstakosMemoryProvider on the Desktop session.
+        provider = AstakosMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider.initialize(sid, hermes_home=str(self.home), platform="desktop",
+                            gateway_session_key=desk_key, is_multiplexed=True,
+                            embedder=self.memory.embedder, llm_fn=lambda _s, _p: '{"ops": []}')
+
+        # Register real Bridge plugin tools.
+        ctx = Mock()
+        ctx.get_config.side_effect = settings.get
+        with patch("hermes_constants.get_hermes_home", return_value=self.home):
+            hermes_plugin.register(ctx)
+        tools = {call.args[0]: call.args[3] for call in ctx.register_tool.call_args_list}
+        command = ctx.register_command.call_args.args[1]
+
+        def bind(message_id="adm-1", *, internal=False, is_bot=False, chat_type="dm",
+                 user_id=desk_actor, actor_id=desk_actor, chat_id=sid, cron_session=""):
+            src = SessionSource(platform=Platform.LOCAL, chat_id=chat_id, user_id=user_id,
+                                chat_type=chat_type, is_bot=is_bot)
+            evt = MessageEvent(text="Manage reminders", source=src, message_id=message_id, internal=internal)
+            return set_session_vars(
+                platform="local", chat_id=chat_id, chat_type=chat_type,
+                user_id=user_id, actor_id=actor_id, session_key=desk_key,
+                session_id=sid, message_id="", cron_session=cron_session, turn_event=evt,
+            )
+
+        def fake_import(plugin_id, module_name):
+            self.assertEqual((plugin_id, module_name), ("astakos-memory", "batch_confirmation"))
+            return batch_confirmation
+
+        with patch("hermes_constants.get_hermes_home", return_value=self.home), \
+                patch("plugins.memory.import_provider_module", side_effect=fake_import):
+            tokens = bind("adm-1")
+            try:
+                provider.on_turn_start(1, "Schedule and manage my reminders.", author_id=desk_actor,
+                                       platform="local", session_id=sid, caller_gsk=desk_key)
+                # 1. bridge_view sees shared, hides telegram-only.
+                viewed = json.loads(tools["bridge_view"]({}))
+                ids = {r["id"] for r in viewed["followups"]}
+                self.assertIn(shared_id, ids)
+                self.assertNotIn(scoped_id, ids)
+                self.assertEqual(json.loads(tools["bridge_view"]({"id": scoped_id}))["status"], "not_found")
+                # 2. bridge_create succeeds with manual_override, preserves telegram delivery channel.
+                created = json.loads(tools["bridge_create"]({
+                    "fact_id": manual_fact["id"], "title": "Desktop manual",
+                    "trigger_kind": "waiting_external", "next_eval_at": "2027-01-01T10:00:00+00:00",
+                    "manual_override": True,
+                }))
+                self.assertEqual(created["status"], "created", created)
+                # 3. astakos_schedule_reminder -> bridge_confirm_schedule in same turn.
+                sched = json.loads(provider.handle_tool_call(
+                    "astakos_schedule_reminder",
+                    {"action": "create", "content": "Shared desktop schedule", "title": "Desk sched",
+                     "delay_seconds": 3600},
+                    caller_gsk=desk_key, session_id=sid, platform="local", author_id=desk_actor,
+                ))
+                self.assertEqual(sched["status"], "committed", sched)
+                self.assertEqual(sched["bridge_confirmation"]["tool"], "bridge_confirm_schedule")
+                confirmed = json.loads(tools["bridge_confirm_schedule"]({
+                    "fact_id": sched["id"], "expected_revision": sched["revision"],
+                }))
+                self.assertEqual(confirmed["status"], "enrolled", confirmed)
+                self.assertEqual(confirmed["delivery_channel"], "telegram")
+                # 4. bridge_update, 5. bridge_resolve, 6. bridge_cancel.
+                self.assertEqual(json.loads(tools["bridge_update"]({
+                    "id": shared_id, "next_eval_at": "2027-01-02T10:00:00+00:00",
+                }))["status"], "transitioned")
+                self.assertEqual(json.loads(tools["bridge_resolve"]({"id": shared_id}))["status"], "transitioned")
+                self.assertEqual(json.loads(tools["bridge_cancel"]({"id": cancel_id}))["status"], "transitioned")
+            finally:
+                clear_session_vars(tokens)
+
+            # Next turn cannot reuse previous turn's schedule receipt.
+            tokens = bind("adm-2")
+            try:
+                provider.on_turn_start(2, "Next turn", author_id=desk_actor,
+                                       platform="local", session_id=sid, caller_gsk=desk_key)
+                self.assertEqual(
+                    json.loads(tools["bridge_confirm_schedule"]({
+                        "fact_id": sched["id"], "expected_revision": sched["revision"],
+                    }))["reason"],
+                    "same_turn_schedule_commit_required",
+                )
+            finally:
+                clear_session_vars(tokens)
+
+            # Internal local wake fails closed on mutating Bridge tools.
+            tokens = bind("adm-int", internal=True)
+            try:
+                provider.on_turn_start(3, "Internal wake", author_id=desk_actor,
+                                       platform="local", session_id=sid, caller_gsk=desk_key)
+                self.assertEqual(
+                    json.loads(tools["bridge_update"]({
+                        "id": created["id"], "next_eval_at": "2027-01-03T10:00:00+00:00",
+                    }))["reason"],
+                    "ordinary_turn_write_not_authorized",
+                )
+            finally:
+                clear_session_vars(tokens)
+
+            # Bot event and /bridge slash command from Desktop fail closed.
+            tokens = bind("adm-bot", is_bot=True)
+            try:
+                self.assertEqual(json.loads(tools["bridge_view"]({}))["status"], "unauthorized")
+            finally:
+                clear_session_vars(tokens)
+            desktop_src = SessionSource(platform=Platform.LOCAL, chat_id=sid, user_id=desk_actor, chat_type="dm")
+            self.assertEqual(
+                json.loads(command("status", source=desktop_src, session_key=desk_key))["status"],
+                "unauthorized",
+            )
+
+        with config.open() as (store, _, _):
+            self.assertEqual(store.get_followup(created["id"], ctx=self.owner)["delivery_channel"], "telegram")
+            self.assertEqual(store.get_followup(shared_id, ctx=self.owner)["status"], "completed")
+            self.assertEqual(store.get_followup(cancel_id, ctx=self.owner)["status"], "cancelled")
 
     def test_bridge_agent_guard_reads_paired_memory_turn_verdict(self):
         from astakos_followup_bridge import hermes_plugin

@@ -341,6 +341,38 @@ class M5CandidateTests(unittest.TestCase):
         p.tick()
         self.assertEqual(len(p.rows()), 1)
 
+    def test_linked_desktop_owner_confirms_shared_schedule_without_dispatch(self):
+        p = self.profile
+        path = p.home / "astakos_memory" / "owner-links.json"
+        links = json.loads(path.read_text(encoding="utf-8"))
+        links["desktop"] = {"local-owner": "owner_1"}
+        path.write_text(json.dumps(links), encoding="utf-8")
+        access = p.config.interactive_context("local", "dm", "local-owner",
+                    "agent:main:local:dm:desktop-chat", "desktop-chat")
+        check_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        env = {"category": "task", "status": "scheduled", "episode_key": "desktop-synthetic",
+               "responsibility": "owner", "check_at": check_at}
+        fid = p.add("desktop_window", {"followup_v1": env})
+        args = {"fact_id": fid, "expected_revision": 1}
+        with p.open(interactive=True) as (_, store, _, runner):
+            self.assertEqual(run_tool("confirm_schedule", args, p.config, access, store, runner)["reason"],
+                             "automatic_enrollment_not_authorized")
+        p.enable()
+        fid = p.add("desktop_window_enabled", {"followup_v1": {**env, "episode_key": "desktop-enabled"}})
+        args = {"fact_id": fid, "expected_revision": 1}
+        with p.open(interactive=True) as (_, store, _, runner):
+            result = run_tool("confirm_schedule", args, p.config, access, store, runner)
+            self.assertEqual(result["status"], "enrolled", result)
+            self.assertEqual(result["delivery_channel"], "telegram")
+            self.assertEqual(run_tool("confirm_schedule", args, p.config, access, store, runner), result)
+            self.assertEqual(run_tool("confirm_schedule", {**args, "expected_revision": 2},
+                             p.config, access, store, runner)["status"], "rejected")
+            restricted = p.add("restricted", {"followup_v1": {**env, "episode_key": "restricted"}},
+                               applicable_channel="telegram")
+            self.assertEqual(run_tool("confirm_schedule", {"fact_id": restricted, "expected_revision": 1},
+                             p.config, access, store, runner)["reason"], "schedule_unavailable_or_stale")
+            self.assertEqual(runner.transport.calls, [])
+
     def test_confirm_explicit_schedule_never_bypasses_enrollment_consent(self):
         p = self.profile
         p.enable("detect")
