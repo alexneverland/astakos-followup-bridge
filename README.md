@@ -1,11 +1,11 @@
-# Astakos Follow-up Bridge (`v0.1.0-rc.2`)
+# Astakos Follow-up Bridge (`v0.1.0-rc.3`)
 
 **Remember what matters. Follow up when it matters.**
 
 Independent companion plugin connecting [Astakos Memory](https://github.com/alexneverland/astakos-memory) with structured, owner-authorized follow-up workflows in **Hermes Agent**.
 
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Status: pre-release](https://img.shields.io/badge/status-0.1.0--rc.2-orange.svg)](CHANGELOG.md)
+[![Status: pre-release](https://img.shields.io/badge/status-0.1.0--rc.3-orange.svg)](CHANGELOG.md)
 [![Hermes community plugin](https://img.shields.io/badge/Hermes-community_plugin-6f42c1.svg)](docs/M4_ROLLOUT.md)
 
 **What it does:** When you tell your agent you are waiting for a reply or delivery, the Bridge can turn an eligible curated fact into an open follow-up. If the date changes, the same follow-up can be reconciled. If you confirm completion, it can close. With explicit consent, eligible reviews can produce a private Telegram check-in.
@@ -24,13 +24,13 @@ flowchart LR
     H --> C
 ```
 
-Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live delivery](docs/M6_LIVE_DELIVERY.md) · [Security](SECURITY.md) · [Latest pre-release](https://github.com/alexneverland/astakos-followup-bridge/releases/tag/v0.1.0-rc.2)
+Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live delivery](docs/M6_LIVE_DELIVERY.md) · [Security](SECURITY.md) · [Latest pre-release](https://github.com/alexneverland/astakos-followup-bridge/releases/tag/v0.1.0-rc.3)
 
 Independent community pre-release. Not an official Nous Research product or an approved Marketplace listing. Live pilot verified on the maintainer's Hermes installation; continuous-mode dispatch was tested with mock transports. Real-world multi-send reliability remains under observation.
 
 ## Before you install
 
-- Requires a compatible Hermes installation and the paired Astakos Memory v0.2.0-rc.4 build (upgrade Memory before Bridge; cron/shadow/slash-command operation remains schema-v3 compatible with `v0.2.0-beta.5`–`beta.9`, while Bridge agent write tools fail closed unless paired Memory `batch_confirmation` is installed). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.
+- Requires a compatible Hermes installation and the paired Astakos Memory v0.2.0-rc.5 build (upgrade Memory before Bridge; cron/shadow/slash-command operation remains schema-v3 compatible with `v0.2.0-beta.5`–`beta.9`, while Bridge agent write tools fail closed unless paired Memory `batch_confirmation` is installed). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.
 - Reads authorized structured facts and curator log entries from the Memory database; reads Autonomous state for overlap diagnostics if available. Writes its own local Bridge SQLite journal.
 - Eligible due previews may be sent to the configured Hermes inference provider. A live, explicitly consented SEND uses the Hermes CLI to deliver a bounded message to the verified owner's Telegram DM. Network delivery is not exactly-once; ambiguous outcomes are held rather than automatically retried.
 - The manual setup installs local script launchers and provisions a paused cron job; it does not install a daemon or start sending on its own. No external credential files are read directly by Bridge code; the current cron adapter delegates profile environment loading to Hermes. Current pre-releases use some internal Hermes APIs and are not yet catalog-ready.
@@ -44,7 +44,7 @@ See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration 
 
 Optional [notification details](docs/NOTIFICATION-RENDERING.md) and conversational questions are disabled by default; enabling them can reveal sensitive subjects/times in the linked Telegram DM and requires fresh live consent. Dev12 adds explicit scheduling receipt verification via `bridge_confirm_schedule` (verifying remaining send budget and reporting `max_sends_reached`, `restore_divergence_hold`, or `unscoped_facts_not_enabled` cleanly), WhatsApp DM interactive tool parity via the paired Memory turn policy (keeping live delivery, M5 enrollment, and `bridge_confirm_schedule` Telegram-only), configurable quiet hours/cooldown and receipt-bound grouped replies with the paired Memory provider. Enrollment is not delivery; actual dispatch depends on the scheduler and gates. Grouped confirmation trusts native Hermes-authorized session responders; actual interactive approval remains a live verification gate.
 
-### M5 automatic follow-up intelligence (`schema v6`, `0.1.0-rc.2`)
+### M5 automatic follow-up intelligence (`schema v6`, `0.1.0-rc.3`)
 
 - **Zero-LLM deterministic candidate detection (`candidate_rules.py`, `candidates.py`)**: Incrementally processes committed Astakos `curator_log` entries, supporting explicit category objects, `event.requires_preparation`, and `Astakos Memory v0.2.0-beta.5` through `v0.2.0-beta.9` optional `structured_value.followup_v1` envelopes across Greek, Greeklish, and English without extra LLM calls.
 - **Explicit opt-in & fail-closed authorization**: Detection, creation, and enrollment ceilings default to `false` and require a one-time grant from the linked Telegram DM (`/bridge auto enable detect|create|enroll`) bound to policy epoch and owner links; `/bridge auto off` or policy changes (including quiet hours / timezone) revoke immediately.
