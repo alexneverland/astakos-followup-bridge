@@ -1,13 +1,13 @@
-# Installation: v0.1.0-rc.1
+# Installation: v0.1.0-rc.2
 
-This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.1` or newer; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
+This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.4` or newer; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 
-Check out the exact v0.1.0-rc.1 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
+Check out the exact v0.1.0-rc.2 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
 
 ```bash
-git clone --branch v0.1.0-rc.1 https://github.com/alexneverland/astakos-followup-bridge.git
+git clone --branch v0.1.0-rc.2 https://github.com/alexneverland/astakos-followup-bridge.git
 cd astakos-followup-bridge
 ```
 

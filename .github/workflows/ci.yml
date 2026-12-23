@@ -54,8 +54,8 @@ jobs:
 
   paired-memory-tests:
     env:
-      # Immutable paired Astakos Memory v0.2.0-rc.1 release commit.
-      PAIRED_MEMORY_SHA: a4be84142bd6ef1cb39a222a1f622b4bf611b36f
+      # Immutable paired Astakos Memory v0.2.0-rc.4 release commit.
+      PAIRED_MEMORY_SHA: 9cdec5571318fb4c29b56128d414129d36699977
     strategy:
       fail-fast: false
       matrix:
