@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import sqlite3
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from .authz_bridge import (
     AstakosReadOnlyClient,
@@ -25,7 +25,13 @@ from .bridge_store import (
     utc_now,
     validate_timezone,
 )
-from .candidate_rules import is_owner_scheduled_recheck
+from .candidate_rules import (
+    _primary_schedule_signature,
+    is_owner_followup_reschedule,
+    is_owner_scheduled_recheck,
+    project_structure,
+)
+from .gate import event_policy_expired
 from .structured_rules import (
     evaluate_binding_rule,
     evaluate_dependency_rule,
@@ -40,6 +46,42 @@ class _TransientReconcileConflict(RuntimeError):
 NON_AUTO_ACTIVATE_STATUSES = frozenset(
     {"proposed", "blocked", "needs_recheck", "needs_rebind_review"}
 )
+
+TEMPORARY_CLEANUP_CATEGORIES = frozenset(
+    {"reply", "confirmation", "delivery", "repair", "recheck", "task", "dependency"}
+)
+COMMITMENT_CLEANUP_CATEGORIES = frozenset(
+    {"job_application", "commitment", "administrative", "deadline", "appointment"}
+)
+
+
+@dataclass(frozen=True)
+class LifecycleCleanupPolicy:
+    """Configurable inactivity expiry thresholds for unresolved open follow-ups.
+
+    Never infers completion from elapsed time; stale items transition to ``expired``
+    while preserving underlying Memory facts, history, and delivery receipts.
+    """
+
+    enabled: bool = True
+    temporary_inactivity_days: int = 7
+    commitment_inactivity_days: int = 30
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("lifecycle_cleanup.enabled must be a bool")
+        for field_name, val in (
+            ("temporary_inactivity_days", self.temporary_inactivity_days),
+            ("commitment_inactivity_days", self.commitment_inactivity_days),
+        ):
+            if type(val) is not int or not (0 <= val <= 365):
+                raise ValueError(f"lifecycle_cleanup.{field_name} must be an int in 0..365")
+
+    def threshold_for(self, condition: Mapping[str, Any]) -> Tuple[str, int]:
+        cat = str(condition.get("category") or "").strip().lower()
+        if cat in TEMPORARY_CLEANUP_CATEGORIES:
+            return "temporary", self.temporary_inactivity_days
+        return "commitment", self.commitment_inactivity_days
 
 
 @dataclass(frozen=True)
@@ -101,6 +143,25 @@ def _parse_utc_dt(value: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def _primary_anchors_changed(old_snap: Dict[str, Any], target: Dict[str, Any]) -> bool:
+    """True when primary schedule anchors (start_at/event.start_at/due_at/deadline) differ between revisions."""
+    old_sv = old_snap.get("structured_value")
+    new_sv = target.get("structured_value")
+    if not isinstance(old_sv, dict) or not isinstance(new_sv, dict):
+        return False
+    old_proj = {"structured": project_structure(old_sv), "markers": list(old_snap.get("state_markers") or ())}
+    new_proj = {"structured": project_structure(new_sv), "markers": list(target.get("state_markers") or ())}
+    old_sig = _primary_schedule_signature(old_proj)
+    new_sig = _primary_schedule_signature(new_proj)
+    if old_sig is None or new_sig is None:
+        return False
+    if old_sig[0] != new_sig[0]:
+        return False
+    if old_sig[1] and new_sig[1] and old_sig[1] != new_sig[1]:
+        return False
+    return old_sig[2] != new_sig[2]
+
+
 def _cas_kwargs(fu: Dict[str, Any], *, respect_active_lease: bool = True) -> Dict[str, Any]:
     return {
         "expected_bound_fact_id": str(fu["bound_fact_id"]),
@@ -120,10 +181,12 @@ class Reconciler:
         astakos_client: AstakosReadOnlyClient,
         *,
         max_lineage_depth: int = 16,
+        cleanup_policy: Optional[LifecycleCleanupPolicy] = None,
     ) -> None:
         self.store = store
         self.astakos_client = astakos_client
         self.max_lineage_depth = max(1, int(max_lineage_depth))
+        self.cleanup_policy = cleanup_policy if cleanup_policy is not None else LifecycleCleanupPolicy()
 
     @staticmethod
     def _cursor_key(ctx: BridgeAccessContext) -> str:
@@ -345,7 +408,7 @@ class Reconciler:
                 reason="lease_expired_with_claimed_attempt",
                 curator_log_id=curator_log_id,
             )
-        if rej_reason in {"cas_conflict", "target_fact_stale"}:
+        if rej_reason in {"cas_conflict", "target_fact_stale", "bound_fact_changed_before_expiry"}:
             raise _TransientReconcileConflict(rej_reason)
         if rej_reason.startswith("terminal_status_immutable:") or rej_reason == "followup_uncertain_immutable":
             return "noop", None
@@ -366,6 +429,8 @@ class Reconciler:
         next_eval_at_utc: Optional[str] = None,
         deadline_utc: Optional[str] = None,
         record_event_if_same_status: bool = False,
+        verify_bound_fact_unchanged: bool = False,
+        expected_fact_snapshot: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Optional[ReconcileAction]]:
         res = self.store.transition_status(
             fu["id"],
@@ -379,6 +444,9 @@ class Reconciler:
             next_eval_at_utc=next_eval_at_utc,
             deadline_utc=deadline_utc,
             record_event_if_same_status=record_event_if_same_status,
+            verify_bound_fact_unchanged=verify_bound_fact_unchanged,
+            expected_fact_snapshot=expected_fact_snapshot,
+            astakos_client=self.astakos_client if verify_bound_fact_unchanged else None,
             now=now,
             **_cas_kwargs(fu),
         )
@@ -483,17 +551,31 @@ class Reconciler:
                 else "needs_recheck"
             )
 
-        # Do not prematurely downgrade an active M5-managed follow-up to
-        # needs_recheck ahead of CandidateProcessor when the replacement is an
-        # owner-scheduled explicit check (policy-scheduled rows lack a binding).
-        if (
-            target_status == "needs_recheck"
-            and old_status == "active"
+        # Do not prematurely downgrade or leave stale event_policy_expiry on an
+        # active M5-managed follow-up when a replacement moves primary schedule
+        # anchors or carries an owner-scheduled explicit check/reschedule.
+        anchors_changed = _primary_anchors_changed(old_snap, target)
+        is_managed_owner_update = bool(
+            old_status == "active"
             and cond.get("bridge_m5_grant")
-            and ctx.candidate_grant == cond.get("bridge_m5_grant")
-            and is_owner_scheduled_recheck(target)
-        ):
-            return "deferred", None
+            and (is_owner_scheduled_recheck(target) or is_owner_followup_reschedule(target))
+        )
+        check_binding_path = str((binding_rule or {}).get("field_path") or "")
+        stale_check_reschedule = bool(
+            is_managed_owner_update
+            and anchors_changed
+            and check_binding_path in {"followup_v1.check_at", "followup_v1.recheck_at"}
+            and target_status == "active"
+        )
+        if is_managed_owner_update and (target_status == "needs_recheck" or stale_check_reschedule):
+            if ctx.candidate_grant == cond.get("bridge_m5_grant"):
+                return "deferred", None
+            if stale_check_reschedule:
+                target_status = "needs_recheck"
+                ev_type = "REBOUND_UPDATE"
+                act_name = "rebound_update"
+                next_eval_override = None
+                deadline_override = None
 
         res = self.store.rebind_followup(
             fu["id"],
@@ -1064,48 +1146,9 @@ class Reconciler:
         vu_dt = _parse_utc_dt(snap.get("valid_until"))
         primary_future_valid = bool(vf_dt is not None and vf_dt > now_dt)
 
-        if vu_dt is not None and vu_dt <= now_dt:
-            return self._transition_with_cas(
-                fu=fu,
-                new_status="expired",
-                action_name="expired_valid_until",
-                event_type="FACT_VALIDITY_EXPIRED",
-                reason="bound_fact_valid_until_passed",
-                ctx=ctx,
-                curator_log_id=curator_log_id,
-                detail={"old_fact_id": bound_fact_id, "valid_until": str(snap.get("valid_until"))},
-                now=now_dt,
-            )
-
-        if fu.get("deadline_utc") and str(fu["deadline_utc"]) <= now_iso:
-            return self._transition_with_cas(
-                fu=fu,
-                new_status="expired",
-                action_name="expired_deadline",
-                event_type="DEADLINE_EXPIRED",
-                reason="followup_deadline_passed",
-                ctx=ctx,
-                curator_log_id=curator_log_id,
-                detail={"old_fact_id": bound_fact_id, "deadline_utc": str(fu["deadline_utc"])},
-                now=now_dt,
-            )
-
-        if primary_future_valid:
-            if old_status == "active":
-                return self._transition_with_cas(
-                    fu=fu,
-                    new_status="blocked",
-                    action_name="blocked_future_valid",
-                    event_type="FACT_FUTURE_VALID",
-                    reason="bound_fact_not_yet_valid",
-                    ctx=ctx,
-                    curator_log_id=curator_log_id,
-                    detail={"old_fact_id": bound_fact_id, "valid_from": str(snap.get("valid_from") or "")},
-                    now=now_dt,
-                )
-            return "noop", None
-
-        # Same-ID drift checks (content hash, structured hash, valid_from, valid_until, revision, metadata)
+        # Compute same-ID drift before enforcing expiry equality so an already-stale
+        # Bridge binding reconciles/rebinds cleanly instead of livelocking on
+        # bound_fact_changed_before_expiry.
         snap_sha = str(snap.get("content_sha256") or "")
         snap_struct_sha = str(snap.get("structured_sha256") or "")
         snap_slot = str(snap.get("slot_key") or "").strip()
@@ -1132,6 +1175,28 @@ class Reconciler:
         )
         vf_drifted = fu.get("bound_valid_from_utc") is not None and snap_vf_iso != fu.get("bound_valid_from_utc")
 
+        # Check valid_until expiration first (rebind_followup refuses already-expired
+        # facts), verifying against the exact snapshot read above so an already-drifted
+        # expired fact does not livelock while concurrent writes still reject and retry.
+        if vu_dt is not None and vu_dt <= now_dt:
+            return self._transition_with_cas(
+                fu=fu,
+                new_status="expired",
+                action_name="expired_valid_until",
+                event_type="FACT_VALIDITY_EXPIRED",
+                reason="bound_fact_valid_until_passed",
+                ctx=ctx,
+                curator_log_id=curator_log_id,
+                detail={"old_fact_id": bound_fact_id, "valid_until": str(snap.get("valid_until"))},
+                verify_bound_fact_unchanged=True,
+                expected_fact_snapshot={
+                    "revision": snap_rev,
+                    "content_sha256": snap_sha,
+                    "structured_sha256": snap_struct_sha,
+                },
+                now=now_dt,
+            )
+
         if non_vf_drifted:
             return self._evaluate_and_rebind(
                 fu=fu,
@@ -1147,6 +1212,53 @@ class Reconciler:
                 now_dt=now_dt,
                 extra_detail={"reason": "same_id_content_or_metadata_drift"},
             )
+
+        if fu.get("deadline_utc") and str(fu["deadline_utc"]) <= now_iso:
+            return self._transition_with_cas(
+                fu=fu,
+                new_status="expired",
+                action_name="expired_deadline",
+                event_type="DEADLINE_EXPIRED",
+                reason="followup_deadline_passed",
+                ctx=ctx,
+                curator_log_id=curator_log_id,
+                detail={"old_fact_id": bound_fact_id, "deadline_utc": str(fu["deadline_utc"])},
+                verify_bound_fact_unchanged=True,
+                now=now_dt,
+            )
+
+        cond = fu.get("condition") if isinstance(fu.get("condition"), dict) else {}
+        if event_policy_expired(cond, now_dt):
+            return self._transition_with_cas(
+                fu=fu,
+                new_status="expired",
+                action_name="expired_event_policy",
+                event_type="EVENT_POLICY_EXPIRED",
+                reason="event_policy_boundary_passed",
+                ctx=ctx,
+                curator_log_id=curator_log_id,
+                detail={
+                    "old_fact_id": bound_fact_id,
+                    "event_policy_expiry": str(cond.get("event_policy_expiry") or ""),
+                },
+                verify_bound_fact_unchanged=True,
+                now=now_dt,
+            )
+
+        if primary_future_valid:
+            if old_status == "active":
+                return self._transition_with_cas(
+                    fu=fu,
+                    new_status="blocked",
+                    action_name="blocked_future_valid",
+                    event_type="FACT_FUTURE_VALID",
+                    reason="bound_fact_not_yet_valid",
+                    ctx=ctx,
+                    curator_log_id=curator_log_id,
+                    detail={"old_fact_id": bound_fact_id, "valid_from": str(snap.get("valid_from") or "")},
+                    now=now_dt,
+                )
+            return "noop", None
 
         if old_status == "blocked":
             if vf_drifted and not fu.get("dependency_followup_id") and not fu.get("dependency_fact_id"):
@@ -1197,6 +1309,52 @@ class Reconciler:
                 now_dt=now_dt,
                 extra_detail={"reason": "same_id_content_or_metadata_drift"},
             )
+
+        # Configurable automatic inactivity cleanup: never infer completion from time,
+        # and never expire uncertain_sent, blocked, needs_rebind_review, proposed, restore holds,
+        # active leases, or follow-ups whose scheduled evaluation, hard deadline, or event policy
+        # boundary is still in the future.
+        if self.cleanup_policy.enabled and old_status in {"active", "needs_recheck"}:
+            tier, threshold_days = self.cleanup_policy.threshold_for(cond)
+            if threshold_days > 0:
+                next_eval_dt = _parse_utc_dt(fu.get("next_eval_at_utc"))
+                deadline_dt = _parse_utc_dt(fu.get("deadline_utc"))
+                policy_exp_dt = _parse_utc_dt(cond.get("event_policy_expiry"))
+                if (
+                    (next_eval_dt is None or next_eval_dt <= now_dt)
+                    and (deadline_dt is None or deadline_dt <= now_dt)
+                    and (policy_exp_dt is None or policy_exp_dt <= now_dt)
+                ):
+                    activity_pts = [
+                        dt
+                        for dt in (
+                            _parse_utc_dt(fu.get("last_sent_at_utc")),
+                            _parse_utc_dt(fu.get("updated_at_utc")),
+                            _parse_utc_dt(fu.get("created_at_utc")),
+                            next_eval_dt,
+                            deadline_dt,
+                        )
+                        if dt is not None
+                    ]
+                    if activity_pts:
+                        last_activity_dt = max(activity_pts)
+                        if (now_dt - last_activity_dt) >= timedelta(days=threshold_days):
+                            return self._transition_with_cas(
+                                fu=fu,
+                                new_status="expired",
+                                action_name=f"expired_stale_{tier}",
+                                event_type="STALE_INACTIVITY_EXPIRED",
+                                reason=f"stale_{tier}_inactive",
+                                ctx=ctx,
+                                curator_log_id=curator_log_id,
+                                detail={
+                                    "old_fact_id": bound_fact_id,
+                                    "cleanup_tier": tier,
+                                    "inactivity_days": threshold_days,
+                                },
+                                verify_bound_fact_unchanged=True,
+                                now=now_dt,
+                            )
         return "noop", None
 
     def reconcile_followup(

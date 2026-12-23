@@ -15,7 +15,7 @@ from .bridge_store import BridgeStore, TimezoneDatabaseUnavailableError
 from .delivery import DeliveryRunner, RecipientAuthorizer
 from .candidates import AutomaticPolicy
 from .gate import AutonomousCoexistenceReader, SendGate, SendGatePolicy
-from .reconciler import Reconciler
+from .reconciler import LifecycleCleanupPolicy, Reconciler
 from .renderer import NotificationRenderer
 from .secrets import contains_secret
 
@@ -41,6 +41,7 @@ class Companion:
     continuous_delivery_enabled: bool = False
     show_notification_details: bool = False
     show_notification_questions: bool = False
+    lifecycle_cleanup: LifecycleCleanupPolicy = field(default_factory=LifecycleCleanupPolicy)
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -84,7 +85,18 @@ class Companion:
             )
         except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
             raise SetupNeeded("invalid_gate_policy") from exc
-        config = cls(Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic, gate_policy, live, continuous, details, questions)
+        try:
+            lifecycle_cleanup = LifecycleCleanupPolicy(
+                enabled=read_setting("lifecycle_cleanup_enabled", True),
+                temporary_inactivity_days=read_setting("temporary_inactivity_days", 7),
+                commitment_inactivity_days=read_setting("commitment_inactivity_days", 30),
+            )
+        except (ValueError, TypeError) as exc:
+            raise SetupNeeded("invalid_lifecycle_policy") from exc
+        config = cls(
+            Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic,
+            gate_policy, live, continuous, details, questions, lifecycle_cleanup,
+        )
         config.links()
         return config
 
@@ -236,7 +248,7 @@ class Companion:
                                          show_notification_questions=self.show_notification_questions), self.recipient_authorizer(links),
                     live_delivery_enabled=bool(self.live_grant(store)),
                 )
-                yield store, Reconciler(store, memory), runner
+                yield store, Reconciler(store, memory, cleanup_policy=self.lifecycle_cleanup), runner
 
 
 def public_item(row: dict[str, Any]) -> dict[str, Any]:

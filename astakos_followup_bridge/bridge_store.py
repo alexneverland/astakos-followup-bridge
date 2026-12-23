@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -38,6 +38,21 @@ from .secrets import (
 from .structured_rules import validate_condition_rules
 
 SCHEMA_VERSION = 6
+LIFETIME_MAX_SENDS = 10
+_LIFETIME_MAX_LINEAGE_NODES = 64
+_LIFETIME_MAX_LINEAGE_STEPS = 256
+
+
+@dataclass(frozen=True)
+class LifetimeDeliveryAccount:
+    """Unified lifetime delivery accounting snapshot across all related episode generations."""
+
+    committed_sends: int
+    reserved_attempts: int
+    total_used: int
+    lineage_complete: bool
+    exhausted: bool
+    followup_ids: Tuple[str, ...] = ()
 
 OPEN_STATUSES = frozenset(
     {"proposed", "active", "blocked", "needs_recheck", "needs_rebind_review", "uncertain_sent"}
@@ -53,6 +68,22 @@ LINK_ROLES = frozenset(
 )
 DELIVERY_ATTEMPT_STATUSES = frozenset({"claimed", "sent", "refused", "failed", "uncertain"})
 EVIDENCE_KINDS = frozenset({"late_confirmed_receipt", "late_error_report", "late_timeout_report"})
+
+
+def _is_race_induced_needs_recheck_tx(conn: sqlite3.Connection, followup_id: str) -> bool:
+    """True only when the latest needs_recheck transition was a reconciler REBOUND_UPDATE/REBOUND_MERGE."""
+    ev = conn.execute(
+        """SELECT event_type, actor, old_status FROM followup_events
+           WHERE followup_id = ? AND new_status = 'needs_recheck'
+           ORDER BY id DESC LIMIT 1""",
+        (followup_id,),
+    ).fetchone()
+    return bool(
+        ev is not None
+        and ev["actor"] == "reconciler"
+        and ev["event_type"] in {"REBOUND_UPDATE", "REBOUND_MERGE"}
+        and ev["old_status"] == "active"
+    )
 
 
 def successful_attempt_started_at(conn, followup, recipient):
@@ -716,6 +747,23 @@ class BridgeStore:
                 _apply_migration_v6(conn, now_iso)
 
         self._write_tx("migrate_schema", _migrate)
+        # Idempotent startup compatibility: settle verified legacy uncertain attempts
+        # left behind by origin/main's resolve_uncertain_delivery(confirm_sent).
+        with self._lock:
+            has_legacy_candidate = (
+                self._conn.execute(
+                    """SELECT 1 FROM delivery_attempts da
+                       JOIN followups f ON f.id = da.followup_id
+                       WHERE da.status = 'uncertain' AND f.status = 'completed'
+                       LIMIT 1"""
+                ).fetchone()
+                is not None
+            )
+        if has_legacy_candidate:
+            self._write_tx(
+                "reconcile_legacy_settled_uncertain_attempts",
+                self._reconcile_legacy_settled_uncertain_attempts_tx,
+            )
 
     def get_schema_version(self) -> int:
         self._ensure_open()
@@ -776,6 +824,478 @@ class BridgeStore:
             ),
         )
         return int(cur.lastrowid)
+
+    @staticmethod
+    def _parse_aware_utc(raw: Any) -> Optional[datetime]:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc)
+
+    @classmethod
+    def _verified_legacy_settled_uncertain_attempts_tx(
+        cls,
+        conn: sqlite3.Connection,
+        followup_ids: Sequence[str],
+    ) -> Dict[str, Tuple[str, str, str]]:
+        """Identify legacy origin/main 'uncertain' attempt rows already settled by UNCERTAIN_RESOLVED_SENT.
+
+        Returns {attempt_id: (followup_id, message_id, finished_at_iso)} ONLY when exact persisted
+        receipt evidence proves the reservation was already committed to followups.sends_count.
+        Fails closed on any ambiguity, conflict, or missing proof.
+        """
+        clean_ids = [str(fid).strip() for fid in followup_ids if str(fid or "").strip()]
+        if not clean_ids:
+            return {}
+        ph = ",".join("?" for _ in clean_ids)
+        cand_rows = conn.execute(
+            f"""SELECT attempt_id, followup_id, bound_fact_id, bound_revision,
+                       target_channel, created_at_utc, finished_at_utc
+                FROM delivery_attempts
+                WHERE followup_id IN ({ph}) AND status = 'uncertain'
+                ORDER BY created_at_utc ASC, attempt_id ASC""",
+            clean_ids,
+        ).fetchall()
+        if not cand_rows:
+            return {}
+
+        unc_by_fu: Dict[str, List[sqlite3.Row]] = {}
+        for ar in cand_rows:
+            unc_by_fu.setdefault(str(ar["followup_id"]), []).append(ar)
+
+        verified: Dict[str, Tuple[str, str, str]] = {}
+        for fid, unc_rows in unc_by_fu.items():
+            fu = conn.execute(
+                """SELECT status, sends_count, last_sent_msg_id, last_sent_at_utc,
+                          last_sent_fact_id, last_sent_revision, bound_fact_id,
+                          bound_revision, delivery_channel
+                   FROM followups WHERE id = ?""",
+                (fid,),
+            ).fetchone()
+            if fu is None or str(fu["status"] or "") != "completed":
+                continue
+            if int(fu["sends_count"] or 0) < 1:
+                continue
+            rec_msg = str(fu["last_sent_msg_id"] or "").strip()
+            if not rec_msg:
+                continue
+
+            ev_row = conn.execute(
+                """SELECT ts_utc, detail_json FROM followup_events
+                   WHERE followup_id = ?
+                     AND event_type = 'UNCERTAIN_RESOLVED_SENT'
+                     AND old_status = 'uncertain_sent'
+                     AND new_status = 'completed'
+                   ORDER BY id DESC LIMIT 1""",
+                (fid,),
+            ).fetchone()
+            if ev_row is None:
+                continue
+            try:
+                detail = json.loads(ev_row["detail_json"] or "{}")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(detail, dict):
+                continue
+            if str(detail.get("message_id") or "").strip() != rec_msg:
+                continue
+            # New-format resolutions already record settled_attempt_id; never exempt unrelated rows.
+            if str(detail.get("settled_attempt_id") or "").strip():
+                continue
+
+            already_sent = conn.execute(
+                """SELECT 1 FROM delivery_attempts
+                   WHERE followup_id = ? AND status = 'sent' AND message_id = ?
+                   LIMIT 1""",
+                (fid, rec_msg),
+            ).fetchone()
+            if already_sent is not None:
+                continue
+
+            unc_by_id = {str(ar["attempt_id"]): ar for ar in unc_rows}
+            eff_finished = str(fu["last_sent_at_utc"] or ev_row["ts_utc"] or "").strip()
+            ev_id_raw = detail.get("evidence_id")
+
+            # Case A: explicit receipt evidence_id bound to an exact attempt row.
+            if ev_id_raw is not None:
+                if not (isinstance(ev_id_raw, int) and not isinstance(ev_id_raw, bool) and ev_id_raw > 0):
+                    continue
+                dre = conn.execute(
+                    """SELECT attempt_id, target_channel, message_id
+                       FROM delivery_receipt_evidence
+                       WHERE id = ? AND followup_id = ? AND evidence_kind = 'late_confirmed_receipt'""",
+                    (ev_id_raw, fid),
+                ).fetchone()
+                if dre is None or str(dre["message_id"] or "").strip() != rec_msg:
+                    continue
+                att_id = str(dre["attempt_id"] or "").strip()
+                ar = unc_by_id.get(att_id)
+                if ar is None:
+                    continue
+                if str(dre["target_channel"] or "").strip().lower() != str(ar["target_channel"] or "").strip().lower():
+                    continue
+                verified[att_id] = (fid, rec_msg, eff_finished)
+                continue
+
+            # Case B: legacy direct message_id resolution (no evidence_id recorded in event detail).
+            dre_matches = conn.execute(
+                """SELECT DISTINCT attempt_id, target_channel
+                   FROM delivery_receipt_evidence
+                   WHERE followup_id = ? AND evidence_kind = 'late_confirmed_receipt' AND message_id = ?""",
+                (fid, rec_msg),
+            ).fetchall()
+            matched_ids = [
+                str(r["attempt_id"] or "").strip()
+                for r in dre_matches
+                if str(r["attempt_id"] or "").strip() in unc_by_id
+                and str(r["target_channel"] or "").strip().lower()
+                == str(unc_by_id[str(r["attempt_id"] or "").strip()]["target_channel"] or "").strip().lower()
+            ]
+            if dre_matches:
+                unique_ids = sorted(set(matched_ids))
+                if len(unique_ids) == 1:
+                    verified[unique_ids[0]] = (fid, rec_msg, eff_finished)
+                continue
+
+            if len(unc_rows) != 1:
+                continue
+            ar = unc_rows[0]
+            exp_fact_id = str(fu["last_sent_fact_id"] or fu["bound_fact_id"] or "")
+            exp_rev = fu["last_sent_revision"] if fu["last_sent_revision"] is not None else fu["bound_revision"]
+            if exp_rev is None:
+                continue
+            if str(ar["bound_fact_id"] or "") != exp_fact_id:
+                continue
+            if int(ar["bound_revision"]) != int(exp_rev):
+                continue
+            if str(ar["target_channel"] or "").strip().lower() != str(fu["delivery_channel"] or "").strip().lower():
+                continue
+            ev_dt = cls._parse_aware_utc(ev_row["ts_utc"])
+            att_dt = cls._parse_aware_utc(ar["created_at_utc"])
+            if ev_dt is None or att_dt is None or ev_dt < att_dt:
+                continue
+            att_id = str(ar["attempt_id"])
+            verified[att_id] = (fid, rec_msg, eff_finished)
+
+        return verified
+
+    @classmethod
+    def _reconcile_legacy_settled_uncertain_attempts_tx(cls, conn: sqlite3.Connection) -> int:
+        rows = conn.execute(
+            """SELECT DISTINCT da.followup_id
+               FROM delivery_attempts da
+               JOIN followups f ON f.id = da.followup_id
+               WHERE da.status = 'uncertain' AND f.status = 'completed'"""
+        ).fetchall()
+        if not rows:
+            return 0
+        verified = cls._verified_legacy_settled_uncertain_attempts_tx(
+            conn, [str(r["followup_id"]) for r in rows]
+        )
+        settled = 0
+        for att_id, (fid, rec_msg, eff_ts) in verified.items():
+            upd = conn.execute(
+                """UPDATE delivery_attempts
+                   SET status = 'sent',
+                       message_id = ?,
+                       finished_at_utc = COALESCE(finished_at_utc, ?)
+                   WHERE attempt_id = ? AND followup_id = ? AND status = 'uncertain'""",
+                (rec_msg, eff_ts, att_id, fid),
+            )
+            settled += int(upd.rowcount or 0)
+        return settled
+
+    @classmethod
+    def _lifetime_delivery_account_tx(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        owner_user_id: str,
+        delivery_channel: str,
+        dedup_key: str = "",
+        predecessor_followup_id: Optional[str] = None,
+        followup_id: Optional[str] = None,
+        authorized_attempt: Optional[Tuple[str, str, str, int]] = None,
+    ) -> LifetimeDeliveryAccount:
+        """Compute unified committed + reserved delivery count across all related generations.
+
+        Fails closed (lineage_complete=False, exhausted=True) on truncation, corrupt condition_json,
+        or dangling predecessor_followup_id references. Exempts at most one exact verified claimed
+        reservation when called from post-claim verification.
+        """
+        seen: Dict[str, int] = {}
+        seen_dedup_keys: set[str] = set()
+        seen_children_of: set[str] = set()
+        seen_preds: set[str] = set()
+        queue: List[Tuple[str, str]] = []
+        lineage_complete = True
+
+        def _parse_cond(raw: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
+            if raw is None or raw == "":
+                return {}, True
+            if isinstance(raw, dict):
+                return raw, True
+            if not isinstance(raw, str):
+                return None, False
+            try:
+                obj = json.loads(raw)
+            except (ValueError, TypeError):
+                return None, False
+            if not isinstance(obj, dict):
+                return None, False
+            return obj, True
+
+        def _enqueue_from_row(r: sqlite3.Row) -> None:
+            nonlocal lineage_complete
+            rid = str(r["id"])
+            if rid in seen:
+                return
+            if len(seen) >= _LIFETIME_MAX_LINEAGE_NODES:
+                lineage_complete = False
+                return
+            seen[rid] = max(0, int(r["sends_count"] or 0))
+            rdk = str(r["dedup_key"] or "").strip() if "dedup_key" in r.keys() else ""
+            if rdk and rdk not in seen_dedup_keys:
+                seen_dedup_keys.add(rdk)
+                queue.append(("dk", rdk))
+            c_obj, ok_cond = _parse_cond(r["condition_json"])
+            if not ok_cond or c_obj is None:
+                lineage_complete = False
+            else:
+                raw_pred = c_obj.get("predecessor_followup_id")
+                if raw_pred is not None and not isinstance(raw_pred, str):
+                    lineage_complete = False
+                else:
+                    pred = str(raw_pred or "").strip()
+                    if pred and pred not in seen and pred not in seen_preds:
+                        seen_preds.add(pred)
+                        queue.append(("pred", pred))
+            if rid not in seen_children_of:
+                seen_children_of.add(rid)
+                queue.append(("child", rid))
+
+        clean_fid = str(followup_id or "").strip()
+        if clean_fid:
+            r0 = conn.execute(
+                """SELECT id, dedup_key, sends_count, condition_json FROM followups
+                   WHERE id = ? AND profile_id = ? AND owner_user_id = ? AND delivery_channel = ?""",
+                (clean_fid, profile_id, owner_user_id, delivery_channel),
+            ).fetchone()
+            if r0 is not None:
+                _enqueue_from_row(r0)
+
+        clean_dk = str(dedup_key or "").strip()
+        if clean_dk and clean_dk not in seen_dedup_keys:
+            seen_dedup_keys.add(clean_dk)
+            queue.append(("dk", clean_dk))
+
+        clean_pred0 = str(predecessor_followup_id or "").strip()
+        if clean_pred0 and clean_pred0 not in seen and clean_pred0 not in seen_preds:
+            seen_preds.add(clean_pred0)
+            queue.append(("pred", clean_pred0))
+
+        steps = 0
+        while queue and steps < _LIFETIME_MAX_LINEAGE_STEPS:
+            kind, target = queue.pop(0)
+            steps += 1
+            if kind == "dk":
+                rows = conn.execute(
+                    """SELECT id, dedup_key, sends_count, condition_json FROM followups
+                       WHERE profile_id = ? AND owner_user_id = ? AND delivery_channel = ? AND dedup_key = ?""",
+                    (profile_id, owner_user_id, delivery_channel, target),
+                ).fetchall()
+                for r in rows:
+                    _enqueue_from_row(r)
+                    if not lineage_complete and len(seen) >= _LIFETIME_MAX_LINEAGE_NODES:
+                        break
+            elif kind == "pred":
+                if target in seen:
+                    continue
+                r = conn.execute(
+                    """SELECT id, dedup_key, sends_count, condition_json FROM followups
+                       WHERE id = ? AND profile_id = ? AND owner_user_id = ? AND delivery_channel = ?""",
+                    (target, profile_id, owner_user_id, delivery_channel),
+                ).fetchone()
+                if r is None:
+                    # Missing/dangling predecessor cannot prove full history -> fail closed.
+                    lineage_complete = False
+                else:
+                    _enqueue_from_row(r)
+            elif kind == "child":
+                try:
+                    crows = conn.execute(
+                        """SELECT id, dedup_key, sends_count, condition_json FROM followups
+                           WHERE profile_id = ? AND owner_user_id = ? AND delivery_channel = ?
+                             AND json_extract(condition_json, '$.predecessor_followup_id') = ?""",
+                        (profile_id, owner_user_id, delivery_channel, target),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    crows = []
+                    all_rows = conn.execute(
+                        """SELECT id, dedup_key, sends_count, condition_json FROM followups
+                           WHERE profile_id = ? AND owner_user_id = ? AND delivery_channel = ?""",
+                        (profile_id, owner_user_id, delivery_channel),
+                    ).fetchall()
+                    for ar in all_rows:
+                        c_obj, ok_cond = _parse_cond(ar["condition_json"])
+                        if not ok_cond or c_obj is None:
+                            lineage_complete = False
+                            continue
+                        if str(c_obj.get("predecessor_followup_id") or "").strip() == target:
+                            crows.append(ar)
+                for cr in crows:
+                    _enqueue_from_row(cr)
+                    if not lineage_complete and len(seen) >= _LIFETIME_MAX_LINEAGE_NODES:
+                        break
+
+        if queue:
+            lineage_complete = False
+
+        committed_sends = sum(seen.values())
+        reserved_attempts = 0
+        if seen:
+            ids = list(seen.keys())
+            ph = ",".join("?" for _ in ids)
+            att_rows = conn.execute(
+                f"""SELECT attempt_id, followup_id, status, worker_id, lease_generation
+                    FROM delivery_attempts
+                    WHERE followup_id IN ({ph}) AND status IN ('claimed', 'uncertain')""",
+                ids,
+            ).fetchall()
+            legacy_settled = cls._verified_legacy_settled_uncertain_attempts_tx(conn, ids)
+            exempted = False
+            auth_att_id = auth_fu_id = auth_worker = ""
+            auth_gen = -1
+            if authorized_attempt is not None:
+                auth_att_id = str(authorized_attempt[0] or "").strip()
+                auth_fu_id = str(authorized_attempt[1] or "").strip()
+                auth_worker = str(authorized_attempt[2] or "").strip()
+                auth_gen = int(authorized_attempt[3])
+            for ar in att_rows:
+                ar_status = str(ar["status"] or "")
+                ar_att_id = str(ar["attempt_id"] or "")
+                if (
+                    authorized_attempt is not None
+                    and not exempted
+                    and ar_status == "claimed"
+                    and ar_att_id == auth_att_id
+                    and str(ar["followup_id"] or "") == auth_fu_id
+                    and str(ar["worker_id"] or "").strip() == auth_worker
+                    and int(ar["lease_generation"] or 0) == auth_gen
+                ):
+                    exempted = True
+                    continue
+                if ar_status == "uncertain" and ar_att_id in legacy_settled:
+                    continue
+                reserved_attempts += 1
+
+        total_used = committed_sends + reserved_attempts
+        exhausted = (not lineage_complete) or (total_used >= LIFETIME_MAX_SENDS)
+        return LifetimeDeliveryAccount(
+            committed_sends=committed_sends,
+            reserved_attempts=reserved_attempts,
+            total_used=total_used,
+            lineage_complete=lineage_complete,
+            exhausted=exhausted,
+            followup_ids=tuple(sorted(seen.keys())),
+        )
+
+    @classmethod
+    def _cumulative_lifetime_sends_tx(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        owner_user_id: str,
+        delivery_channel: str,
+        dedup_key: str,
+        predecessor_followup_id: Optional[str] = None,
+        followup_id: Optional[str] = None,
+        authorized_attempt: Optional[Tuple[str, str, str, int]] = None,
+    ) -> int:
+        """Compatibility wrapper over _lifetime_delivery_account_tx; fails closed on incomplete lineage."""
+        acct = cls._lifetime_delivery_account_tx(
+            conn,
+            profile_id=profile_id,
+            owner_user_id=owner_user_id,
+            delivery_channel=delivery_channel,
+            dedup_key=dedup_key,
+            predecessor_followup_id=predecessor_followup_id,
+            followup_id=followup_id,
+            authorized_attempt=authorized_attempt,
+        )
+        return max(LIFETIME_MAX_SENDS, acct.total_used) if not acct.lineage_complete else acct.total_used
+
+    def get_lifetime_delivery_account(
+        self,
+        fu: Mapping[str, Any],
+        *,
+        ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
+        authorized_attempt: Optional[Tuple[str, str, str, int]] = None,
+    ) -> LifetimeDeliveryAccount:
+        """Read-only unified lifetime delivery account authorized against the persisted follow-up."""
+        self._ensure_open()
+        fid = str(fu.get("id") or "").strip() if isinstance(fu, Mapping) else ""
+        if not fid or not ctx.profile_id or not ctx.owner_user_id:
+            return LifetimeDeliveryAccount(0, 0, 0, False, True, ())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM followups WHERE id = ?",
+                (fid,),
+            ).fetchone()
+            if row is None:
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, ())
+            persisted = self._row_to_dict(row)
+            ok, _ = can_access_followup(ctx, persisted, channel=channel)
+            if not ok:
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, ())
+            try:
+                raw_cond = json.loads(str(row["condition_json"] or "{}"))
+                if not isinstance(raw_cond, dict):
+                    return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,))
+            except (ValueError, TypeError):
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,))
+            raw_pred = raw_cond.get("predecessor_followup_id")
+            if raw_pred is not None and not isinstance(raw_pred, str):
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,))
+            pred_id = str(raw_pred or "").strip() or None
+            return self._lifetime_delivery_account_tx(
+                self._conn,
+                profile_id=str(row["profile_id"] or ""),
+                owner_user_id=str(row["owner_user_id"] or ""),
+                delivery_channel=str(row["delivery_channel"] or ""),
+                dedup_key=str(row["dedup_key"] or ""),
+                predecessor_followup_id=pred_id,
+                followup_id=fid,
+                authorized_attempt=authorized_attempt,
+            )
+
+    def get_cumulative_lifetime_sends(
+        self,
+        fu: Mapping[str, Any],
+        *,
+        ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
+        authorized_attempt: Optional[Tuple[str, str, str, int]] = None,
+    ) -> int:
+        """Read-only cumulative committed + reserved sends; returns >= LIFETIME_MAX_SENDS if denied or incomplete."""
+        acct = self.get_lifetime_delivery_account(
+            fu,
+            ctx=ctx,
+            channel=channel,
+            authorized_attempt=authorized_attempt,
+        )
+        return max(LIFETIME_MAX_SENDS, acct.total_used) if not acct.lineage_complete else acct.total_used
 
     @staticmethod
     def _verify_fact_optimistic_match(
@@ -1074,6 +1594,18 @@ class BridgeStore:
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             eff_status = initial_status or "active"
+            pred_id_raw = str(cond_obj.get("predecessor_followup_id") or "").strip() or None
+            if actor == "m5_policy" or pred_id_raw:
+                acct = self._lifetime_delivery_account_tx(
+                    conn,
+                    profile_id=ctx.profile_id,
+                    owner_user_id=ctx.owner_user_id,
+                    delivery_channel=deliv_ch,
+                    dedup_key=eff_dedup,
+                    predecessor_followup_id=pred_id_raw,
+                )
+                if not acct.lineage_complete or acct.total_used + max_sends > LIFETIME_MAX_SENDS:
+                    return {"status": "rejected", "reason": "lifetime_send_limit_reached"}
             if dependency_followup_id:
                 dep_row = conn.execute(
                     "SELECT * FROM followups WHERE id = ?",
@@ -1592,6 +2124,9 @@ class BridgeStore:
         scheduled_review: Optional[bool] = None,
         condition: Optional[Dict[str, Any]] = None,
         now: Optional[datetime] = None,
+        verify_bound_fact_unchanged: bool = False,
+        expected_fact_snapshot: Optional[Mapping[str, Any]] = None,
+        astakos_client: Optional[AstakosReadOnlyClient] = None,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         if _candidate_transaction is not None and (
@@ -1654,6 +2189,41 @@ class BridgeStore:
             old_status = cur["status"]
             if old_status in TERMINAL_STATUSES:
                 return {"status": "rejected", "reason": f"terminal_status_immutable:{old_status}"}
+            if verify_bound_fact_unchanged:
+                verifier = self._resolve_astakos_client(astakos_client)
+                if verifier is None:
+                    return {"status": "rejected", "reason": "astakos_verifier_required"}
+                live_snap = verifier.get_fact_lineage_snapshot(
+                    str(cur["bound_fact_id"]),
+                    ctx,
+                    delivery_channel=str(cur["delivery_channel"]),
+                )
+                exp_rev = (
+                    int(expected_fact_snapshot.get("revision") or 0)
+                    if expected_fact_snapshot is not None
+                    else int(cur["bound_revision"])
+                )
+                exp_sha = (
+                    str(expected_fact_snapshot.get("content_sha256") or "")
+                    if expected_fact_snapshot is not None
+                    else str(cur["bound_content_sha256"])
+                )
+                exp_struct_sha = (
+                    str(expected_fact_snapshot.get("structured_sha256") or "")
+                    if expected_fact_snapshot is not None
+                    else str(cur.get("bound_structured_sha256") or "")
+                )
+                if (
+                    live_snap is None
+                    or str(live_snap.get("status") or "") != "active"
+                    or int(live_snap.get("revision") or 0) != exp_rev
+                    or str(live_snap.get("content_sha256") or "") != exp_sha
+                    or (
+                        (expected_fact_snapshot is not None or bool(cur.get("bound_structured_sha256")))
+                        and str(live_snap.get("structured_sha256") or "") != exp_struct_sha
+                    )
+                ):
+                    return {"status": "rejected", "reason": "bound_fact_changed_before_expiry"}
             if (
                 old_status == "uncertain_sent"
                 and new_status != "uncertain_sent"
@@ -1944,7 +2514,7 @@ class BridgeStore:
 
             eff_status = new_status if new_status is not None else old_status
             if extend_send_budget:
-                from .candidate_rules import confirmed_recheck_anchor
+                from .candidate_rules import confirmed_recheck_anchor, confirmed_reschedule_anchor
 
                 if not fu["last_sent_msg_id"] or not fu["last_sent_at_utc"]:
                     return {"status": "rejected", "reason": "invalid_send_budget_extension"}
@@ -1963,24 +2533,64 @@ class BridgeStore:
                 # structured lineage used by candidate reconciliation.
                 def read_rearm_fact(fid):
                     return verifier.get_candidate_fact(
-                        replace(_rearm_scope, fact_ids=frozenset({fid})), fid)
+                        replace(_rearm_scope, fact_ids=frozenset({fid})), fid,
+                        allow_unscoped_lineage=True,
+                    )
 
                 current = read_rearm_fact(auth_id)
                 tick_at = datetime.fromisoformat(now_iso)
-                requested_at = (confirmed_recheck_anchor(
-                                    current, fu, tick_at, read_rearm_fact,
-                                    attempt_started_at=attempt_started_at)
-                                if current is not None
-                                and current["revision"] == auth_rev
-                                and current["structured_sha256"] == auth_struct_sha else None)
-                if (requested_at is None or norm_next_eval is None
-                        or datetime.fromisoformat(norm_next_eval) != max(tick_at, requested_at)):
+                lineage_ok = (
+                    current is not None
+                    and current["revision"] == auth_rev
+                    and current["structured_sha256"] == auth_struct_sha
+                )
+                requested_at = (
+                    confirmed_recheck_anchor(
+                        current, fu, tick_at, read_rearm_fact,
+                        attempt_started_at=attempt_started_at,
+                    )
+                    if lineage_ok else None
+                )
+                reschedule_sig = (
+                    confirmed_reschedule_anchor(
+                        current, fu, tick_at, read_rearm_fact,
+                        attempt_started_at=attempt_started_at,
+                    )
+                    if requested_at is None and lineage_ok else None
+                )
+                if requested_at is not None:
+                    if norm_next_eval is None or datetime.fromisoformat(norm_next_eval) != max(tick_at, requested_at):
+                        return {"status": "rejected", "reason": "invalid_send_budget_extension"}
+                elif reschedule_sig is None or norm_next_eval is None or datetime.fromisoformat(norm_next_eval) < tick_at:
                     return {"status": "rejected", "reason": "invalid_send_budget_extension"}
+            if extend_send_budget:
+                try:
+                    raw_fu_cond_cap = json.loads(fu.get("condition_json") or "{}")
+                    cond_ok = isinstance(raw_fu_cond_cap, dict)
+                    fu_cond_cap = raw_fu_cond_cap if cond_ok else {}
+                except (ValueError, TypeError):
+                    cond_ok = False
+                    fu_cond_cap = {}
+                acct = self._lifetime_delivery_account_tx(
+                    conn,
+                    profile_id=str(fu["profile_id"]),
+                    owner_user_id=str(fu["owner_user_id"]),
+                    delivery_channel=str(fu["delivery_channel"]),
+                    dedup_key=str(fu["dedup_key"]),
+                    predecessor_followup_id=str(fu_cond_cap.get("predecessor_followup_id") or "").strip() or None,
+                    followup_id=str(fu["id"]),
+                )
+                if not cond_ok or acct.exhausted:
+                    return {"status": "rejected", "reason": "invalid_send_budget_extension"}
+            rearm_status_ok = (
+                old_status == "active"
+                or (old_status == "needs_recheck" and actor == "m5_policy" and _is_race_induced_needs_recheck_tx(conn, str(fu["id"])))
+            )
             if extend_send_budget and (
-                old_status != "active" or eff_status != "active"
+                not rearm_status_ok or eff_status != "active"
                 or target.get("verification_state") != "user_confirmed"
                 or int(fu["sends_count"]) != int(fu["max_sends"])
-                or int(fu["max_sends"]) >= 10
+                or int(fu["max_sends"]) >= LIFETIME_MAX_SENDS
                 or not fu["last_sent_revision"] or auth_rev <= int(fu["last_sent_revision"])
                 or auth_id == fu["last_sent_fact_id"]
                 or norm_next_eval is None
@@ -2213,6 +2823,27 @@ class BridgeStore:
                 return {"status": "not_claimed", "reason": "not_due"}
             if d["lease_until_utc"] is not None and d["lease_until_utc"] > now_iso:
                 return {"status": "not_claimed", "reason": "already_leased"}
+            try:
+                _lc = json.loads(d.get("condition_json") or "{}")
+                _lc_ok = isinstance(_lc, dict)
+                _lpred = str(_lc.get("predecessor_followup_id") or "").strip() or None if _lc_ok else None
+            except (ValueError, TypeError):
+                _lc_ok = False
+                _lpred = None
+            if (
+                not _lc_ok
+                or int(d["sends_count"]) >= LIFETIME_MAX_SENDS
+                or self._lifetime_delivery_account_tx(
+                    conn,
+                    profile_id=str(d["profile_id"]),
+                    owner_user_id=str(d["owner_user_id"]),
+                    delivery_channel=str(d["delivery_channel"]),
+                    dedup_key=str(d["dedup_key"]),
+                    predecessor_followup_id=_lpred,
+                    followup_id=followup_id,
+                ).exhausted
+            ):
+                return {"status": "not_claimed", "reason": "lifetime_send_limit_reached"}
 
             quarantined = self._quarantine_orphaned_claimed_attempts_tx(
                 conn,
@@ -2342,6 +2973,27 @@ class BridgeStore:
                     source_channel=caller_ch,
                 )
                 if quarantined is not None:
+                    continue
+                try:
+                    _sc = json.loads(d.get("condition_json") or "{}")
+                    _sc_ok = isinstance(_sc, dict)
+                    _spred = str(_sc.get("predecessor_followup_id") or "").strip() or None if _sc_ok else None
+                except (ValueError, TypeError):
+                    _sc_ok = False
+                    _spred = None
+                if (
+                    not _sc_ok
+                    or int(d["sends_count"]) >= LIFETIME_MAX_SENDS
+                    or self._lifetime_delivery_account_tx(
+                        conn,
+                        profile_id=str(d["profile_id"]),
+                        owner_user_id=str(d["owner_user_id"]),
+                        delivery_channel=str(d["delivery_channel"]),
+                        dedup_key=str(d["dedup_key"]),
+                        predecessor_followup_id=_spred,
+                        followup_id=str(d["id"]),
+                    ).exhausted
+                ):
                     continue
                 new_gen = int(d.get("lease_generation") or 0) + 1
                 cur = conn.execute(
@@ -2600,6 +3252,28 @@ class BridgeStore:
 
             if d["status"] != "active":
                 return {"status": "rejected", "reason": f"followup_not_deliverable:{d['status']}"}
+            if int(d["sends_count"]) >= LIFETIME_MAX_SENDS:
+                return {"status": "rejected", "reason": "lifetime_send_limit_reached"}
+            try:
+                _ac = json.loads(d.get("condition_json") or "{}")
+                _ac_ok = isinstance(_ac, dict)
+                _apred = str(_ac.get("predecessor_followup_id") or "").strip() or None if _ac_ok else None
+            except (ValueError, TypeError):
+                _ac_ok = False
+                _apred = None
+            if (
+                not _ac_ok
+                or self._lifetime_delivery_account_tx(
+                    conn,
+                    profile_id=str(d["profile_id"]),
+                    owner_user_id=str(d["owner_user_id"]),
+                    delivery_channel=str(d["delivery_channel"]),
+                    dedup_key=str(d["dedup_key"]),
+                    predecessor_followup_id=_apred,
+                    followup_id=followup_id,
+                ).exhausted
+            ):
+                return {"status": "rejected", "reason": "lifetime_send_limit_reached"}
             if int(d["sends_count"]) >= int(d["max_sends"]):
                 return {"status": "rejected", "reason": "max_sends_reached"}
             if clean_ch != d["delivery_channel"]:
@@ -3598,7 +4272,72 @@ class BridgeStore:
             ok, auth_err = can_access_followup(ctx, fu, channel=fu["delivery_channel"])
             if not ok:
                 return {"status": "rejected", "reason": auth_err}
-            if str(fu["status"]) != "uncertain_sent":
+            cur_status = str(fu["status"])
+            if cur_status != "uncertain_sent":
+                # Idempotent replay handling for already-settled uncertain receipts/cancellations.
+                if clean_res == "confirm_sent" and cur_status == "completed":
+                    ev_prev = conn.execute(
+                        """SELECT ts_utc, detail_json FROM followup_events
+                           WHERE followup_id = ? AND event_type = 'UNCERTAIN_RESOLVED_SENT'
+                             AND old_status = 'uncertain_sent' AND new_status = 'completed'
+                           ORDER BY id DESC LIMIT 1""",
+                        (followup_id,),
+                    ).fetchone()
+                    if ev_prev is not None:
+                        eff_msg_dup = clean_msg
+                        ev_ref_dup: Optional[int] = None
+                        if evidence_id is not None:
+                            ev_row_dup = conn.execute(
+                                """SELECT id, message_id FROM delivery_receipt_evidence
+                                   WHERE id = ? AND followup_id = ? AND evidence_kind = 'late_confirmed_receipt'""",
+                                (int(evidence_id), followup_id),
+                            ).fetchone()
+                            if ev_row_dup is None or not str(ev_row_dup["message_id"] or "").strip():
+                                return {"status": "rejected", "reason": "invalid_or_missing_evidence"}
+                            eff_msg_dup = str(ev_row_dup["message_id"]).strip()
+                            ev_ref_dup = int(ev_row_dup["id"])
+                        recorded_msg = str(fu.get("last_sent_msg_id") or "").strip()
+                        if eff_msg_dup and recorded_msg and eff_msg_dup != recorded_msg:
+                            return {"status": "rejected", "reason": "receipt_conflict"}
+                        # Settle any verified legacy origin/main 'uncertain' attempt row on replay
+                        # without incrementing sends_count or triggering any duplicate send.
+                        legacy_settled = self._verified_legacy_settled_uncertain_attempts_tx(conn, [followup_id])
+                        settled_legacy_id: Optional[str] = None
+                        for att_id, (fid_s, rec_msg_s, eff_ts_s) in legacy_settled.items():
+                            upd = conn.execute(
+                                """UPDATE delivery_attempts
+                                   SET status = 'sent',
+                                       message_id = ?,
+                                       finished_at_utc = COALESCE(finished_at_utc, ?)
+                                   WHERE attempt_id = ? AND followup_id = ? AND status = 'uncertain'""",
+                                (rec_msg_s, eff_ts_s, att_id, fid_s),
+                            )
+                            if upd.rowcount == 1:
+                                settled_legacy_id = att_id
+                        return {
+                            "status": "already_resolved",
+                            "id": followup_id,
+                            "old_status": "completed",
+                            "new_status": "completed",
+                            "message_id": recorded_msg or eff_msg_dup,
+                            "evidence_id": ev_ref_dup,
+                            "sends_count": int(fu.get("sends_count") or 0),
+                            **({"settled_attempt_id": settled_legacy_id} if settled_legacy_id else {}),
+                        }
+                elif clean_res == "cancel" and cur_status == "cancelled":
+                    ev_prev_c = conn.execute(
+                        """SELECT 1 FROM followup_events
+                           WHERE followup_id = ? AND event_type = 'UNCERTAIN_RESOLVED_CANCELLED'
+                           LIMIT 1""",
+                        (followup_id,),
+                    ).fetchone()
+                    if ev_prev_c is not None:
+                        return {
+                            "status": "already_resolved",
+                            "id": followup_id,
+                            "old_status": "cancelled",
+                            "new_status": "cancelled",
+                        }
                 return {"status": "rejected", "reason": "followup_not_uncertain"}
 
             closed_ch = (ctx.verified_channel or ctx.origin_channel or str(fu["delivery_channel"])).strip().lower()
@@ -3640,6 +4379,7 @@ class BridgeStore:
             eff_sent_iso = now_iso
             eff_sent_epoch = now_dt.timestamp()
             ev_ref_id: Optional[int] = None
+            target_attempt_id: Optional[str] = None
             if evidence_id is not None:
                 ev_row = conn.execute(
                     """
@@ -3652,17 +4392,49 @@ class BridgeStore:
                     return {"status": "rejected", "reason": "invalid_or_missing_evidence"}
                 eff_msg = str(ev_row["message_id"]).strip()
                 ev_ref_id = int(ev_row["id"])
+                if str(ev_row["attempt_id"] or "").strip():
+                    att_ev = conn.execute(
+                        "SELECT attempt_id, status FROM delivery_attempts WHERE attempt_id = ? AND followup_id = ?",
+                        (str(ev_row["attempt_id"]).strip(), followup_id),
+                    ).fetchone()
+                    if att_ev is None or str(att_ev["status"]) not in {"uncertain", "sent"}:
+                        return {"status": "rejected", "reason": "invalid_or_missing_evidence"}
+                    if str(att_ev["status"]) == "uncertain":
+                        target_attempt_id = str(att_ev["attempt_id"])
                 if str(ev_row["observed_at_utc"] or "").strip():
                     eff_sent_iso = str(ev_row["observed_at_utc"])
                     try:
                         eff_sent_epoch = datetime.fromisoformat(eff_sent_iso).timestamp()
                     except ValueError:
                         eff_sent_epoch = now_dt.timestamp()
+            else:
+                unc_rows = conn.execute(
+                    "SELECT attempt_id FROM delivery_attempts WHERE followup_id = ? AND status = 'uncertain'",
+                    (followup_id,),
+                ).fetchall()
+                if len(unc_rows) > 1:
+                    return {"status": "rejected", "reason": "multiple_uncertain_attempts_require_evidence"}
+                if len(unc_rows) == 1:
+                    target_attempt_id = str(unc_rows[0]["attempt_id"])
 
             if not eff_msg:
                 return {"status": "rejected", "reason": "message_id_or_evidence_required"}
             if str(fu.get("last_sent_msg_id") or "").strip() == eff_msg:
                 return {"status": "rejected", "reason": "message_already_accounted"}
+
+            if target_attempt_id is not None:
+                att_upd = conn.execute(
+                    """
+                    UPDATE delivery_attempts
+                    SET status = 'sent',
+                        message_id = ?,
+                        finished_at_utc = COALESCE(finished_at_utc, ?)
+                    WHERE attempt_id = ? AND followup_id = ? AND status = 'uncertain'
+                    """,
+                    (eff_msg, eff_sent_iso, target_attempt_id, followup_id),
+                )
+                if att_upd.rowcount != 1:
+                    return {"status": "rejected", "reason": "uncertain_attempt_settlement_conflict"}
 
             conn.execute(
                 """
@@ -3703,6 +4475,7 @@ class BridgeStore:
                 detail={
                     "message_id": eff_msg,
                     "evidence_id": ev_ref_id,
+                    "settled_attempt_id": target_attempt_id,
                     "reason": clean_reason or "uncertain_confirmed_sent",
                 },
                 ts_utc=now_iso,
@@ -3714,6 +4487,7 @@ class BridgeStore:
                 "new_status": "completed",
                 "message_id": eff_msg,
                 "evidence_id": ev_ref_id,
+                "settled_attempt_id": target_attempt_id,
             }
 
         return self._write_tx("resolve_uncertain_delivery", _tx)

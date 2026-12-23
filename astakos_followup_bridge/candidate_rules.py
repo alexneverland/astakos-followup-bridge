@@ -130,6 +130,100 @@ def is_owner_scheduled_recheck(fact):
     return _owner_check_signature(projected) is not None
 
 
+def _primary_schedule_signature(fact):
+    """Extract (category, episode_key, primary_anchors) for an unvetoed pending followup_v1 fact."""
+    groups = candidate_groups((fact or {}).get("structured") or {})
+    if len(groups) != 1:
+        return None
+    cat, data, _ = groups[0]
+    if _non_assertion(fact, data):
+        return None
+    status = token(data.get("status", data.get("state")))
+    if status not in PENDING or not owner_checkin_allowed(fact.get("structured")):
+        return None
+    anchors = {}
+    for key in ("start_at", "due_at", "deadline"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            anchors[key] = val.strip()
+    ev = data.get("event")
+    if isinstance(ev, dict) and isinstance(ev.get("start_at"), str) and ev["start_at"].strip():
+        anchors["event.start_at"] = ev["start_at"].strip()
+    if not anchors:
+        return None
+    episode = str(data.get("episode_key") or "").strip()
+    return (cat, episode, anchors)
+
+
+def is_owner_followup_reschedule(fact):
+    """True when an authorized fact carries an unvetoed owner pending followup_v1 with primary schedule anchors."""
+    if not isinstance(fact, Mapping) or fact.get("verification_state") != "user_confirmed":
+        return False
+    content = fact.get("content")
+    if not isinstance(content, str) or source_veto(content):
+        return False
+    raw_sv = fact.get("structured_value")
+    if not isinstance(raw_sv, Mapping):
+        return False
+    projected = {
+        "structured": project_structure(raw_sv),
+        "markers": list(fact.get("state_markers") or ()),
+    }
+    return _primary_schedule_signature(projected) is not None
+
+
+def confirmed_reschedule_anchor(fact, bound, now, read_parent, *, attempt_started_at):
+    """Verify reciprocal single-parent lineage for a changed primary schedule anchor (start_at/due_at/deadline)."""
+    if fact is None or fact.get("status") != "active" or fact.get("verification_state") != "user_confirmed":
+        return None
+    if fact.get("source_veto") or int(fact["revision"]) <= int(bound["last_sent_revision"] or 0):
+        return None
+    sent_id = bound["last_sent_fact_id"]
+    started_at = _instant(attempt_started_at)
+    if not sent_id or started_at is None:
+        return None
+    new_sig = _primary_schedule_signature(fact)
+    if new_sig is None:
+        return None
+    origin = child = fact
+    same_segment = True
+    seen = {fact["id"]}
+    for _ in range(50):
+        if len(child["parents"]) != 1:
+            return None
+        parent_id = child["parents"][0]
+        if not isinstance(parent_id, str) or not SAFE_ID.fullmatch(parent_id) or parent_id in seen:
+            return None
+        seen.add(parent_id)
+        parent = read_parent(parent_id)
+        if (parent is None or parent["status"] != "superseded"
+                or parent["children"] != [child["id"]]
+                or int(parent["revision"]) >= int(child["revision"])
+                or parent["verification_state"] != "user_confirmed"
+                or parent.get("source_veto")):
+            return None
+        if parent_id == sent_id:
+            if int(parent["revision"]) != int(bound["last_sent_revision"]):
+                return None
+            parent_sig = _primary_schedule_signature(parent)
+            if parent_sig is None or parent_sig[0] != new_sig[0]:
+                return None
+            if parent_sig[1] and new_sig[1] and parent_sig[1] != new_sig[1]:
+                return None
+            if parent_sig[2] == new_sig[2]:
+                return None
+            recorded_at = _instant(origin.get("created_at"))
+            if recorded_at is None or not (started_at <= recorded_at <= now):
+                return None
+            return new_sig
+        if same_segment and _primary_schedule_signature(parent) == new_sig:
+            origin = parent
+        else:
+            same_segment = False
+        child = parent
+    return None
+
+
 def confirmed_recheck_anchor(fact, bound, now, read_parent, *, attempt_started_at):
     """Prove a changed owner check and the durable revision that introduced it.
 
