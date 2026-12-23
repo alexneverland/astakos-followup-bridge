@@ -2560,6 +2560,88 @@ meta_path.write_text(json.dumps({
         self.assertEqual(len(succs), 1, "post-expiry scoped reschedule must create a successor")
         self.assertFalse(any(f["bound_fact_id"] == "f_sc_unrel" for f in self.store.list_followups(ctx=self.ctx)))
 
+    def test_text_only_drift_hold_does_not_auto_reactivate_without_schedule_change(self) -> None:
+        """A REBOUND_UPDATE needs_recheck without a changed schedule or new explicit check stays held."""
+        settings = {
+            "owner_id": "owner_1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True,
+            "automatic_detection": True, "automatic_creation": True, "automatic_enrollment": True,
+            "automatic_include_unscoped": True, "automatic_recheck_hours": {"appointment": 24},
+        }
+        cfg = Companion.load(self.home, lambda k, d=None: settings.get(k, d))
+        interactive_ctx = cfg.interactive_context(
+            "telegram", "dm", "555000111", "agent:main:telegram:dm:555000111", "555000111"
+        )
+        adapter = _MiniMemoryAdapter(self.mem_db, self.astakos)
+        now0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        proc = CandidateProcessor(cfg, interactive_ctx, self.store, adapter, clock=lambda: now0)
+        proc.set_policy(LEVELS["enroll"])
+
+        _insert_fact(
+            self.mem_db, fact_id="f_txt_1", profile_id=self.profile_id, slot_key="ep.txt_hold",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_txt_hold", "start_at": "2026-12-20",
+            }},
+            content="Appt Dec 20 room A", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        proc.tick()
+        fu = next(f for f in self.store.list_followups(ctx=self.ctx) if f["bound_fact_id"] == "f_txt_1")
+
+        # Text-only replacement with IDENTICAL start_at and no explicit check_at -> reconciler emits REBOUND_UPDATE needs_recheck.
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_txt_2', superseded_by_ids_json='[\"f_txt_2\"]' WHERE id='f_txt_1'")
+            c.commit()
+        _insert_fact(
+            self.mem_db, fact_id="f_txt_2", profile_id=self.profile_id, slot_key="ep.txt_hold", revision=2,
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_txt_hold", "start_at": "2026-12-20",
+            }},
+            content="Appt Dec 20 room A updated note", valid_from=utc_now(now0),
+            observed_at=utc_now(now0 + timedelta(minutes=10)), created_at=utc_now(now0 + timedelta(minutes=10)), log_action="UPDATE",
+        )
+        self.reconciler.reconcile(ctx=self.ctx, now=now0 + timedelta(minutes=15))
+        held = self.store.get_followup(fu["id"], ctx=self.ctx)
+        self.assertEqual(held["status"], "needs_recheck")
+
+        # CandidateProcessor MUST preserve needs_recheck because no schedule anchor or explicit check changed.
+        proc.tick()
+        still_held = self.store.get_followup(fu["id"], ctx=self.ctx)
+        self.assertEqual(still_held["status"], "needs_recheck", "text-only drift hold must NOT auto-reactivate")
+
+        # Positive control: a race-induced REBOUND_UPDATE whose replacement adds a new future
+        # explicit check_at DOES recover cleanly to active.
+        _insert_fact(
+            self.mem_db, fact_id="f_chk_1", profile_id=self.profile_id, slot_key="ep.chk_recover",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_chk_recover", "start_at": "2026-12-20",
+            }},
+            content="Appt Dec 20 room B", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        proc.tick()
+        fu_chk = next(f for f in self.store.list_followups(ctx=self.ctx) if f["bound_fact_id"] == "f_chk_1")
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_chk_2', superseded_by_ids_json='[\"f_chk_2\"]' WHERE id='f_chk_1'")
+            c.commit()
+        _insert_fact(
+            self.mem_db, fact_id="f_chk_2", profile_id=self.profile_id, slot_key="ep.chk_recover", revision=2,
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_chk_recover", "start_at": "2026-12-20",
+                "check_at": "2026-12-19T14:00:00+02:00",
+            }},
+            content="Appt Dec 20 check Dec 19 14:00", valid_from=utc_now(now0),
+            observed_at=utc_now(now0 + timedelta(minutes=20)), created_at=utc_now(now0 + timedelta(minutes=20)), log_action="UPDATE",
+        )
+        self.reconciler.reconcile(ctx=self.ctx, now=now0 + timedelta(minutes=25))
+        self.assertEqual(self.store.get_followup(fu_chk["id"], ctx=self.ctx)["status"], "needs_recheck")
+        proc.tick()
+        recovered = self.store.get_followup(fu_chk["id"], ctx=self.ctx)
+        self.assertEqual(recovered["status"], "active", "new explicit future check_at must recover race-induced needs_recheck")
+
 
 if __name__ == "__main__":
     unittest.main()

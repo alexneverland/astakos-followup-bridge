@@ -840,6 +840,37 @@ class CandidateProcessor:
                 return True
         return False
 
+    def _has_changed_explicit_recheck(self, conn, scope, case, bound, fact, decision, now):
+        """Return True iff fact introduces or changes an eligible future explicit check_at/recheck_at."""
+        if (decision.status != "eligible"
+                or not decision.next_at
+                or not decision.binding
+                or decision.binding.get("field_path") not in {"followup_v1.check_at", "followup_v1.recheck_at"}):
+            return False
+        next_dt = _instant(decision.next_at)
+        if next_dt is None or next_dt < now:
+            return False
+        new_groups = candidate_groups((fact or {}).get("structured") or {})
+        if len(new_groups) != 1:
+            return False
+        new_checks = [_instant(new_groups[0][1].get(k)) for k in ("check_at", "recheck_at") if new_groups[0][1].get(k) is not None]
+        if len(new_checks) != 1 or new_checks[0] is None:
+            return False
+        old_fact = self._verified_prior_schedule_fact(conn, scope, case, bound, fact)
+        if old_fact is None and fact["id"] != bound["bound_fact_id"]:
+            old_fact = self._fact(scope, str(bound["bound_fact_id"]), allow_unscoped_lineage=True)
+        if old_fact is None:
+            return False
+        old_groups = candidate_groups(old_fact.get("structured") or {})
+        if len(old_groups) != 1:
+            return False
+        old_checks = [_instant(old_groups[0][1].get(k)) for k in ("check_at", "recheck_at") if old_groups[0][1].get(k) is not None]
+        if not old_checks:
+            return True
+        if len(old_checks) == 1 and old_checks[0] is not None:
+            return new_checks[0] != old_checks[0]
+        return False
+
     def _verify_reschedule_lineage(self, scope, fact, bound, now, *, attempt_started_at):
         """Verify reciprocal single-parent lineage from a post-expiry reschedule back to last_sent_fact_id."""
         sent_id = bound["last_sent_fact_id"]
@@ -1007,9 +1038,14 @@ class CandidateProcessor:
                 updated_cond["event_policy_expiry"] = decision.event_policy_expiry
             else:
                 updated_cond.pop("event_policy_expiry", None)
+            has_verified_schedule_change = bool(
+                self._has_changed_future_schedule(conn, scope, case, bound, fact, decision, now)
+                or self._has_changed_explicit_recheck(conn, scope, case, bound, fact, decision, now)
+            )
             recovering_recheck = bool(
                 bound["status"] == "needs_recheck"
                 and fact.get("verification_state") == "user_confirmed"
+                and has_verified_schedule_change
                 and self._is_race_induced_needs_recheck(conn, scope, state, case, bound)
             )
             target_status = (
