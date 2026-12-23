@@ -1914,22 +1914,33 @@ class TestLifecycleReliability(unittest.TestCase):
             self.assertGreater(datetime.fromisoformat(row["next_eval_at_utc"]), t_resch)
 
     def _build_origin_main_legacy_db(self, target_dir: Path) -> Dict[str, Any]:
-        """Generate a real SQLite schema-v6 database using the actual origin/main BridgeStore code."""
+        """Generate a real SQLite schema-v6 database using the immutable legacy v0.1.0-rc.1 BridgeStore code."""
+        import os
         import shutil
         import subprocess
         import sys
         import tarfile
 
-        repo_root = Path(__file__).resolve().parent.parent
-        archive_dir = target_dir / "origin_main_src"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        tar_path = target_dir / "origin_main.tar"
-        subprocess.run(
-            ["git", "-C", str(repo_root), "archive", "--format=tar", "-o", str(tar_path), "origin/main", "astakos_followup_bridge"],
-            check=True,
-        )
-        with tarfile.open(tar_path, "r:") as tf:
-            tf.extractall(archive_dir)
+        legacy_commit = "7874b5546acc9f2281f66cdd94f27c6ad4798eec"
+        legacy_src_env = os.environ.get("ASTAKOS_LEGACY_BRIDGE_SRC")
+        if legacy_src_env:
+            legacy_src = Path(legacy_src_env)
+            if not (legacy_src / "astakos_followup_bridge" / "bridge_store.py").is_file():
+                raise FileNotFoundError(
+                    f"ASTAKOS_LEGACY_BRIDGE_SRC missing astakos_followup_bridge/bridge_store.py: {legacy_src}"
+                )
+        else:
+            repo_root = Path(__file__).resolve().parent.parent
+            archive_dir = target_dir / "origin_main_src"
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            tar_path = target_dir / "origin_main.tar"
+            subprocess.run(
+                ["git", "-C", str(repo_root), "archive", "--format=tar", "-o", str(tar_path), legacy_commit, "astakos_followup_bridge"],
+                check=True,
+            )
+            with tarfile.open(tar_path, "r:") as tf:
+                tf.extractall(archive_dir)
+            legacy_src = archive_dir
 
         legacy_mem_db = target_dir / "legacy_mem.db"
         _create_astakos_db(legacy_mem_db)
@@ -2105,7 +2116,7 @@ meta_path.write_text(json.dumps({
 }), encoding="utf-8")
 """
         subprocess.run(
-            [sys.executable, "-c", script, str(archive_dir), str(db_path), str(legacy_mem_db), str(meta_path)],
+            [sys.executable, "-c", script, str(legacy_src), str(db_path), str(legacy_mem_db), str(meta_path)],
             check=True,
         )
         return json.loads(meta_path.read_text(encoding="utf-8"))
