@@ -1480,7 +1480,7 @@ class CandidateProcessor:
             allow_bound_unscoped = bool(
                 not scope.include_unscoped
                 and bound is not None
-                and bound["status"] in OPEN_STATUSES
+                and bound["status"] in (OPEN_STATUSES | {"expired"})
                 and bound["owner_user_id"] == scope.ctx.owner_user_id
             )
             fact = self._fact(scope, case["source_fact_id"], allow_unscoped_lineage=allow_bound_unscoped)

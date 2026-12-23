@@ -2466,6 +2466,100 @@ meta_path.write_text(json.dumps({
                 row2 = self.store.get_followup(fid, ctx=self.ctx)
                 self.assertEqual(row2["status"], "expired", f"{label} should expire cleanly after drift refresh")
 
+    def test_sweep_preserves_expired_tracked_unscoped_fact_for_reschedule(self) -> None:
+        """With automatic_include_unscoped=False, expired tracked unscoped lineages become stale (not revoked)."""
+        settings = {
+            "owner_id": "owner_1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True,
+            "automatic_detection": True, "automatic_creation": True, "automatic_enrollment": True,
+            "automatic_include_unscoped": False, "automatic_recheck_hours": {"appointment": 24},
+        }
+        cfg = Companion.load(self.home, lambda k, d=None: settings.get(k, d))
+        interactive_ctx = cfg.interactive_context(
+            "telegram", "dm", "555000111", "agent:main:telegram:dm:555000111", "555000111"
+        )
+        adapter = _MiniMemoryAdapter(self.mem_db, self.astakos)
+        now0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        cur_now = [now0]
+        proc = CandidateProcessor(cfg, interactive_ctx, self.store, adapter, clock=lambda: cur_now[0])
+        proc.set_policy(LEVELS["enroll"])
+
+        # Seed a scoped fact and an unrelated unscoped fact (which must remain ignored).
+        _insert_fact(
+            self.mem_db, fact_id="f_sc_unrel", profile_id=self.profile_id,
+            applicable_channel=None, slot_key="ep.unrelated_unscoped",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_unrel_unscoped", "start_at": "2026-12-15",
+            }},
+            content="Unrelated unscoped appt", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        _insert_fact(
+            self.mem_db, fact_id="f_sc_1", profile_id=self.profile_id,
+            applicable_channel="telegram", slot_key="ep.sc_to_unsc",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_sc_to_unsc", "start_at": "2026-12-11",
+            }},
+            content="Scoped appt Dec 11", valid_from=utc_now(now0),
+            observed_at=utc_now(now0), created_at=utc_now(now0), log_action="ADD",
+        )
+        proc.tick()
+        old_fu = next(f for f in self.store.list_followups(ctx=self.ctx) if f["bound_fact_id"] == "f_sc_1")
+        self.assertFalse(any(f["bound_fact_id"] == "f_sc_unrel" for f in self.store.list_followups(ctx=self.ctx)))
+
+        # Supersede scoped fact with an unscoped replacement.
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_sc_2', superseded_by_ids_json='[\"f_sc_2\"]' WHERE id='f_sc_1'")
+            c.commit()
+        _insert_fact(
+            self.mem_db, fact_id="f_sc_2", profile_id=self.profile_id,
+            applicable_channel=None, slot_key="ep.sc_to_unsc", revision=2,
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_sc_to_unsc", "start_at": "2026-12-11",
+            }},
+            content="Unscoped appt Dec 11", valid_from=utc_now(now0),
+            observed_at=utc_now(now0 + timedelta(hours=1)), created_at=utc_now(now0 + timedelta(hours=1)), log_action="UPDATE",
+        )
+        cur_now[0] = now0 + timedelta(hours=1)
+        proc.tick()
+        self.assertEqual(self.store.get_followup(old_fu["id"], ctx=self.ctx)["bound_fact_id"], "f_sc_2")
+
+        # Expire after event_policy boundary, then run sweep.
+        self._record_sent(old_fu["id"], "f_sc_2", now0 + timedelta(hours=2), rev=2, msg_id="tg-sc-1")
+        cur_now[0] = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        self.reconciler.reconcile(ctx=self.ctx, now=cur_now[0])
+        self.assertEqual(self.store.get_followup(old_fu["id"], ctx=self.ctx)["status"], "expired")
+        proc.tick()
+        with self.store._lock:
+            case_row = self.store._conn.execute(
+                "SELECT decision FROM candidate_cases WHERE followup_id = ?", (old_fu["id"],)
+            ).fetchone()
+        self.assertIsNotNone(case_row)
+        self.assertEqual(case_row["decision"], "stale", "expired tracked unscoped case must stay stale, not revoked")
+
+        # Future scoped reschedule creates a bounded successor cleanly.
+        t_resch = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+        with closing(sqlite3.connect(str(self.mem_db))) as c:
+            c.execute("UPDATE facts SET status='superseded', superseded_by='f_sc_3', superseded_by_ids_json='[\"f_sc_3\"]' WHERE id='f_sc_2'")
+            c.commit()
+        _insert_fact(
+            self.mem_db, fact_id="f_sc_3", profile_id=self.profile_id,
+            applicable_channel="telegram", slot_key="ep.sc_to_unsc", revision=3,
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "ep_sc_to_unsc", "start_at": "2026-12-20",
+            }},
+            content="Scoped appt rescheduled Dec 20", valid_from=utc_now(t_resch),
+            observed_at=utc_now(t_resch), created_at=utc_now(t_resch), log_action="UPDATE",
+        )
+        cur_now[0] = t_resch
+        proc.tick()
+        succs = [f for f in self.store.list_followups(ctx=self.ctx) if f["bound_fact_id"] == "f_sc_3" and f["status"] == "active"]
+        self.assertEqual(len(succs), 1, "post-expiry scoped reschedule must create a successor")
+        self.assertFalse(any(f["bound_fact_id"] == "f_sc_unrel" for f in self.store.list_followups(ctx=self.ctx)))
+
 
 if __name__ == "__main__":
     unittest.main()
