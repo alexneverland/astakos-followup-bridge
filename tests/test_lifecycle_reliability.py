@@ -2320,6 +2320,152 @@ meta_path.write_text(json.dumps({
             finally:
                 rep_store.close()
 
+    def test_lifetime_delivery_account_enforces_persisted_authorization(self) -> None:
+        """Foreign/unverified/cross-profile/channel-mismatched callers fail closed and cannot spoof mapping fields."""
+        t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        _insert_fact(
+            self.mem_db,
+            fact_id="f_auth_acct",
+            profile_id=self.profile_id,
+            owner_user_id="owner_1",
+            visibility="user_private",
+            applicable_channel="telegram",
+            origin_channel="telegram",
+            slot_key="ep.auth_acct",
+            content="Private telegram followup",
+            valid_from=utc_now(t0),
+            observed_at=utc_now(t0),
+            created_at=utc_now(t0),
+        )
+        created = self.store.create_followup(
+            ctx=self.ctx,
+            fact_id="f_auth_acct",
+            title="Private TG followup",
+            trigger_kind="scheduled_recheck",
+            delivery_channel="telegram",
+            timezone_name="Europe/Athens",
+            next_eval_at=utc_now(t0 + timedelta(days=2)),
+            max_sends=1,
+            dedup_key="dk-auth-acct",
+            initial_status="active",
+            astakos_client=self.astakos,
+            now=t0,
+            condition={"recipient": "telegram:555000111"},
+        )
+        self.assertEqual(created["status"], "created")
+        fid = created["id"]
+        with self.store._lock:
+            self.store._conn.execute("UPDATE followups SET sends_count = 3 WHERE id = ?", (fid,))
+            self.store._conn.commit()
+        persisted = self.store.get_followup(fid, ctx=self.ctx)
+        assert persisted is not None
+
+        # Authorized caller sees exact persisted count.
+        ok_acct = self.store.get_lifetime_delivery_account(persisted, ctx=self.ctx)
+        self.assertTrue(ok_acct.lineage_complete)
+        self.assertEqual(ok_acct.committed_sends, 3)
+        self.assertEqual(ok_acct.total_used, 3)
+        self.assertEqual(self.store.get_cumulative_lifetime_sends(persisted, ctx=self.ctx), 3)
+
+        # Spoofed caller-supplied mapping fields cannot override persisted DB row.
+        spoofed = dict(persisted)
+        spoofed["dedup_key"] = "dk-nonexistent"
+        spoofed["owner_user_id"] = "foreign-owner"
+        spoofed["condition"] = {}
+        spoofed["condition_json"] = "{}"
+        sp_acct = self.store.get_lifetime_delivery_account(spoofed, ctx=self.ctx)
+        self.assertTrue(sp_acct.lineage_complete)
+        self.assertEqual(sp_acct.committed_sends, 3)
+
+        denied_ctxs = [
+            BridgeAccessContext(profile_id=self.profile_id, owner_user_id="foreign-owner", verified_channel=None, origin_channel="telegram"),
+            BridgeAccessContext(profile_id=self.profile_id, owner_user_id="foreign-owner", verified_channel="telegram", origin_channel="telegram"),
+            BridgeAccessContext(profile_id=self.profile_id, owner_user_id="owner_1", verified_channel=None, origin_channel="telegram"),
+            BridgeAccessContext(profile_id="other-profile", owner_user_id="owner_1", verified_channel="telegram", origin_channel="telegram"),
+            BridgeAccessContext(profile_id=self.profile_id, owner_user_id="owner_1", verified_channel="desktop", origin_channel="desktop"),
+        ]
+        from astakos_followup_bridge.bridge_store import LIFETIME_MAX_SENDS
+        for bad_ctx in denied_ctxs:
+            acct = self.store.get_lifetime_delivery_account(persisted, ctx=bad_ctx)
+            self.assertFalse(acct.lineage_complete)
+            self.assertTrue(acct.exhausted)
+            self.assertEqual(acct.followup_ids, ())
+            self.assertEqual((acct.committed_sends, acct.reserved_attempts, acct.total_used), (0, 0, 0))
+            self.assertGreaterEqual(self.store.get_cumulative_lifetime_sends(persisted, ctx=bad_ctx), LIFETIME_MAX_SENDS)
+
+        # Explicit channel mismatch fails closed too.
+        ch_acct = self.store.get_lifetime_delivery_account(persisted, ctx=self.ctx, channel="desktop")
+        self.assertFalse(ch_acct.lineage_complete)
+        self.assertEqual(ch_acct.followup_ids, ())
+
+    def test_existing_same_id_drift_reconciles_before_expiry_without_livelock(self) -> None:
+        """Already-drifted active bound facts reconcile/rebind cleanly before expiry instead of looping forever."""
+        t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        for label, deadline_dt, valid_until_dt, policy_exp_dt in (
+            ("deadline", t0 + timedelta(days=2), None, None),
+            ("valid_until", None, t0 + timedelta(days=2), None),
+            ("event_policy", None, None, t0 + timedelta(days=2)),
+        ):
+            fact_id = f"f_drift_exp_{label}"
+            _insert_fact(
+                self.mem_db,
+                fact_id=fact_id,
+                profile_id=self.profile_id,
+                owner_user_id="owner_1",
+                visibility="user_private",
+                applicable_channel="telegram",
+                origin_channel="telegram",
+                slot_key=f"ep.drift_{label}",
+                content=f"Drift expiry {label} v1",
+                valid_from=utc_now(t0),
+                valid_until=utc_now(valid_until_dt) if valid_until_dt is not None else None,
+                observed_at=utc_now(t0),
+                created_at=utc_now(t0),
+            )
+            cond: Dict[str, Any] = {"recipient": "telegram:555000111"}
+            if policy_exp_dt is not None:
+                cond["event_policy_expiry"] = utc_now(policy_exp_dt)
+            created = self.store.create_followup(
+                ctx=self.ctx,
+                fact_id=fact_id,
+                title=f"Drift {label}",
+                trigger_kind="deadline_no_reply" if deadline_dt is not None else "scheduled_recheck",
+                delivery_channel="telegram",
+                timezone_name="Europe/Athens",
+                next_eval_at=utc_now(t0 + timedelta(days=1)),
+                deadline=utc_now(deadline_dt) if deadline_dt is not None else None,
+                max_sends=1,
+                dedup_key=f"dk-drift-{label}",
+                initial_status="active",
+                astakos_client=self.astakos,
+                now=t0,
+                condition=cond,
+            )
+            self.assertEqual(created["status"], "created", created)
+            fid = created["id"]
+
+            # Simulate an in-place Memory revision & content update before reconciliation runs past expiry.
+            new_sha_content = f"Drift expiry {label} v2"
+            with closing(sqlite3.connect(str(self.mem_db))) as mc:
+                mc.execute(
+                    "UPDATE facts SET revision = 2, content = ?, updated_at = ? WHERE id = ?",
+                    (new_sha_content, utc_now(t0 + timedelta(hours=12)), fact_id),
+                )
+                mc.commit()
+
+            t_past = t0 + timedelta(days=3)
+            rep1 = self.reconciler.reconcile(ctx=self.ctx, now=t_past)
+            self.assertEqual(rep1.errors, [], f"{label} pass 1 errors: {rep1.errors}")
+            row1 = self.store.get_followup(fid, ctx=self.ctx)
+            if label == "valid_until":
+                self.assertEqual(row1["status"], "expired", f"{label} should expire cleanly against fresh snapshot")
+            else:
+                self.assertEqual(int(row1["bound_revision"]), 2, f"{label} binding should refresh on pass 1")
+                rep2 = self.reconciler.reconcile(ctx=self.ctx, now=t_past)
+                self.assertEqual(rep2.errors, [], f"{label} pass 2 errors: {rep2.errors}")
+                row2 = self.store.get_followup(fid, ctx=self.ctx)
+                self.assertEqual(row2["status"], "expired", f"{label} should expire cleanly after drift refresh")
+
 
 if __name__ == "__main__":
     unittest.main()

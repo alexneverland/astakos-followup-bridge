@@ -1240,32 +1240,43 @@ class BridgeStore:
         fu: Mapping[str, Any],
         *,
         ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
         authorized_attempt: Optional[Tuple[str, str, str, int]] = None,
     ) -> LifetimeDeliveryAccount:
-        """Read-only unified lifetime delivery account across all related episode generations."""
-        fid = str(fu.get("id") or "").strip()
-        cond = fu.get("condition")
-        if not isinstance(cond, Mapping):
-            try:
-                raw = json.loads(str(fu.get("condition_json") or "{}"))
-                if not isinstance(raw, dict):
-                    return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,) if fid else ())
-                cond = raw
-            except (ValueError, TypeError):
-                return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,) if fid else ())
-        raw_pred = cond.get("predecessor_followup_id")
-        if raw_pred is not None and not isinstance(raw_pred, str):
-            return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,) if fid else ())
-        pred_id = str(raw_pred or "").strip() or None
+        """Read-only unified lifetime delivery account authorized against the persisted follow-up."""
+        self._ensure_open()
+        fid = str(fu.get("id") or "").strip() if isinstance(fu, Mapping) else ""
+        if not fid or not ctx.profile_id or not ctx.owner_user_id:
+            return LifetimeDeliveryAccount(0, 0, 0, False, True, ())
         with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM followups WHERE id = ?",
+                (fid,),
+            ).fetchone()
+            if row is None:
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, ())
+            persisted = self._row_to_dict(row)
+            ok, _ = can_access_followup(ctx, persisted, channel=channel)
+            if not ok:
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, ())
+            try:
+                raw_cond = json.loads(str(row["condition_json"] or "{}"))
+                if not isinstance(raw_cond, dict):
+                    return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,))
+            except (ValueError, TypeError):
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,))
+            raw_pred = raw_cond.get("predecessor_followup_id")
+            if raw_pred is not None and not isinstance(raw_pred, str):
+                return LifetimeDeliveryAccount(0, 0, 0, False, True, (fid,))
+            pred_id = str(raw_pred or "").strip() or None
             return self._lifetime_delivery_account_tx(
                 self._conn,
-                profile_id=str(fu.get("profile_id") or ctx.profile_id),
-                owner_user_id=str(fu.get("owner_user_id") or ctx.owner_user_id),
-                delivery_channel=str(fu.get("delivery_channel") or ""),
-                dedup_key=str(fu.get("dedup_key") or ""),
+                profile_id=str(row["profile_id"] or ""),
+                owner_user_id=str(row["owner_user_id"] or ""),
+                delivery_channel=str(row["delivery_channel"] or ""),
+                dedup_key=str(row["dedup_key"] or ""),
                 predecessor_followup_id=pred_id,
-                followup_id=fid or None,
+                followup_id=fid,
                 authorized_attempt=authorized_attempt,
             )
 
@@ -1274,10 +1285,16 @@ class BridgeStore:
         fu: Mapping[str, Any],
         *,
         ctx: BridgeAccessContext,
+        channel: Optional[str] = None,
         authorized_attempt: Optional[Tuple[str, str, str, int]] = None,
     ) -> int:
-        """Read-only cumulative committed + reserved sends; returns >= LIFETIME_MAX_SENDS if lineage incomplete."""
-        acct = self.get_lifetime_delivery_account(fu, ctx=ctx, authorized_attempt=authorized_attempt)
+        """Read-only cumulative committed + reserved sends; returns >= LIFETIME_MAX_SENDS if denied or incomplete."""
+        acct = self.get_lifetime_delivery_account(
+            fu,
+            ctx=ctx,
+            channel=channel,
+            authorized_attempt=authorized_attempt,
+        )
         return max(LIFETIME_MAX_SENDS, acct.total_used) if not acct.lineage_complete else acct.total_used
 
     @staticmethod
@@ -2108,6 +2125,7 @@ class BridgeStore:
         condition: Optional[Dict[str, Any]] = None,
         now: Optional[datetime] = None,
         verify_bound_fact_unchanged: bool = False,
+        expected_fact_snapshot: Optional[Mapping[str, Any]] = None,
         astakos_client: Optional[AstakosReadOnlyClient] = None,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
@@ -2180,14 +2198,29 @@ class BridgeStore:
                     ctx,
                     delivery_channel=str(cur["delivery_channel"]),
                 )
+                exp_rev = (
+                    int(expected_fact_snapshot.get("revision") or 0)
+                    if expected_fact_snapshot is not None
+                    else int(cur["bound_revision"])
+                )
+                exp_sha = (
+                    str(expected_fact_snapshot.get("content_sha256") or "")
+                    if expected_fact_snapshot is not None
+                    else str(cur["bound_content_sha256"])
+                )
+                exp_struct_sha = (
+                    str(expected_fact_snapshot.get("structured_sha256") or "")
+                    if expected_fact_snapshot is not None
+                    else str(cur.get("bound_structured_sha256") or "")
+                )
                 if (
                     live_snap is None
                     or str(live_snap.get("status") or "") != "active"
-                    or int(live_snap.get("revision") or 0) != int(cur["bound_revision"])
-                    or str(live_snap.get("content_sha256") or "") != str(cur["bound_content_sha256"])
+                    or int(live_snap.get("revision") or 0) != exp_rev
+                    or str(live_snap.get("content_sha256") or "") != exp_sha
                     or (
-                        bool(cur.get("bound_structured_sha256"))
-                        and str(live_snap.get("structured_sha256") or "") != str(cur["bound_structured_sha256"])
+                        (expected_fact_snapshot is not None or bool(cur.get("bound_structured_sha256")))
+                        and str(live_snap.get("structured_sha256") or "") != exp_struct_sha
                     )
                 ):
                     return {"status": "rejected", "reason": "bound_fact_changed_before_expiry"}

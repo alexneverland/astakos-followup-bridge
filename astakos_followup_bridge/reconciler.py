@@ -430,6 +430,7 @@ class Reconciler:
         deadline_utc: Optional[str] = None,
         record_event_if_same_status: bool = False,
         verify_bound_fact_unchanged: bool = False,
+        expected_fact_snapshot: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Optional[ReconcileAction]]:
         res = self.store.transition_status(
             fu["id"],
@@ -444,6 +445,7 @@ class Reconciler:
             deadline_utc=deadline_utc,
             record_event_if_same_status=record_event_if_same_status,
             verify_bound_fact_unchanged=verify_bound_fact_unchanged,
+            expected_fact_snapshot=expected_fact_snapshot,
             astakos_client=self.astakos_client if verify_bound_fact_unchanged else None,
             now=now,
             **_cas_kwargs(fu),
@@ -1144,6 +1146,38 @@ class Reconciler:
         vu_dt = _parse_utc_dt(snap.get("valid_until"))
         primary_future_valid = bool(vf_dt is not None and vf_dt > now_dt)
 
+        # Compute same-ID drift before enforcing expiry equality so an already-stale
+        # Bridge binding reconciles/rebinds cleanly instead of livelocking on
+        # bound_fact_changed_before_expiry.
+        snap_sha = str(snap.get("content_sha256") or "")
+        snap_struct_sha = str(snap.get("structured_sha256") or "")
+        snap_slot = str(snap.get("slot_key") or "").strip()
+        snap_vis = normalize_visibility(snap.get("visibility"), snap.get("scope"))
+        snap_app_ch, _ = _norm_fact_channel(snap.get("applicable_channel"))
+        snap_origin_ch = str(snap.get("origin_channel") or "").strip().lower()
+        snap_entity = str(snap.get("entity") or "").strip()
+        snap_attr = str(snap.get("attribute") or "").strip()
+        snap_vf_iso = vf_dt.isoformat() if vf_dt is not None else None
+        snap_vu_iso = vu_dt.isoformat() if vu_dt is not None else None
+
+        non_vf_drifted = (
+            snap_rev != int(fu["bound_revision"])
+            or snap_sha != str(fu["bound_content_sha256"])
+            or (bool(fu.get("bound_structured_sha256")) and snap_struct_sha != str(fu.get("bound_structured_sha256") or ""))
+            or (not fu.get("bound_structured_sha256") and bool(snap.get("structured_value")))
+            or snap_vu_iso != fu.get("bound_valid_until_utc")
+            or snap_slot != str(fu.get("bound_slot_key") or "")
+            or snap_vis != str(fu["visibility"])
+            or snap_app_ch != fu.get("applicable_channel")
+            or snap_origin_ch != str(fu.get("origin_channel") or "")
+            or snap_entity != str(fu.get("bound_entity") or "")
+            or snap_attr != str(fu.get("bound_attribute") or "")
+        )
+        vf_drifted = fu.get("bound_valid_from_utc") is not None and snap_vf_iso != fu.get("bound_valid_from_utc")
+
+        # Check valid_until expiration first (rebind_followup refuses already-expired
+        # facts), verifying against the exact snapshot read above so an already-drifted
+        # expired fact does not livelock while concurrent writes still reject and retry.
         if vu_dt is not None and vu_dt <= now_dt:
             return self._transition_with_cas(
                 fu=fu,
@@ -1155,7 +1189,28 @@ class Reconciler:
                 curator_log_id=curator_log_id,
                 detail={"old_fact_id": bound_fact_id, "valid_until": str(snap.get("valid_until"))},
                 verify_bound_fact_unchanged=True,
+                expected_fact_snapshot={
+                    "revision": snap_rev,
+                    "content_sha256": snap_sha,
+                    "structured_sha256": snap_struct_sha,
+                },
                 now=now_dt,
+            )
+
+        if non_vf_drifted:
+            return self._evaluate_and_rebind(
+                fu=fu,
+                old_snap=snap,
+                target=snap,
+                ctx=ctx,
+                default_event_type="FACT_CONTENT_DRIFT",
+                default_action_name="content_drift_recheck",
+                default_reason="same_id_content_or_metadata_drift",
+                previous_link_role="previous_version",
+                intermediate_fact_ids=(),
+                curator_log_id=curator_log_id,
+                now_dt=now_dt,
+                extra_detail={"reason": "same_id_content_or_metadata_drift"},
             )
 
         if fu.get("deadline_utc") and str(fu["deadline_utc"]) <= now_iso:
@@ -1204,49 +1259,6 @@ class Reconciler:
                     now=now_dt,
                 )
             return "noop", None
-
-        # Same-ID drift checks (content hash, structured hash, valid_from, valid_until, revision, metadata)
-        snap_sha = str(snap.get("content_sha256") or "")
-        snap_struct_sha = str(snap.get("structured_sha256") or "")
-        snap_slot = str(snap.get("slot_key") or "").strip()
-        snap_vis = normalize_visibility(snap.get("visibility"), snap.get("scope"))
-        snap_app_ch, _ = _norm_fact_channel(snap.get("applicable_channel"))
-        snap_origin_ch = str(snap.get("origin_channel") or "").strip().lower()
-        snap_entity = str(snap.get("entity") or "").strip()
-        snap_attr = str(snap.get("attribute") or "").strip()
-        snap_vf_iso = vf_dt.isoformat() if vf_dt is not None else None
-        snap_vu_iso = vu_dt.isoformat() if vu_dt is not None else None
-
-        non_vf_drifted = (
-            snap_rev != int(fu["bound_revision"])
-            or snap_sha != str(fu["bound_content_sha256"])
-            or (bool(fu.get("bound_structured_sha256")) and snap_struct_sha != str(fu.get("bound_structured_sha256") or ""))
-            or (not fu.get("bound_structured_sha256") and bool(snap.get("structured_value")))
-            or snap_vu_iso != fu.get("bound_valid_until_utc")
-            or snap_slot != str(fu.get("bound_slot_key") or "")
-            or snap_vis != str(fu["visibility"])
-            or snap_app_ch != fu.get("applicable_channel")
-            or snap_origin_ch != str(fu.get("origin_channel") or "")
-            or snap_entity != str(fu.get("bound_entity") or "")
-            or snap_attr != str(fu.get("bound_attribute") or "")
-        )
-        vf_drifted = fu.get("bound_valid_from_utc") is not None and snap_vf_iso != fu.get("bound_valid_from_utc")
-
-        if non_vf_drifted:
-            return self._evaluate_and_rebind(
-                fu=fu,
-                old_snap=snap,
-                target=snap,
-                ctx=ctx,
-                default_event_type="FACT_CONTENT_DRIFT",
-                default_action_name="content_drift_recheck",
-                default_reason="same_id_content_or_metadata_drift",
-                previous_link_role="previous_version",
-                intermediate_fact_ids=(),
-                curator_log_id=curator_log_id,
-                now_dt=now_dt,
-                extra_detail={"reason": "same_id_content_or_metadata_drift"},
-            )
 
         if old_status == "blocked":
             if vf_drifted and not fu.get("dependency_followup_id") and not fu.get("dependency_fact_id"):
