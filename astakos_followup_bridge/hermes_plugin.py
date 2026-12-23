@@ -347,13 +347,51 @@ def run_command(raw_args, config, ctx, store, reconciler, runner):
                      "restore ID (reverify|cancel|rebind FACT) · uncertain ID (cancel|close)"}
 
 
+def _desktop_turn_message_id():
+    """Return the attested turn message ID for a local/desktop DM turn, or ''."""
+    try:
+        from gateway.session_context import bound_session_env
+        msg_id = bound_session_env("HERMES_SESSION_MESSAGE_ID")
+        plat = bound_session_env("HERMES_SESSION_PLATFORM")
+        if plat not in {"local", "desktop"}:
+            return ""
+        try:
+            from gateway.session_context import _SESSION_TURN_EVENT
+            from gateway.platforms.event import MessageEvent
+            event = _SESSION_TURN_EVENT.get()
+        except ImportError:
+            return msg_id
+        if event is None:
+            return msg_id
+        chat_id = bound_session_env("HERMES_SESSION_CHAT_ID")
+        user_id = bound_session_env("HERMES_SESSION_USER_ID")
+        actor_id = bound_session_env("HERMES_SESSION_ACTOR_ID")
+        src = event.source
+        if (not isinstance(event, MessageEvent)
+                or getattr(event, "internal", False)
+                or getattr(src, "is_bot", False)
+                or getattr(src.platform, "value", "") != plat
+                or src.chat_type not in {"dm", "private"}
+                or not chat_id or str(src.chat_id) != chat_id
+                or not user_id or str(src.user_id) != user_id or actor_id != user_id
+                or not str(event.message_id or "").strip()):
+            return ""
+        if msg_id and str(event.message_id or "") != msg_id:
+            return ""
+        return msg_id or str(event.message_id or "")
+    except Exception:
+        return ""
+
+
 def _agent_write_allowed(access):
     """Use the active Memory plugin's turn verdict; missing policy is a denial."""
     try:
         from gateway.session_context import bound_session_env
         from plugins.memory import import_provider_module
 
-        if not bound_session_env("HERMES_SESSION_MESSAGE_ID"):
+        msg_id = (_desktop_turn_message_id() if access.verified_channel == "desktop"
+                  else bound_session_env("HERMES_SESSION_MESSAGE_ID"))
+        if not msg_id:
             return False
         policy = import_provider_module("astakos-memory", "batch_confirmation")
         return policy.ordinary_write_allowed(
@@ -396,6 +434,14 @@ def register(ctx):
                 if bound("ACTOR_ID") != bound("USER_ID"):
                     raise PermissionError("unauthorized")
                 turn_source = None
+                if bound("PLATFORM") in {"local", "desktop"}:
+                    try:
+                        from gateway.session_context import _SESSION_TURN_EVENT
+                        event = _SESSION_TURN_EVENT.get()
+                        if event is not None and getattr(getattr(event, "source", None), "is_bot", False):
+                            raise PermissionError("unauthorized")
+                    except ImportError:
+                        pass
                 if bound("PLATFORM") == "whatsapp":
                     try:
                         from gateway.session_context import _SESSION_TURN_EVENT
@@ -416,7 +462,7 @@ def register(ctx):
                 access = config.interactive_context(
                     getattr(getattr(source, "platform", None), "value", ""),
                     getattr(source, "chat_type", ""), getattr(source, "user_id", ""),
-                    key, getattr(source, "chat_id", ""), source=source,
+                    key, getattr(source, "chat_id", ""), source=source, allow_desktop=False,
                 )
             with config.open() as (store, reconciler, runner):
                 return canonical(action(config, access, store, reconciler, runner))
@@ -459,5 +505,5 @@ def register(ctx):
             },
         }
         ctx.register_tool(name, PLUGIN_ID, schema, handler_for(operation),
-                          default_platforms=(*CHANNELS, "local", "desktop"))
+                          default_platforms=(*CHANNELS, "cli", "local", "desktop"))
     ctx.register_command("bridge", command, description="Manage Astakos follow-ups and live delivery", args_hint="[action]")

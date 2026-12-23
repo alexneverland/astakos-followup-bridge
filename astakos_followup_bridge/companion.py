@@ -124,11 +124,12 @@ class Companion:
 
     def interactive_context(
         self, platform: str, chat_type: str, actor: str, key: str, chat_id: str, *, source=None,
+        allow_desktop: bool = True,
     ) -> BridgeAccessContext:
         # Desktop is an owner control surface, never a delivery transport.
         # Verify the actual local DM route and explicit owner link; retain the
         # real desktop channel for all Memory/Bridge visibility checks.
-        if platform in {"local", "desktop"}:
+        if allow_desktop and platform in {"local", "desktop"}:
             if (chat_type != "dm" or not actor or not chat_id or not key
                     or resolve_verified_channel("desktop", key) != "desktop"
                     or (platform == "local" and key.split(":", 4)[2] != "local")

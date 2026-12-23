@@ -4,8 +4,8 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
-- Expose the six existing Bridge tools to a verified, explicitly linked Desktop/local owner in the same profile. Shared follow-ups may be viewed, created, updated, completed or cancelled under the existing paired Memory turn policy; the delivery recipient remains unchanged and channel-restricted facts remain protected.
-- Allow Desktop to check a shared explicit same-turn schedule receipt with the existing Telegram enrollment grant. No additional dispatch, allowance, schema, dependencies, or LLM calls. Telegram-only live consent and automatic-policy grants remain unchanged.
+- Expose the six existing Bridge tools to a verified, explicitly linked Desktop/local owner in the same profile (including `"cli"` in `default_platforms` so Hermes `Platform.LOCAL` Desktop/Mobile surfaces enable them). Accept the host's attested non-internal `MessageEvent.message_id` when `HERMES_SESSION_MESSAGE_ID` is empty on local DM turns, paired with Astakos Memory `v0.2.0-rc.5`. Shared follow-ups may be viewed, created, updated, completed or cancelled under the paired Memory turn policy; the delivery recipient remains unchanged and channel-restricted facts remain protected.
+- Keep `/bridge` admin slash commands, live consent and automatic-policy grants strictly restricted to the configured Telegram channel. Allow Desktop to check a shared explicit same-turn schedule receipt with the existing Telegram enrollment grant. No additional dispatch, allowance, schema, dependencies, or LLM calls.
 
 ## [0.1.0-rc.2] - 2026-12-23
 
