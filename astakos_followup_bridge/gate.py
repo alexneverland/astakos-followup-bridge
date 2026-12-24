@@ -306,6 +306,15 @@ def event_policy_expired(condition: Mapping[str, Any], now: datetime) -> bool:
     return boundary is None or boundary <= now
 
 
+def event_delivery_expired(condition: Mapping[str, Any], now: datetime) -> bool:
+    """True when a separate pre-event delivery cutoff has passed (does not expire lifecycle)."""
+    raw = condition.get("event_delivery_expiry")
+    if raw is None:
+        return False
+    boundary = _parse_aware_utc_dt(raw)
+    return boundary is None or boundary <= now
+
+
 def _extract_category(fu: Mapping[str, Any]) -> str:
     cond = fu.get("condition") if isinstance(fu.get("condition"), Mapping) else {}
     for raw in (
@@ -457,6 +466,9 @@ class SendGate:
             return _dec("max_sends_reached", "lifetime_send_limit_reached")
         if int(fu.get("sends_count") or 0) >= int(fu.get("max_sends") or 0):
             return _dec("max_sends_reached", "max_sends_reached")
+
+        if event_delivery_expired(cond, now_dt):
+            return _dec("expired", "event_delivery_boundary_passed")
 
         if next_eval_utc > now_iso:
             return _dec("not_due", "next_eval_in_future")

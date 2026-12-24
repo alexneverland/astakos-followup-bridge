@@ -35,6 +35,7 @@ from .gate import (
     BatchGateDecision,
     GateDecision,
     SendGate,
+    event_delivery_expired,
     event_policy_expired,
 )
 from .renderer import NotificationRenderer, RenderedNotification, verified_notification_details
@@ -719,6 +720,14 @@ class PreSendVerifier:
             return PreSendCheckResult(
                 ok=False,
                 reason="event_policy_boundary_passed",
+                needs_reconciliation=True,
+                followup=fu,
+            )
+
+        if event_delivery_expired(cond, now_dt):
+            return PreSendCheckResult(
+                ok=False,
+                reason="event_delivery_boundary_passed",
                 needs_reconciliation=True,
                 followup=fu,
             )

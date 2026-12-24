@@ -375,7 +375,7 @@ class TestLifecycleReliability(unittest.TestCase):
     def test_event_policy_expiry_persists_without_memory_mutation_after_delivery(self) -> None:
         t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
         t_sent = datetime(2026, 12, 18, 18, 5, tzinfo=timezone.utc)
-        t_after = datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
         t_dec22 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
         fid = self._create_base(
             "f_tourney_19",
@@ -595,8 +595,8 @@ class TestLifecycleReliability(unittest.TestCase):
         old_fu_id = fus[0]["id"]
         self._record_sent(old_fu_id, "f_exp_1", now0 + timedelta(minutes=30), rev=1, msg_id="tg-prev-1")
 
-        # Expire the follow-up on Dec 11 after event_policy_expiry
-        t_exp = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        # Expire the follow-up on Dec 12 after event_policy_expiry (end of Dec 11 Athens)
+        t_exp = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
         self.reconciler.reconcile(ctx=self.ctx, now=t_exp)
         old_row = self.store.get_followup(old_fu_id, ctx=self.ctx)
         self.assertEqual(old_row["status"], "expired")
@@ -609,7 +609,7 @@ class TestLifecycleReliability(unittest.TestCase):
         self.assertEqual(case_row["decision"], "stale")
 
         # True text-only update (same start_at anchor, no check_at) must NOT reopen expired item
-        t_upd_no_check = datetime(2026, 12, 11, 11, 0, tzinfo=timezone.utc)
+        t_upd_no_check = datetime(2026, 12, 12, 11, 0, tzinfo=timezone.utc)
         sv_no_check = {
             "followup_v1": {
                 "category": "appointment",
@@ -637,7 +637,7 @@ class TestLifecycleReliability(unittest.TestCase):
         self.assertEqual(case_after_text["reason"], "followup_expired")
 
         # Subsequent explicit owner check_at update naturally recreates a fresh bounded follow-up
-        t_recheck = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+        t_recheck = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
         sv_explicit = {
             "followup_v1": {
                 "category": "appointment",
@@ -677,7 +677,7 @@ class TestLifecycleReliability(unittest.TestCase):
 
         # Owner-cancelled follow-up MUST NOT be reopened even with explicit check_at
         self.store.transition_status(new_fu["id"], "cancelled", ctx=self.ctx, actor="owner", now=t_recheck)
-        t_after_cancel = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        t_after_cancel = datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc)
         sv_after_cancel = {
             "followup_v1": {
                 "category": "appointment",
@@ -743,12 +743,12 @@ class TestLifecycleReliability(unittest.TestCase):
             self.store._conn.execute("UPDATE followups SET sends_count = 10, max_sends = 10 WHERE id = ?", (old_fu["id"],))
             self.store._conn.commit()
 
-        t_exp = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        t_exp = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
         self.reconciler.reconcile(ctx=self.ctx, now=t_exp)
         proc.clock = lambda: t_exp + timedelta(minutes=5)
         proc.tick()
 
-        t_recheck = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+        t_recheck = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
         sv_explicit = {
             "followup_v1": {
                 "category": "appointment",
@@ -819,13 +819,13 @@ class TestLifecycleReliability(unittest.TestCase):
             )
             self.store._conn.commit()
 
-        # Expire Gen1 after event_policy_expiry
-        t_exp = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+        # Expire Gen1 after event_policy_expiry (end of Dec 2 Athens)
+        t_exp = datetime(2026, 12, 3, 2, 0, tzinfo=timezone.utc)
         self.reconciler.reconcile(ctx=self.ctx, now=t_exp)
         self.assertEqual(self.store.get_followup(gen1["id"], ctx=self.ctx)["status"], "expired")
 
         # Create Gen2 via explicit owner recheck (cumulative 9 + 1 = 10 allowed)
-        t_g2 = datetime(2026, 12, 2, 11, 0, tzinfo=timezone.utc)
+        t_g2 = datetime(2026, 12, 3, 3, 0, tzinfo=timezone.utc)
         with closing(sqlite3.connect(str(self.mem_db))) as c:
             c.execute("UPDATE facts SET status='superseded', superseded_by='f_gc_2', superseded_by_ids_json='[\"f_gc_2\"]' WHERE id='f_gc_1'")
             c.commit()
@@ -895,7 +895,7 @@ class TestLifecycleReliability(unittest.TestCase):
     def test_finding2_concurrent_expiry_reschedule_revalidates_and_retries(self) -> None:
         """If Memory supersedes f1 -> f2 right before automatic expiry commits, Reconciler must retry and NOT expire."""
         t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
-        t_after = datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
         sv1 = {
             "followup_v1": {
                 "category": "appointment", "status": "scheduled", "responsibility": "owner",
@@ -995,7 +995,7 @@ class TestLifecycleReliability(unittest.TestCase):
         old_fu = self.store.list_followups(ctx=self.ctx)[0]
         self._record_sent(old_fu["id"], "f_pe_1", now0 + timedelta(minutes=20), rev=1, msg_id="tg-pe-1")
 
-        t_exp = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        t_exp = datetime(2026, 12, 12, 2, 0, tzinfo=timezone.utc)
         self.reconciler.reconcile(ctx=self.ctx, now=t_exp)
         self.assertEqual(self.store.get_followup(old_fu["id"], ctx=self.ctx)["status"], "expired")
 
@@ -1099,7 +1099,7 @@ class TestLifecycleReliability(unittest.TestCase):
         import sys
 
         t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
-        t_after = datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
         sv1 = {
             "followup_v1": {
                 "category": "appointment", "status": "scheduled", "responsibility": "owner",
@@ -1197,13 +1197,13 @@ class TestLifecycleReliability(unittest.TestCase):
         old_fu = self.store.list_followups(ctx=self.ctx)[0]
         self._record_sent(old_fu["id"], "f_cf_1", datetime(2026, 12, 18, 16, 5, tzinfo=timezone.utc), rev=1, msg_id="tg-cf-1")
 
-        # Expire on Dec 19 after event_policy_expiry
-        t_exp = datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc)
+        # Expire on Dec 20 after event_policy_expiry (end of Dec 19 Athens)
+        t_exp = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
         self.reconciler.reconcile(ctx=self.ctx, now=t_exp)
         self.assertEqual(self.store.get_followup(old_fu["id"], ctx=self.ctx)["status"], "expired")
 
         # Text-only update keeping BOTH start_at and carried-forward check_at MUST NOT recreate
-        t_text = datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc)
+        t_text = datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc)
         with closing(sqlite3.connect(str(self.mem_db))) as c:
             c.execute("UPDATE facts SET status='superseded', superseded_by='f_cf_2', superseded_by_ids_json='[\"f_cf_2\"]' WHERE id='f_cf_1'")
             c.commit()
@@ -1249,7 +1249,8 @@ class TestLifecycleReliability(unittest.TestCase):
         self.assertEqual(succ["condition"]["prior_lifetime_sends"], 1)
         next_dt = datetime.fromisoformat(succ["next_eval_at_utc"])
         self.assertGreater(next_dt, t_resch, "successor must be scheduled for new future Dec 26 window, not stale check_at")
-        self.assertEqual(str(succ["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(succ["condition"].get("event_delivery_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(succ["condition"].get("event_policy_expiry") or ""), "2026-12-26T22:00:00+00:00")
 
     def test_blocker1b_race_induced_needs_recheck_recovers_and_genuine_holds_preserved(self) -> None:
         """Race-induced REBOUND_UPDATE needs_recheck recovers to active on reschedule; genuine holds remain held."""
@@ -1349,7 +1350,8 @@ class TestLifecycleReliability(unittest.TestCase):
         fu3_end = self.store.get_followup(fu3_id, ctx=self.ctx)
         self.assertEqual(fu1_end["status"], "active", "fu1 should recover from race-induced needs_recheck")
         self.assertEqual(fu2_end["status"], "active", "fu2 should recover from race-induced needs_recheck")
-        self.assertEqual(str(fu2_end["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(fu2_end["condition"].get("event_delivery_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(fu2_end["condition"].get("event_policy_expiry") or ""), "2026-12-26T22:00:00+00:00")
         self.assertEqual(fu3_end["status"], "needs_recheck", "manual user_tool hold must NOT auto-recover")
 
         # Also verify Reconciler WITH candidate_grant defers instead of downgrading to needs_recheck
@@ -1415,7 +1417,7 @@ class TestLifecycleReliability(unittest.TestCase):
         self._record_sent(fu1["id"], "f_ord1_1", datetime(2026, 12, 18, 18, 5, tzinfo=timezone.utc), rev=1, msg_id="tg-o1")
         self._record_sent(fu2["id"], "f_ord2_1", datetime(2026, 12, 18, 18, 5, tzinfo=timezone.utc), rev=1, msg_id="tg-o2")
 
-        t_after = datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
         writer_code = (
             "import json, sqlite3, sys; "
             "db, pid, old_id, new_id, slot, ep, ts, with_log = sys.argv[1:]; "
@@ -1468,11 +1470,13 @@ class TestLifecycleReliability(unittest.TestCase):
                 active_by_slot[f["bound_slot_key"]] = f
         self.assertIn("ep.ord1", active_by_slot, "Ordering 1 failed to converge to active Dec 26 follow-up")
         self.assertEqual(active_by_slot["ep.ord1"]["bound_fact_id"], "f_ord1_2")
-        self.assertEqual(str(active_by_slot["ep.ord1"]["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(active_by_slot["ep.ord1"]["condition"].get("event_delivery_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(active_by_slot["ep.ord1"]["condition"].get("event_policy_expiry") or ""), "2026-12-26T22:00:00+00:00")
 
         self.assertIn("ep.ord2", active_by_slot, "Ordering 2 (sweep without curator_log) failed to converge")
         self.assertEqual(active_by_slot["ep.ord2"]["bound_fact_id"], "f_ord2_2")
-        self.assertEqual(str(active_by_slot["ep.ord2"]["condition"].get("event_policy_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(active_by_slot["ep.ord2"]["condition"].get("event_delivery_expiry") or ""), "2026-12-25T22:00:00+00:00")
+        self.assertEqual(str(active_by_slot["ep.ord2"]["condition"].get("event_policy_expiry") or ""), "2026-12-26T22:00:00+00:00")
 
     def test_blocker2_lifetime_ceiling_enforced_at_gate_lease_claim_and_legacy_dbs(self) -> None:
         """Cumulative ceiling of 10 must be enforced at SendGate, lease acquisition, and delivery attempt claim."""
@@ -1910,7 +1914,8 @@ class TestLifecycleReliability(unittest.TestCase):
             self.assertEqual(row["status"], "active", f"{fid} failed to converge: {row}")
             self.assertEqual(row["bound_fact_id"], exp_fact)
             self.assertEqual((row["sends_count"], row["max_sends"]), (1, 2))
-            self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-25T22:00:00+00:00")
+            self.assertEqual(row["condition"].get("event_delivery_expiry"), "2026-12-25T22:00:00+00:00")
+            self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-26T22:00:00+00:00")
             self.assertGreater(datetime.fromisoformat(row["next_eval_at_utc"]), t_resch)
 
     def _build_origin_main_legacy_db(self, target_dir: Path) -> Dict[str, Any]:
@@ -2526,9 +2531,9 @@ meta_path.write_text(json.dumps({
         proc.tick()
         self.assertEqual(self.store.get_followup(old_fu["id"], ctx=self.ctx)["bound_fact_id"], "f_sc_2")
 
-        # Expire after event_policy boundary, then run sweep.
+        # Expire after event_policy boundary (end of Dec 11 Athens), then run sweep.
         self._record_sent(old_fu["id"], "f_sc_2", now0 + timedelta(hours=2), rev=2, msg_id="tg-sc-1")
-        cur_now[0] = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        cur_now[0] = datetime(2026, 12, 12, 2, 0, tzinfo=timezone.utc)
         self.reconciler.reconcile(ctx=self.ctx, now=cur_now[0])
         self.assertEqual(self.store.get_followup(old_fu["id"], ctx=self.ctx)["status"], "expired")
         proc.tick()

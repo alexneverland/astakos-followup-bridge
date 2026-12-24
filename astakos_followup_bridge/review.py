@@ -52,6 +52,7 @@ def item_versions(row: dict) -> tuple[str, int]:
     revision = [row.get(field) for field in fields]
     revision.append(row["condition"].get("bridge_m4_enrollment"))
     revision.append(row["condition"].get("event_policy_expiry"))
+    revision.append(row["condition"].get("event_delivery_expiry"))
     semantic = hashlib.sha256(canonical(revision).encode()).hexdigest()
     return semantic, row["state_version"]
 

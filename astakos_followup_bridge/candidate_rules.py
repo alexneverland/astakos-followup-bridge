@@ -56,7 +56,7 @@ SCHEDULE_FIELDS = (
     ("eta", "reschedule_eta", 0),
 )
 SAFE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-CLASSIFIER_VERSION = "deterministic_v3"
+CLASSIFIER_VERSION = "deterministic_v4"
 DEFAULT_EVENT_RECHECK_CUTOFF = "20:00"
 EVENT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 EVENT_CUTOFF = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -142,13 +142,15 @@ def _primary_schedule_signature(fact):
     if status not in PENDING or not owner_checkin_allowed(fact.get("structured")):
         return None
     anchors = {}
-    for key in ("start_at", "due_at", "deadline"):
+    for key in ("start_at", "end_at", "due_at", "deadline"):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
             anchors[key] = val.strip()
     ev = data.get("event")
-    if isinstance(ev, dict) and isinstance(ev.get("start_at"), str) and ev["start_at"].strip():
-        anchors["event.start_at"] = ev["start_at"].strip()
+    if isinstance(ev, dict):
+        for key in ("start_at", "end_at"):
+            if isinstance(ev.get(key), str) and ev[key].strip():
+                anchors[f"event.{key}"] = ev[key].strip()
     if not anchors:
         return None
     episode = str(data.get("episode_key") or "").strip()
@@ -296,6 +298,7 @@ class Decision:
     episode: str = ""
     semantic: str = ""
     event_policy_expiry: str | None = None
+    event_delivery_expiry: str | None = None
 
 
 def source_veto(value):
@@ -326,7 +329,7 @@ def owner_checkin_allowed(structured):
 def project_structure(raw):
     """Discard unrelated private structured fields before candidate classification."""
     keys = {"category", "kind", "type", "status", "state", "assertion", "modality",
-            "requires_preparation", "episode_key", "timezone"} | NON_ASSERTIONS
+            "requires_preparation", "episode_key", "timezone", "end_at"} | NON_ASSERTIONS
     keys |= {path for path, _, _ in SCHEDULE_FIELDS if "." not in path}
 
     def fields(mapping):
@@ -380,42 +383,85 @@ def _day_start_instant(day, zone):
     return found if found.astimezone(zone).date() == day else None
 
 
-def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, gate_policy=None):
+def _resolve_event_end_boundary(start_raw, end_raw, zone, *, is_date_only):
+    """Return (delivery_expiry_utc, policy_expiry_utc) or (None, None) on invalid bounds."""
+    if is_date_only:
+        start_day = date.fromisoformat(start_raw)
+        delivery_limit = _day_start_instant(start_day, zone)
+        if end_raw is None:
+            end_day = start_day
+        elif isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw):
+            end_day = date.fromisoformat(end_raw)
+            if end_day < start_day:
+                return None, None
+        else:
+            return None, None
+        policy_limit = _day_start_instant(end_day + timedelta(days=1), zone)
+        if delivery_limit is None or policy_limit is None or policy_limit <= delivery_limit:
+            return None, None
+        return delivery_limit, policy_limit
+
+    start_dt = _instant(start_raw)
+    if start_dt is None:
+        return None, None
+    if end_raw is None:
+        return start_dt, start_dt
+    if isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw):
+        end_day = date.fromisoformat(end_raw)
+        if end_day < start_dt.astimezone(zone).date():
+            return None, None
+        policy_limit = _day_start_instant(end_day + timedelta(days=1), zone)
+        if policy_limit is None or policy_limit <= start_dt:
+            return None, None
+        return start_dt, policy_limit
+    end_dt = _instant(end_raw)
+    if end_dt is None or end_dt <= start_dt:
+        return None, None
+    return start_dt, end_dt
+
+
+def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, end_value=None, gate_policy=None):
     # The Send Gate module imports the store, which imports this module via authz.
     from .gate import SendGatePolicy, resolve_gate_tzinfo
 
     now = now.astimezone(timezone.utc)
     if valid_until is not None and valid_until <= now:
-        return "stale", "time_passed", None, None
+        return "stale", "time_passed", None, None, None
     gate = gate_policy if gate_policy is not None else SendGatePolicy()
     if zone_name is None:
         zone_name = gate.timezone
     if not isinstance(zone_name, str) or not isinstance(cutoff, str) or not EVENT_CUTOFF.fullmatch(cutoff):
-        return "proposed", "clarify_time", None, None
+        return "proposed", "clarify_time", None, None, None
     try:
         day = date.fromisoformat(value)
         zone = resolve_gate_tzinfo(zone_name)
-        event_limit = _day_start_instant(day, zone)
+        end_day = day if end_value is None else (
+            date.fromisoformat(end_value) if isinstance(end_value, str) and EVENT_DATE.fullmatch(end_value) else None
+        )
+        if end_day is None or end_day < day:
+            return "proposed", "clarify_time", None, None, None
+        event_limit, policy_limit = _resolve_event_end_boundary(value, end_value, zone, is_date_only=True)
         cap = _wall_instant(day - timedelta(days=1), time.fromisoformat(cutoff), zone)
         local_day = now.astimezone(zone).date()
     except (ValueError, OverflowError):
-        return "proposed", "clarify_time", None, None
-    if day < local_day:
-        return "stale", "time_passed", None, None
-    if event_limit is None or cap is None or (fact.get("valid_until") and valid_until is None):
-        return "proposed", "clarify_time", None, None
+        return "proposed", "clarify_time", None, None, None
+    if end_day < local_day:
+        return "stale", "time_passed", None, None, None
+    if event_limit is None or policy_limit is None or cap is None or (fact.get("valid_until") and valid_until is None):
+        return "proposed", "clarify_time", None, None, None
+    delivery_expiry_iso = event_limit.isoformat()
+    policy_expiry_iso = policy_limit.isoformat()
     if hours is None:
-        return "proposed", "missing_schedule", None, None
+        return "proposed", "missing_schedule", None, policy_expiry_iso, delivery_expiry_iso
     observed = _instant(fact.get("observed_at"))
     if observed is None or observed > now:
-        return "proposed", "invalid_observation_time", None, None
+        return "proposed", "invalid_observation_time", None, policy_expiry_iso, delivery_expiry_iso
 
     limit = min(event_limit, valid_until) if valid_until is not None else event_limit
     target = max(now, min(observed + timedelta(hours=hours), cap))
     if target >= limit:
-        return "proposed", "no_pre_event_window", None, None
+        return "proposed", "no_pre_event_window", None, policy_expiry_iso, delivery_expiry_iso
 
-    expiry_iso = event_limit.isoformat()
     # Search on the UTC timeline so repeated or skipped wall hours cannot delay past the event date.
     minute = timedelta(minutes=1)
     if now <= cap:
@@ -424,17 +470,17 @@ def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, ga
         while schedule <= cap and schedule < forward_end and gate.is_quiet_hour(schedule)[0]:
             schedule = schedule.replace(second=0, microsecond=0) + minute
         if schedule <= cap and schedule < forward_end and not gate.is_quiet_hour(schedule)[0]:
-            return "eligible", "event_policy_recheck", schedule.isoformat(), expiry_iso
+            return "eligible", "event_policy_recheck", schedule.isoformat(), policy_expiry_iso, delivery_expiry_iso
         # A configured cutoff in quiet hours still allows an earlier pre-cutoff window.
         before_min = max(now, target - timedelta(hours=48))
         before = target.replace(second=0, microsecond=0) - minute
         while before >= before_min and gate.is_quiet_hour(before)[0]:
             before -= minute
         if before >= before_min and not gate.is_quiet_hour(before)[0]:
-            return "eligible", "event_policy_recheck", before.isoformat(), expiry_iso
+            return "eligible", "event_policy_recheck", before.isoformat(), policy_expiry_iso, delivery_expiry_iso
         if before_min < target and not gate.is_quiet_hour(before_min)[0]:
-            return "eligible", "event_policy_recheck", before_min.isoformat(), expiry_iso
-        return "proposed", "no_pre_event_window", None, None
+            return "eligible", "event_policy_recheck", before_min.isoformat(), policy_expiry_iso, delivery_expiry_iso
+        return "proposed", "no_pre_event_window", None, policy_expiry_iso, delivery_expiry_iso
 
     # Cutoff has already passed: preserve next allowed pre-event window before the event date.
     schedule = target
@@ -442,8 +488,8 @@ def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, ga
     while schedule < search_end and gate.is_quiet_hour(schedule)[0]:
         schedule = schedule.replace(second=0, microsecond=0) + minute
     if schedule < search_end and not gate.is_quiet_hour(schedule)[0]:
-        return "eligible", "event_policy_recheck", schedule.isoformat(), expiry_iso
-    return "proposed", "no_pre_event_window", None, None
+        return "eligible", "event_policy_recheck", schedule.isoformat(), policy_expiry_iso, delivery_expiry_iso
+    return "proposed", "no_pre_event_window", None, policy_expiry_iso, delivery_expiry_iso
 
 
 def candidate_groups(structured):
@@ -524,12 +570,15 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
     start_date = data.get("start_at")
     if start_date is None:
         _, start_date = extract_json_path(data, "event.start_at")
+    end_raw = data.get("end_at")
+    if end_raw is None:
+        _, end_raw = extract_json_path(data, "event.end_at")
     if (prefix == "followup_v1." and len(present) == 1 and present[0][0] in {"start_at", "event.start_at"}
             and isinstance(start_date, str) and EVENT_DATE.fullmatch(start_date)):
         zone_name = data.get("timezone", structured.get("timezone"))
-        outcome, reason, next_at, policy_expiry = _date_recheck(
+        outcome, reason, next_at, policy_expiry, delivery_expiry = _date_recheck(
             fact, start_date, zone_name, event_recheck_cutoff, recheck_hours.get(category), now, valid_until,
-            gate_policy=gate_policy,
+            end_value=end_raw, gate_policy=gate_policy,
         )
         gate_key = (
             [gate_policy.timezone, gate_policy.quiet_start_hour, gate_policy.quiet_end_hour]
@@ -537,9 +586,10 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         )
         return Decision(outcome, reason, category, trigger, next_at=next_at, episode=episode,
                         schedule_policy="event_policy_recheck" if next_at else "",
-                        semantic=fingerprint([category, status, start_date, zone_name, event_recheck_cutoff,
-                                              recheck_hours.get(category), next_at, policy_expiry, gate_key]),
-                        event_policy_expiry=policy_expiry)
+                        semantic=fingerprint([category, status, start_date, end_raw, zone_name, event_recheck_cutoff,
+                                              recheck_hours.get(category), next_at, policy_expiry, delivery_expiry, gate_key]),
+                        event_policy_expiry=policy_expiry,
+                        event_delivery_expiry=delivery_expiry)
     # A precise recheck/ETA and a date-only event are distinct anchors.
     # Preserve the event's conservative policy boundary; never silently turn a
     # date-only recheck into an earlier, policy-generated notification.
@@ -555,6 +605,7 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             # Do not silently schedule an imprecise secondary anchor or conflicting aliases.
             if any(_instant(entry[3]) is None for entry in checks + etas):
                 return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            is_explicit_owner_check = bool(checks) and category != "appointment"
             checks = checks or etas
             from .gate import SendGatePolicy, resolve_gate_tzinfo
 
@@ -569,17 +620,23 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             try:
                 zone = resolve_gate_tzinfo(zone_name)
                 day = date.fromisoformat(start_date)
-                event_limit = _day_start_instant(day, zone)
+                end_day = day if end_raw is None else (
+                    date.fromisoformat(end_raw) if isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw) else None
+                )
+                if end_day is None or end_day < day:
+                    return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+                event_limit, policy_limit = _resolve_event_end_boundary(start_date, end_raw, zone, is_date_only=True)
             except (ValueError, TypeError, OverflowError):
                 return Decision("proposed", "clarify_time", category, trigger, episode=episode)
             if ((valid_until is not None and valid_until <= now)
-                    or day < now.astimezone(zone).date()):
+                    or end_day < now.astimezone(zone).date()):
                 return Decision("stale", "time_passed", category, trigger, episode=episode)
-            if (anchor is None or event_limit is None
+            if (anchor is None or event_limit is None or policy_limit is None
                     or (fact.get("valid_until") and valid_until is None)):
                 return Decision("proposed", "clarify_time", category, trigger, episode=episode)
             schedule = max(now, anchor + timedelta(minutes=offset))
-            if schedule >= event_limit:
+            allowed_limit = policy_limit if is_explicit_owner_check else event_limit
+            if schedule >= allowed_limit:
                 return Decision("proposed", "no_pre_event_window", category, trigger, episode=episode)
             if valid_until is not None and schedule >= valid_until:
                 return Decision("proposed", "outside_fact_validity", category, trigger, episode=episode)
@@ -587,12 +644,15 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                 "field_path": prefix + field, "rule": rule, "value_type": "datetime",
                 "timezone": "UTC", "reminder_offset_minutes": offset,
             }
-            expiry_iso = event_limit.isoformat()
+            policy_expiry_iso = policy_limit.isoformat()
+            delivery_expiry_iso = allowed_limit.isoformat()
             return Decision("eligible", "explicit_schedule", category, trigger,
                             next_at=schedule.isoformat(), schedule_policy="explicit",
                             binding=binding, episode=episode,
-                            semantic=fingerprint([category, status, prefix + field, anchor.isoformat(), expiry_iso]),
-                            event_policy_expiry=expiry_iso)
+                            semantic=fingerprint([category, status, prefix + field, anchor.isoformat(),
+                                                  policy_expiry_iso, delivery_expiry_iso]),
+                            event_policy_expiry=policy_expiry_iso,
+                            event_delivery_expiry=delivery_expiry_iso)
     if present:
         field, rule, offset, value = present[0]
         anchor = _instant(value)
@@ -605,13 +665,32 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         # A check-in is not the event. Appointment preparation remains useful
         # after a missed check time but never at or after the event itself.
         event_limit = None
-        if category == "appointment":
+        policy_limit = None
+        if category == "appointment" or (end_raw is not None and isinstance(start_date, str) and _instant(start_date) is not None):
             starts = {_instant(raw) for name, _, _, raw in present
                       if name in {"start_at", "event.start_at"}}
             if len(starts) > 1:
                 return Decision("proposed", "clarify_time", category, trigger, episode=episode)
-            event_limit = next(iter(starts), None)
-            if (event_limit if event_limit is not None else anchor) <= now:
+            start_dt = next(iter(starts), None)
+            if start_dt is not None:
+                from .gate import SendGatePolicy, resolve_gate_tzinfo
+                zone_name = data.get("timezone", structured.get("timezone"))
+                if zone_name is None:
+                    zone_name = (gate_policy if gate_policy is not None else SendGatePolicy()).timezone
+                try:
+                    zone = resolve_gate_tzinfo(zone_name) if isinstance(zone_name, str) else None
+                except (ValueError, TypeError):
+                    zone = None
+                if zone is None:
+                    return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+                event_limit, policy_limit = _resolve_event_end_boundary(
+                    start_dt.isoformat(), end_raw, zone, is_date_only=False
+                )
+                if event_limit is None or policy_limit is None:
+                    return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            elif end_raw is not None:
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            if (policy_limit if policy_limit is not None else anchor) <= now:
                 return Decision("stale", "time_passed", category, trigger, episode=episode)
         latest = min([dt for dt in (valid_until, deadline) if dt is not None], default=None)
         if latest is not None and latest <= now:
@@ -625,12 +704,19 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             "field_path": prefix + field, "rule": rule, "value_type": "datetime",
             "timezone": "UTC", "reminder_offset_minutes": offset,
         }
-        expiry_iso = event_limit.isoformat() if event_limit is not None else None
+        policy_expiry_iso = policy_limit.isoformat() if policy_limit is not None else None
+        delivery_expiry_iso = event_limit.isoformat() if event_limit is not None else None
+        extra_sem = []
+        if policy_expiry_iso:
+            extra_sem.append(policy_expiry_iso)
+        if delivery_expiry_iso and delivery_expiry_iso != policy_expiry_iso:
+            extra_sem.append(delivery_expiry_iso)
         semantic = fingerprint([category, status, prefix + field, anchor.isoformat(),
-                                deadline.isoformat() if deadline else None] + ([expiry_iso] if expiry_iso else []))
+                                deadline.isoformat() if deadline else None] + extra_sem)
         return Decision("eligible", "explicit_schedule", category, trigger, schedule.isoformat(),
                         deadline.isoformat() if deadline else None, "explicit", binding, episode, semantic,
-                        event_policy_expiry=expiry_iso)
+                        event_policy_expiry=policy_expiry_iso,
+                        event_delivery_expiry=delivery_expiry_iso)
 
     hours = recheck_hours.get(category)
     if hours is None:

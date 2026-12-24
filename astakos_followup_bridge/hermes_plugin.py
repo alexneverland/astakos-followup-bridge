@@ -10,7 +10,7 @@ from .bridge_store import (
     OPEN_STATUSES, TRIGGER_KINDS, TimezoneDatabaseUnavailableError, normalize_utc_iso, validate_timezone,
 )
 from .companion import CHANNELS, PLUGIN_ID, Companion, SetupNeeded, public_item
-from .gate import event_policy_expired
+from .gate import event_delivery_expired, event_policy_expired
 from .review import ReviewQueue, canonical
 from .secrets import contains_secret
 
@@ -152,6 +152,8 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
             return None
         if event_policy_expired(row["condition"], runner._now()):
             return {"status": "not_enrolled", "reason": "event_policy_boundary_passed"}
+        if event_delivery_expired(row["condition"], runner._now()):
+            return {"status": "not_enrolled", "reason": "event_delivery_boundary_passed"}
         return {"status": "enrolled", "id": row["id"], "fact_id": fid, "revision": rev,
                 "next_eval_at": row["next_eval_at_utc"],
                 "delivery_channel": row["delivery_channel"],

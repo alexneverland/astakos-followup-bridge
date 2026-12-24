@@ -59,7 +59,8 @@ class DateOnlySchedulingTests(unittest.TestCase):
         now = "2026-03-26T12:00:00+02:00"
         capped = self.decision("2026-03-27", now, cutoff="19:30")
         self.assertEqual(capped.next_at, "2026-03-26T17:30:00+00:00")
-        self.assertEqual(capped.event_policy_expiry, "2026-03-26T22:00:00+00:00")
+        self.assertEqual(capped.event_delivery_expiry, "2026-03-26T22:00:00+00:00")
+        self.assertEqual(capped.event_policy_expiry, "2026-03-27T22:00:00+00:00")
         self.assertEqual(capped.schedule_policy, "event_policy_recheck")
         self.assertIsNone(capped.deadline)
         self.assertIsNone(capped.binding)
@@ -78,16 +79,26 @@ class DateOnlySchedulingTests(unittest.TestCase):
         for field in ("check_at", "recheck_at", "eta"):
             with self.subTest(field=field):
                 result = decision("2026-03-26T19:00:00+02:00", field=field)
+                expected_deliv = "2026-03-26T22:00:00+00:00" if field == "eta" else "2026-03-27T22:00:00+00:00"
                 self.assertEqual((result.status, result.next_at, result.event_policy_expiry),
-                                 ("eligible", "2026-03-26T17:00:00+00:00", "2026-03-26T22:00:00+00:00"))
+                                 ("eligible", "2026-03-26T17:00:00+00:00", "2026-03-27T22:00:00+00:00"))
+                self.assertEqual(result.event_delivery_expiry, expected_deliv)
                 self.assertIsNone(result.deadline)
                 self.assertEqual(result.binding["field_path"], "followup_v1." + field)
         # A partial explicit recheck is not consent to an earlier policy check.
         ambiguous = decision("2026-03-27")
         self.assertEqual((ambiguous.status, ambiguous.reason, ambiguous.next_at),
                          ("proposed", "clarify_time", None))
-        late = decision("2026-03-27T10:00:00+02:00")
+        # Same-day explicit owner check_at on non-appointment date-only event is allowed during event day;
+        # after the event day ends (or for ETA), it is rejected as no_pre_event_window.
+        same_day_check = decision("2026-03-27T10:00:00+02:00")
+        self.assertEqual((same_day_check.status, same_day_check.reason, same_day_check.next_at),
+                         ("eligible", "explicit_schedule", "2026-03-27T08:00:00+00:00"))
+        late = decision("2026-03-28T10:00:00+02:00")
         self.assertEqual((late.status, late.reason, late.next_at),
+                         ("proposed", "no_pre_event_window", None))
+        late_eta = decision("2026-03-27T10:00:00+02:00", field="eta")
+        self.assertEqual((late_eta.status, late_eta.reason, late_eta.next_at),
                          ("proposed", "no_pre_event_window", None))
         invalid = decision("2026-03-26T19:00:00+02:00", zone="unknown")
         self.assertEqual((invalid.status, invalid.reason), ("proposed", "clarify_time"))
@@ -110,7 +121,8 @@ class DateOnlySchedulingTests(unittest.TestCase):
         check = "2026-03-26T16:30:00+02:00"
         result = decision(eta=eta, check_at=check)
         self.assertEqual((result.status, result.next_at, result.event_policy_expiry),
-                         ("eligible", "2026-03-26T14:30:00+00:00", "2026-03-26T22:00:00+00:00"))
+                         ("eligible", "2026-03-26T14:30:00+00:00", "2026-03-27T22:00:00+00:00"))
+        self.assertEqual(result.event_delivery_expiry, "2026-03-27T22:00:00+00:00")
         self.assertEqual(result.binding["field_path"], "followup_v1.check_at")
         for anchors in ({"eta": eta, "check_at": "2026-03-26"},
                         {"eta": "2026-03-26", "check_at": check},
@@ -118,7 +130,7 @@ class DateOnlySchedulingTests(unittest.TestCase):
             ambiguous = decision(**anchors)
             self.assertEqual((ambiguous.status, ambiguous.reason, ambiguous.next_at),
                              ("proposed", "clarify_time", None))
-        late = decision(eta=eta, check_at="2026-03-27T10:00:00+02:00")
+        late = decision(eta=eta, check_at="2026-03-28T10:00:00+02:00")
         self.assertEqual((late.status, late.reason, late.next_at),
                          ("proposed", "no_pre_event_window", None))
 
@@ -176,7 +188,8 @@ class DateOnlySchedulingTests(unittest.TestCase):
             gate_policy=SendGatePolicy(timezone="America/Havana"),
         )
         self.assertEqual((havana.status, havana.reason, havana.next_at, havana.event_policy_expiry),
-                         ("eligible", "event_policy_recheck", "2026-03-08T01:00:00+00:00", "2026-03-08T05:00:00+00:00"))
+                         ("eligible", "event_policy_recheck", "2026-03-08T01:00:00+00:00", "2026-03-09T04:00:00+00:00"))
+        self.assertEqual(havana.event_delivery_expiry, "2026-03-08T05:00:00+00:00")
         skipped_day = self.decision(
             "2011-12-30", "2011-12-28T12:00:00-10:00", zone="Pacific/Apia",
             observed="2011-12-28T12:00:00-10:00",
@@ -602,12 +615,13 @@ class M5CandidateTests(unittest.TestCase):
         [row] = p.rows()
         self.assertEqual(row["bound_fact_id"], first)
         self.assertEqual(row["next_eval_at_utc"], "2026-12-11T17:00:00+00:00")
-        self.assertEqual(row["condition"]["event_policy_expiry"], "2026-12-11T22:00:00+00:00")
+        self.assertEqual(row["condition"]["event_delivery_expiry"], "2026-12-12T22:00:00+00:00")
+        self.assertEqual(row["condition"]["event_policy_expiry"], "2026-12-12T22:00:00+00:00")
         self.assertIsNone(row["deadline_utc"])
         self.assertEqual(row["condition"]["binding"]["field_path"], "followup_v1.check_at")
         p.advance(1)
         second = p.update(first, "mixed_reply", {"followup_v1": {
-            **env, "check_at": "2026-12-12T10:00:00+02:00",
+            **env, "check_at": "2026-12-13T10:00:00+02:00",
         }})
         p.tick()
         [held] = p.rows()
@@ -641,7 +655,8 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(row["bound_fact_id"], fact)
         self.assertEqual(row["next_eval_at_utc"], "2026-12-18T13:00:00+00:00")
         self.assertIsNone(row["deadline_utc"])
-        self.assertEqual(row["condition"]["event_policy_expiry"], "2026-12-19T22:00:00+00:00")
+        self.assertEqual(row["condition"]["event_delivery_expiry"], "2026-12-20T22:00:00+00:00")
+        self.assertEqual(row["condition"]["event_policy_expiry"], "2026-12-20T22:00:00+00:00")
         self.assertEqual(row["condition"]["binding"]["field_path"], "followup_v1.check_at")
         self.assertIs(row["condition"]["bridge_m4_review"], True)
         self.assertEqual(p.cases()[0]["decision"], "enrolled")
@@ -1940,7 +1955,8 @@ class M5CandidateTests(unittest.TestCase):
         p.tick()
         [row] = p.rows()
         self.assertEqual(row["next_eval_at_utc"], "2026-12-12T18:00:00+00:00")
-        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-12T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_delivery_expiry"), "2026-12-12T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-13T22:00:00+00:00")
 
         p.advance(1)
         second = p.update(first, "event_reconcile", {"followup_v1": {
@@ -1952,7 +1968,8 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(updated["bound_fact_id"], second)
         self.assertEqual(updated["status"], "active")
         self.assertEqual(updated["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
-        self.assertEqual(updated["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
+        self.assertEqual(updated["condition"].get("event_delivery_expiry"), "2026-12-14T22:00:00+00:00")
+        self.assertEqual(updated["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
 
         # Ambiguous update holds the bound follow-up in needs_recheck so obsolete schedule cannot fire.
         p.advance(1)
@@ -1979,7 +1996,8 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(still_held["bound_fact_id"], fourth)
         self.assertEqual(still_held["status"], "needs_recheck")
         self.assertEqual(still_held["next_eval_at_utc"], "2026-12-13T08:03:00+00:00")
-        self.assertEqual(still_held["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
+        self.assertEqual(still_held["condition"].get("event_delivery_expiry"), "2026-12-15T22:00:00+00:00")
+        self.assertEqual(still_held["condition"].get("event_policy_expiry"), "2026-12-16T22:00:00+00:00")
         with p.open() as (_, store, _, runner):
             check_now = datetime(2026, 12, 13, 9, 0, tzinfo=timezone.utc)
             self.assertEqual(runner.gate.evaluate_followup(still_held, ctx=p.owner, now=check_now).decision, "held_recheck")
@@ -2055,7 +2073,8 @@ class M5CandidateTests(unittest.TestCase):
         [replayed] = p.rows()
         self.assertEqual(replayed["bound_fact_id"], third)
         self.assertEqual(replayed["status"], "active")
-        self.assertEqual(replayed["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
+        self.assertEqual(replayed["condition"].get("event_delivery_expiry"), "2026-12-15T22:00:00+00:00")
+        self.assertEqual(replayed["condition"].get("event_policy_expiry"), "2026-12-16T22:00:00+00:00")
         self.assertEqual(p.cases()[0]["reason"], "bound_reconcile")
         self.assertEqual(p.cases()[0]["decision"], "enrolled")
         with p.open() as (_, _, _, runner):
@@ -2071,7 +2090,8 @@ class M5CandidateTests(unittest.TestCase):
         [resumed] = p.rows()
         self.assertEqual(resumed["bound_fact_id"], fourth)
         self.assertEqual(resumed["status"], "active")
-        self.assertEqual(resumed["condition"].get("event_policy_expiry"), "2026-12-16T22:00:00+00:00")
+        self.assertEqual(resumed["condition"].get("event_delivery_expiry"), "2026-12-16T22:00:00+00:00")
+        self.assertEqual(resumed["condition"].get("event_policy_expiry"), "2026-12-17T22:00:00+00:00")
 
     def test_date_only_policy_expiry_blocks_late_gate_and_presend_after_event(self):
         p = self.profile
@@ -2082,12 +2102,18 @@ class M5CandidateTests(unittest.TestCase):
         p.tick()
         [row] = p.rows()
         self.assertIsNone(row["deadline_utc"])
-        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_delivery_expiry"), "2026-12-11T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-12T22:00:00+00:00")
         with p.open() as (_, _, _, runner):
             before = datetime(2026, 12, 11, 19, 0, tzinfo=timezone.utc)
-            after = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)
+            during_day = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)
+            after = datetime(2026, 12, 13, 8, 0, tzinfo=timezone.utc)
             self.assertEqual(runner.gate.evaluate_followup(row, ctx=p.owner, now=before).decision, "eligible")
             self.assertTrue(runner.verifier.verify(row["id"], ctx=p.owner, now=before, require_lease=False).ok)
+            day_gate = runner.gate.evaluate_followup(row, ctx=p.owner, now=during_day)
+            day_verify = runner.verifier.verify(row["id"], ctx=p.owner, now=during_day, require_lease=False)
+            self.assertEqual((day_gate.decision, day_gate.reason), ("expired", "event_delivery_boundary_passed"))
+            self.assertEqual((day_verify.ok, day_verify.reason), (False, "event_delivery_boundary_passed"))
             late_gate = runner.gate.evaluate_followup(row, ctx=p.owner, now=after)
             late_verify = runner.verifier.verify(row["id"], ctx=p.owner, now=after, require_lease=False)
             self.assertEqual((late_gate.decision, late_gate.reason), ("expired", "event_policy_boundary_passed"))
@@ -2126,7 +2152,8 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(cases[dismissed_v1]["decision"], "suppressed")
         [row] = p.rows()
         self.assertEqual(row["bound_fact_id"], eligible_v1)
-        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_delivery_expiry"), "2026-12-11T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-12T22:00:00+00:00")
         with p.open() as (worker, _, _, _), patch.object(worker, "_fact", side_effect=AssertionError("reclassified")):
             self.assertEqual(worker.tick(), 0)
 
@@ -2158,7 +2185,8 @@ class M5CandidateTests(unittest.TestCase):
         self.assertEqual(final_row["status"], "active")
         self.assertEqual(final_row["bound_fact_id"], second)
         self.assertEqual(final_row["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
-        self.assertEqual(final_row["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
+        self.assertEqual(final_row["condition"].get("event_delivery_expiry"), "2026-12-14T22:00:00+00:00")
+        self.assertEqual(final_row["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
         [final_case] = [c for c in p.cases() if c["followup_id"] == final_row["id"]]
         self.assertEqual(final_case["classifier"], CLASSIFIER_VERSION)
 
@@ -2206,7 +2234,8 @@ class M5CandidateTests(unittest.TestCase):
         }})
         p.tick()
         [row] = p.rows()
-        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-11T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_delivery_expiry"), "2026-12-11T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-12T22:00:00+00:00")
         p.advance(1)
         second = p.update(first, "unconfirmed_boundary", {"followup_v1": {
             "category": "reply", "status": "pending", "start_at": "2026-12-15",
@@ -2274,7 +2303,8 @@ class M5CandidateTests(unittest.TestCase):
         [row] = p.rows()
         self.assertEqual(row["bound_fact_id"], fid2)
         self.assertEqual(row["next_eval_at_utc"], "2026-12-13T08:01:00+00:00")
-        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-14T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_delivery_expiry"), "2026-12-14T22:00:00+00:00")
+        self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-15T22:00:00+00:00")
 
     def test_reconciler_before_candidate_tick_preserves_send_budget_rearming(self):
         for initial_env, ep_key, wait_minutes in (
