@@ -803,13 +803,15 @@ class CandidateProcessor:
             return None
         cat, data, _ = groups[0]
         anchors = {}
-        for key in ("start_at", "due_at", "deadline"):
+        for key in ("start_at", "end_at", "due_at", "deadline"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 anchors[key] = val.strip()
         ev = data.get("event")
-        if isinstance(ev, dict) and isinstance(ev.get("start_at"), str) and ev["start_at"].strip():
-            anchors["event.start_at"] = ev["start_at"].strip()
+        if isinstance(ev, dict):
+            for key in ("start_at", "end_at"):
+                if isinstance(ev.get(key), str) and ev[key].strip():
+                    anchors[f"event.{key}"] = ev[key].strip()
         return (cat, str(data.get("episode_key") or "").strip(), anchors)
 
     def _has_changed_future_schedule(self, conn, scope, case, bound, fact, decision, now):
@@ -1038,6 +1040,10 @@ class CandidateProcessor:
                 updated_cond["event_policy_expiry"] = decision.event_policy_expiry
             else:
                 updated_cond.pop("event_policy_expiry", None)
+            if decision.event_delivery_expiry:
+                updated_cond["event_delivery_expiry"] = decision.event_delivery_expiry
+            else:
+                updated_cond.pop("event_delivery_expiry", None)
             has_verified_schedule_change = bool(
                 self._has_changed_future_schedule(conn, scope, case, bound, fact, decision, now)
                 or self._has_changed_explicit_recheck(conn, scope, case, bound, fact, decision, now)
@@ -1139,8 +1145,56 @@ class CandidateProcessor:
             self._handle_tx_result(res, bound, scope)
             return "stale", decision.reason
 
+        # Preserve an already-delivered active item through its event day even after the
+        # pre-event delivery cutoff has passed (do not downgrade to needs_recheck or rearm).
+        if (
+            decision.status == "proposed"
+            and decision.reason == "no_pre_event_window"
+            and bound["status"] == "active"
+            and int(bound["sends_count"] or 0) >= 1
+            and decision.event_policy_expiry
+            and _instant(decision.event_policy_expiry) is not None
+            and _instant(decision.event_policy_expiry) > now
+        ):
+            updated_cond["event_policy_expiry"] = decision.event_policy_expiry
+            if decision.event_delivery_expiry:
+                updated_cond["event_delivery_expiry"] = decision.event_delivery_expiry
+            else:
+                updated_cond.pop("event_delivery_expiry", None)
+            unchanged = (
+                bound["bound_fact_id"] == fact["id"]
+                and int(bound["bound_revision"]) == int(fact["revision"])
+                and bound["bound_structured_sha256"] == fact["structured_sha256"]
+                and existing_cond == updated_cond
+            )
+            if not unchanged:
+                res = self.store.rebind_followup(
+                    bound["id"],
+                    fact["id"],
+                    ctx=fu_ctx,
+                    actor="m5_policy",
+                    event_type="CANDIDATE_RECONCILED",
+                    new_status="active",
+                    reason="awaiting_outcome_in_event_window",
+                    condition=updated_cond,
+                    expected_bound_fact_id=bound["bound_fact_id"],
+                    expected_bound_revision=int(bound["bound_revision"]),
+                    expected_status=bound["status"],
+                    expected_state_version=int(bound["state_version"]),
+                    expected_target_revision=int(fact["revision"]),
+                    expected_target_structured_sha256=fact["structured_sha256"],
+                    respect_active_lease=True,
+                    astakos_client=self.memory,
+                    _candidate_transaction=conn,
+                    now=now,
+                )
+                self._handle_tx_result(res, bound, scope)
+            enrolled = updated_cond.get("bridge_m4_review") is True
+            return ("enrolled" if enrolled else "accepted"), "bound_reconcile"
+
         updated_cond.pop("binding", None)
         updated_cond.pop("event_policy_expiry", None)
+        updated_cond.pop("event_delivery_expiry", None)
         if fact["verification_state"] == "user_confirmed" and is_interval_current(
             fact["valid_from"], fact["valid_until"], now,
         ):
@@ -1349,7 +1403,7 @@ class CandidateProcessor:
         upgrade_rows = conn.execute(
             """SELECT * FROM candidate_cases
                WHERE scope=? AND policy_epoch=? AND classifier!=? AND reason!='ambiguous_lineage'
-                 AND (decision='proposed' OR (decision IN ('accepted','enrolled') AND schedule_policy='event_policy_recheck'))
+                 AND (decision='proposed' OR (decision IN ('accepted','enrolled') AND schedule_policy IN ('event_policy_recheck','explicit')))
                ORDER BY id LIMIT ?""",
             (self.scope_id, state["epoch"], CLASSIFIER_VERSION, SWEEP_SIZE),
         ).fetchall()
@@ -1403,6 +1457,8 @@ class CandidateProcessor:
             condition["binding"] = decision.binding
         if decision.event_policy_expiry:
             condition["event_policy_expiry"] = decision.event_policy_expiry
+        if decision.event_delivery_expiry:
+            condition["event_delivery_expiry"] = decision.event_delivery_expiry
         if predecessor_followup_id:
             condition["predecessor_followup_id"] = predecessor_followup_id
             condition["prior_lifetime_sends"] = int(prior_lifetime_sends)
