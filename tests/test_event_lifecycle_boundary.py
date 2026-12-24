@@ -519,6 +519,180 @@ class EventLifecycleBoundaryTests(unittest.TestCase):
         )
         self.assertEqual(bucket, "awaiting_outcome_exhausted")
 
+    def test_upgrade_reclassification_updates_explicit_date_only_schedules(self) -> None:
+        """Upgrading deterministic_v3 -> v4 also updates tracked explicit date-only schedules."""
+        import json as _json
+
+        t_create = datetime.fromisoformat("2026-12-22T12:00:00+02:00").astimezone(timezone.utc)
+        self.now_holder[0] = t_create
+        f_task = self._add_task(
+            "Explicit task check scheduled for 2026-12-24.",
+            {"category": "task", "status": "scheduled", "responsibility": "owner",
+             "episode_key": "upgrade-explicit-task", "start_at": "2026-12-24",
+             "check_at": "2026-12-23T18:00:00+02:00"},
+            now=t_create,
+        )
+        f_appt = self._add_task(
+            "Explicit appointment check scheduled for 2026-12-24.",
+            {"category": "appointment", "status": "scheduled", "responsibility": "owner",
+             "episode_key": "upgrade-explicit-appt", "start_at": "2026-12-24",
+             "check_at": "2026-12-23T18:00:00+02:00"},
+            now=t_create,
+        )
+        self.processor.tick()
+        by_fact = {
+            r["bound_fact_id"]: r
+            for r in self.bridge_store.list_followups(ctx=self.ctx, channel="telegram", limit=10)
+        }
+        self.assertIn(f_task["id"], by_fact)
+        self.assertIn(f_appt["id"], by_fact)
+        with self.bridge_store._lock, self.bridge_store._conn:
+            for fid_mem in (f_task["id"], f_appt["id"]):
+                row = by_fact[fid_mem]
+                case_row = self.bridge_store._conn.execute(
+                    "SELECT schedule_policy FROM candidate_cases WHERE followup_id=?",
+                    (row["id"],),
+                ).fetchone()
+                self.assertEqual(case_row["schedule_policy"], "explicit")
+                self._record_sent_delivery(
+                    row["id"], fid_mem, 1,
+                    datetime.fromisoformat("2026-12-23T18:00:00+02:00").astimezone(timezone.utc),
+                    f"msg-exp-{fid_mem[:6]}",
+                )
+                cond_v3 = dict(row["condition"])
+                cond_v3["event_policy_expiry"] = "2026-12-23T22:00:00+00:00"
+                cond_v3.pop("event_delivery_expiry", None)
+                self.bridge_store._conn.execute(
+                    "UPDATE followups SET condition_json=? WHERE id=?",
+                    (_json.dumps(cond_v3), row["id"]),
+                )
+                self.bridge_store._conn.execute(
+                    "UPDATE candidate_cases SET classifier='deterministic_v3' WHERE followup_id=?",
+                    (row["id"],),
+                )
+
+        # Upgrade tick runs ON Dec 24 at 09:00 Athens.
+        t_day = datetime.fromisoformat("2026-12-24T09:00:00+02:00").astimezone(timezone.utc)
+        self.now_holder[0] = t_day
+        self.processor.tick()
+        self.reconciler.reconcile(ctx=self.ctx, now=t_day)
+        for fid_mem in (f_task["id"], f_appt["id"]):
+            row = self.bridge_store.get_followup(by_fact[fid_mem]["id"], ctx=self.ctx, channel="telegram")
+            self.assertEqual(row["status"], "active", row)
+            self.assertEqual((row["sends_count"], row["max_sends"]), (1, 1))
+            self.assertEqual(row["condition"].get("event_policy_expiry"), "2026-12-24T22:00:00+00:00")
+            with self.bridge_store._lock:
+                case_row = self.bridge_store._conn.execute(
+                    "SELECT classifier FROM candidate_cases WHERE followup_id=?",
+                    (row["id"],),
+                ).fetchone()
+            self.assertEqual(case_row["classifier"], CLASSIFIER_VERSION)
+
+        # After event day ends, both expire at event_policy_boundary_passed.
+        t_after = datetime.fromisoformat("2026-12-25T00:00:24+02:00").astimezone(timezone.utc)
+        self.now_holder[0] = t_after
+        self.reconciler.reconcile(ctx=self.ctx, now=t_after)
+        for fid_mem in (f_task["id"], f_appt["id"]):
+            row = self.bridge_store.get_followup(by_fact[fid_mem]["id"], ctx=self.ctx, channel="telegram")
+            self.assertEqual((row["status"], row["close_reason"]), ("expired", "event_policy_boundary_passed"))
+
+    def test_ongoing_timed_multiday_event_revision_preserves_active_delivered_item(self) -> None:
+        """Content-only revision between start_at and end_at preserves active 1/1 timed multi-day event."""
+        t_create = datetime.fromisoformat("2026-12-22T12:00:00+02:00").astimezone(timezone.utc)
+        self.now_holder[0] = t_create
+        f = self._add_task(
+            "Multi-day conference from 2026-12-24 09:00 to 2026-12-26 18:00.",
+            {"category": "appointment", "status": "scheduled", "responsibility": "owner",
+             "episode_key": "timed-multiday-conf",
+             "start_at": "2026-12-24T09:00:00+02:00",
+             "end_at": "2026-12-26T18:00:00+02:00"},
+            now=t_create,
+        )
+        self.processor.tick()
+        row = self.bridge_store.list_followups(ctx=self.ctx, bound_fact_id=f["id"], channel="telegram")[0]
+        self._record_sent_delivery(
+            row["id"], f["id"], 1,
+            datetime.fromisoformat("2026-12-23T18:00:00+02:00").astimezone(timezone.utc),
+            "msg-conf-1",
+        )
+
+        # Content-only update on Dec 25 (ongoing event between start_at and end_at).
+        t_mid = datetime.fromisoformat("2026-12-25T12:00:00+02:00").astimezone(timezone.utc)
+        self.now_holder[0] = t_mid
+        upd = self.mem_store.update_fact(
+            "Multi-day conference from 2026-12-24 09:00 to 2026-12-26 18:00 — hall B.",
+            ctx=self.mem_ctx, replaces_id=f["id"], expected_revision=1,
+            memory_type="fact", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "timed-multiday-conf",
+                "start_at": "2026-12-24T09:00:00+02:00",
+                "end_at": "2026-12-26T18:00:00+02:00",
+            }},
+            now=t_mid,
+        )
+        self.assertEqual(upd["status"], "updated", upd)
+        self.processor.tick()
+        after = self.bridge_store.get_followup(row["id"], ctx=self.ctx, channel="telegram")
+        self.assertEqual(after["bound_fact_id"], upd["id"])
+        self.assertEqual(after["bound_revision"], 2)
+        self.assertEqual(after["status"], "active", after)
+        self.assertEqual((after["sends_count"], after["max_sends"]), (1, 1))
+        self.assertEqual(after["condition"].get("event_delivery_expiry"), "2026-12-24T07:00:00+00:00")
+        self.assertEqual(after["condition"].get("event_policy_expiry"), "2026-12-26T16:00:00+00:00")
+
+        self.reconciler.reconcile(ctx=self.ctx, now=t_mid)
+        self.assertEqual(self.bridge_store.get_followup(row["id"], ctx=self.ctx, channel="telegram")["status"], "active")
+
+        t_after = datetime.fromisoformat("2026-12-26T18:01:00+02:00").astimezone(timezone.utc)
+        self.reconciler.reconcile(ctx=self.ctx, now=t_after)
+        ended = self.bridge_store.get_followup(row["id"], ctx=self.ctx, channel="telegram")
+        self.assertEqual((ended["status"], ended["close_reason"]), ("expired", "event_policy_boundary_passed"))
+
+    def test_invalid_calendar_end_date_on_timed_event_returns_clarify_time_without_stalling_cursor(self) -> None:
+        """Invalid or overflow date-shaped end_at returns clarify_time instead of stalling candidate tick."""
+        for env in (
+            {"category": "appointment", "status": "scheduled", "responsibility": "owner",
+             "start_at": "2026-12-24T09:00:00+02:00", "end_at": "2026-13-26"},
+            {"category": "appointment", "status": "scheduled", "responsibility": "owner",
+             "start_at": "2026-12-24T09:00:00+02:00", "end_at": "9999-12-31"},
+            {"category": "task", "status": "scheduled", "responsibility": "owner",
+             "start_at": "2026-12-24", "end_at": "9999-12-31"},
+        ):
+            dec = self._classify_fact(env, now_iso="2026-12-22T12:00:00+02:00")
+            self.assertEqual((dec.status, dec.reason), ("proposed", "clarify_time"), env)
+
+        t_create = datetime.fromisoformat("2026-12-22T12:00:00+02:00").astimezone(timezone.utc)
+        self.now_holder[0] = t_create
+        f_bad = self._add_task(
+            "Invalid end date event 2026-12-24.",
+            {"category": "appointment", "status": "scheduled", "responsibility": "owner",
+             "episode_key": "bad-end-date",
+             "start_at": "2026-12-24T09:00:00+02:00", "end_at": "2026-13-26"},
+            now=t_create,
+        )
+        f_good = self._add_task(
+            "Valid task after invalid end date event.",
+            {"category": "task", "status": "scheduled", "responsibility": "owner",
+             "episode_key": "after-bad-end", "start_at": "2026-12-24"},
+            now=t_create,
+        )
+        self.processor.tick()
+        with self.bridge_store._lock:
+            bad_case = self.bridge_store._conn.execute(
+                "SELECT decision, reason FROM candidate_cases WHERE source_fact_id=?",
+                (f_bad["id"],),
+            ).fetchone()
+            good_case = self.bridge_store._conn.execute(
+                "SELECT decision, followup_id FROM candidate_cases WHERE source_fact_id=?",
+                (f_good["id"],),
+            ).fetchone()
+        self.assertIsNotNone(bad_case)
+        self.assertEqual((bad_case["decision"], bad_case["reason"]), ("proposed", "clarify_time"))
+        self.assertIsNotNone(good_case)
+        self.assertEqual(good_case["decision"], "enrolled")
+        self.assertIsNotNone(good_case["followup_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

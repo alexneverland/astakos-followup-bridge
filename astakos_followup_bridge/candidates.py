@@ -1403,7 +1403,7 @@ class CandidateProcessor:
         upgrade_rows = conn.execute(
             """SELECT * FROM candidate_cases
                WHERE scope=? AND policy_epoch=? AND classifier!=? AND reason!='ambiguous_lineage'
-                 AND (decision='proposed' OR (decision IN ('accepted','enrolled') AND schedule_policy='event_policy_recheck'))
+                 AND (decision='proposed' OR (decision IN ('accepted','enrolled') AND schedule_policy IN ('event_policy_recheck','explicit')))
                ORDER BY id LIMIT ?""",
             (self.scope_id, state["epoch"], CLASSIFIER_VERSION, SWEEP_SIZE),
         ).fetchall()

@@ -385,39 +385,42 @@ def _day_start_instant(day, zone):
 
 def _resolve_event_end_boundary(start_raw, end_raw, zone, *, is_date_only):
     """Return (delivery_expiry_utc, policy_expiry_utc) or (None, None) on invalid bounds."""
-    if is_date_only:
-        start_day = date.fromisoformat(start_raw)
-        delivery_limit = _day_start_instant(start_day, zone)
-        if end_raw is None:
-            end_day = start_day
-        elif isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw):
-            end_day = date.fromisoformat(end_raw)
-            if end_day < start_day:
+    try:
+        if is_date_only:
+            start_day = date.fromisoformat(start_raw)
+            delivery_limit = _day_start_instant(start_day, zone)
+            if end_raw is None:
+                end_day = start_day
+            elif isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw):
+                end_day = date.fromisoformat(end_raw)
+                if end_day < start_day:
+                    return None, None
+            else:
                 return None, None
-        else:
-            return None, None
-        policy_limit = _day_start_instant(end_day + timedelta(days=1), zone)
-        if delivery_limit is None or policy_limit is None or policy_limit <= delivery_limit:
-            return None, None
-        return delivery_limit, policy_limit
+            policy_limit = _day_start_instant(end_day + timedelta(days=1), zone)
+            if delivery_limit is None or policy_limit is None or policy_limit <= delivery_limit:
+                return None, None
+            return delivery_limit, policy_limit
 
-    start_dt = _instant(start_raw)
-    if start_dt is None:
-        return None, None
-    if end_raw is None:
-        return start_dt, start_dt
-    if isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw):
-        end_day = date.fromisoformat(end_raw)
-        if end_day < start_dt.astimezone(zone).date():
+        start_dt = _instant(start_raw)
+        if start_dt is None:
             return None, None
-        policy_limit = _day_start_instant(end_day + timedelta(days=1), zone)
-        if policy_limit is None or policy_limit <= start_dt:
+        if end_raw is None:
+            return start_dt, start_dt
+        if isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw):
+            end_day = date.fromisoformat(end_raw)
+            if end_day < start_dt.astimezone(zone).date():
+                return None, None
+            policy_limit = _day_start_instant(end_day + timedelta(days=1), zone)
+            if policy_limit is None or policy_limit <= start_dt:
+                return None, None
+            return start_dt, policy_limit
+        end_dt = _instant(end_raw)
+        if end_dt is None or end_dt <= start_dt:
             return None, None
-        return start_dt, policy_limit
-    end_dt = _instant(end_raw)
-    if end_dt is None or end_dt <= start_dt:
+        return start_dt, end_dt
+    except (ValueError, TypeError, OverflowError):
         return None, None
-    return start_dt, end_dt
 
 
 def _date_recheck(fact, value, zone_name, cutoff, hours, now, valid_until, *, end_value=None, gate_policy=None):
@@ -636,16 +639,18 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                 return Decision("proposed", "clarify_time", category, trigger, episode=episode)
             schedule = max(now, anchor + timedelta(minutes=offset))
             allowed_limit = policy_limit if is_explicit_owner_check else event_limit
+            policy_expiry_iso = policy_limit.isoformat()
+            delivery_expiry_iso = allowed_limit.isoformat()
             if schedule >= allowed_limit:
-                return Decision("proposed", "no_pre_event_window", category, trigger, episode=episode)
+                return Decision("proposed", "no_pre_event_window", category, trigger, episode=episode,
+                                event_policy_expiry=policy_expiry_iso,
+                                event_delivery_expiry=delivery_expiry_iso)
             if valid_until is not None and schedule >= valid_until:
                 return Decision("proposed", "outside_fact_validity", category, trigger, episode=episode)
             binding = {
                 "field_path": prefix + field, "rule": rule, "value_type": "datetime",
                 "timezone": "UTC", "reminder_offset_minutes": offset,
             }
-            policy_expiry_iso = policy_limit.isoformat()
-            delivery_expiry_iso = allowed_limit.isoformat()
             return Decision("eligible", "explicit_schedule", category, trigger,
                             next_at=schedule.isoformat(), schedule_policy="explicit",
                             binding=binding, episode=episode,
@@ -696,16 +701,18 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         if latest is not None and latest <= now:
             return Decision("stale", "time_passed", category, trigger, episode=episode)
         schedule = max(now, anchor + timedelta(minutes=offset))
+        policy_expiry_iso = policy_limit.isoformat() if policy_limit is not None else None
+        delivery_expiry_iso = event_limit.isoformat() if event_limit is not None else None
         if event_limit is not None and schedule >= event_limit:
-            return Decision("proposed", "no_pre_event_window", category, trigger, episode=episode)
+            return Decision("proposed", "no_pre_event_window", category, trigger, episode=episode,
+                            event_policy_expiry=policy_expiry_iso,
+                            event_delivery_expiry=delivery_expiry_iso)
         if latest is not None and schedule >= latest:
             return Decision("proposed", "outside_fact_validity", category, trigger, episode=episode)
         binding = {
             "field_path": prefix + field, "rule": rule, "value_type": "datetime",
             "timezone": "UTC", "reminder_offset_minutes": offset,
         }
-        policy_expiry_iso = policy_limit.isoformat() if policy_limit is not None else None
-        delivery_expiry_iso = event_limit.isoformat() if event_limit is not None else None
         extra_sem = []
         if policy_expiry_iso:
             extra_sem.append(policy_expiry_iso)
