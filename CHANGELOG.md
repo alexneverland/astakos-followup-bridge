@@ -4,6 +4,14 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.4] - 2026-12-24
+
+Paired with Astakos Memory `v0.2.0-rc.6` (`4b3ac46414801c45bcae56c1b9687b8302044b4a`) and Astakos Memory Explorer `v1.0.0-rc.2`. Schema v6 unchanged, 6 tools unchanged, zero new dependencies or LLM calls.
+
+- **Separate event delivery cutoff from lifecycle expiry (`deterministic_v4`)**: Across `candidate_rules.py`, `gate.py`, `delivery.py`, `candidates.py`, `review.py`, and `hermes_plugin.py`, split `event_delivery_expiry` (pre-event reminder delivery cutoff) from `event_policy_expiry` (end of event day / multi-day `end_at` lifecycle expiry) so delivered `1/1` date-only and ongoing timed multi-day items stay `active` awaiting outcome until the event ends instead of expiring at midnight on start day.
+- **Multi-day `end_at` / `event.end_at`, DST, same-day rechecks, and upgrade safety**: Support multi-day event boundaries with Europe/Athens DST/skipped-midnight handling, allow explicit same-day owner rechecks on date-only tasks, preserve resolved boundaries on ongoing delivered `no_pre_event_window` revisions, include both `event_policy_recheck` and `explicit` schedules in `_reclassify_upgraded()`, and return `("proposed", "clarify_time")` on invalid or overflow calendar `end_at` dates without stalling the candidate cursor.
+- **Verification**: 278/278 local Bridge tests (`BRIDGE_TEST_HERMES=1`, 0 skips), 401/401 paired Memory tests (0 skips), 8/8 GitHub CI matrix & Codex Review clean on PR #28 (`6404c6d`).
+
 ## [0.1.0-rc.3] - 2026-12-23
 
 Paired with Astakos Memory `v0.2.0-rc.5` (`442dfa7bc992cef086706d892502f81dd53869af`) and Astakos Memory Explorer `v1.0.0-rc.2`. Schema v6 unchanged, 6 tools unchanged, zero new dependencies or LLM calls.
