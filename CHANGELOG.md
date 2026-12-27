@@ -4,6 +4,15 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.5] - 2026-12-27
+
+Paired with Astakos Memory `v0.2.0-rc.9` and Explorer `v1.0.0-rc.2`. Schema v6 and six tools unchanged, no new dependencies or LLM calls.
+
+- Reconcile revoked facts, affected dependencies and rapid revoke/restore chronology without cancelling unrelated episode aliases or newer restored follow-ups.
+- Recognize verified owner feedback for enrollment and outdated-item invalidation.
+- Fence delayed outage-recovery replay against rearming reminders already sent after the original observation.
+- Pin paired CI to the final Memory rc.9 release commit; upgrade Memory first.
+
 ## [0.1.0-rc.4] - 2026-12-24
 
 Paired with Astakos Memory `v0.2.0-rc.6` (`4b3ac46414801c45bcae56c1b9687b8302044b4a`) and Astakos Memory Explorer `v1.0.0-rc.2`. Schema v6 unchanged, 6 tools unchanged, zero new dependencies or LLM calls.
