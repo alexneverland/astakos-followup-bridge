@@ -424,6 +424,103 @@ class TestPhase25BridgeHardeningOffline(unittest.TestCase):
             confirmed_reschedule_anchor(c2, bound, now, {"f_orig": p2}.get, attempt_started_at=sent_at.isoformat())
         )
 
+    def test_codex_alias_revoke_same_tick_add_revoke_restore_and_post_restore_rev_drift(self) -> None:
+        t0 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            _, config, astakos_db, bridge_db, ctx = self._setup_env(td)
+            env_shared = {
+                "followup_v1": {
+                    "category": "delivery",
+                    "status": "scheduled",
+                    "responsibility": "owner",
+                    "episode_key": "shared-alias-ep",
+                    "check_at": utc_now(t0 + timedelta(hours=3)),
+                }
+            }
+            with AstakosReadOnlyClient(astakos_db) as mem, BridgeStore(bridge_db, astakos_client=mem) as store:
+                proc = CandidateProcessor(config, ctx, store, mem, clock=lambda: t0)
+                proc.set_policy(LEVELS["enroll"])
+
+                # 1. P1: Revoking an episode-dedup alias must NOT cancel the still-active source follow-up.
+                _insert_fact(
+                    astakos_db, fact_id="f_src", profile_id=config.profile_id,
+                    structured_value=env_shared, content="Original source delivery",
+                    created_at=utc_now(t0), observed_at=utc_now(t0), log_action="ADD",
+                )
+                proc.tick()
+                fid_src = store.list_followups(ctx=ctx, channel="telegram")[0]["id"]
+
+                t1 = t0 + timedelta(minutes=1)
+                _insert_fact(
+                    astakos_db, fact_id="f_alias", profile_id=config.profile_id,
+                    slot_key="other.slot",
+                    structured_value=env_shared, content="Independent aliased delivery",
+                    created_at=utc_now(t1), observed_at=utc_now(t1), log_action="ADD",
+                )
+                proc1 = CandidateProcessor(config, ctx, store, mem, clock=lambda: t1)
+                proc1.tick()
+                t2 = t0 + timedelta(minutes=2)
+                _set_fact_field(astakos_db, "f_alias", status="revoked", revision=2, updated_at=utc_now(t2))
+                _append_log(astakos_db, config.profile_id, "REVOKE", "f_alias", utc_now(t2), "other.slot")
+                proc2 = CandidateProcessor(config, ctx, store, mem, clock=lambda: t2)
+                proc2.tick()
+                self.assertEqual(store.get_followup(fid_src, ctx=ctx)["status"], "active")
+
+                # 2. P2 (candidates.py): ADD + REVOKE + RESTORE arriving before one tick preserves the new follow-up.
+                env_accum = {
+                    "followup_v1": {
+                        "category": "delivery",
+                        "status": "scheduled",
+                        "responsibility": "owner",
+                        "episode_key": "accum-rr-ep",
+                        "check_at": utc_now(t0 + timedelta(hours=5)),
+                    }
+                }
+                _insert_fact(
+                    astakos_db, fact_id="f_acc", profile_id=config.profile_id,
+                    slot_key="acc.slot",
+                    structured_value=env_accum, content="Accumulated delivery",
+                    revision=3, status="active",
+                    created_at=utc_now(t0 + timedelta(minutes=3)),
+                    observed_at=utc_now(t0 + timedelta(minutes=3)),
+                )
+                _append_log(astakos_db, config.profile_id, "ADD", "f_acc", utc_now(t0), "acc.slot")
+                _append_log(astakos_db, config.profile_id, "REVOKE", "f_acc", utc_now(t0 + timedelta(minutes=1)), "acc.slot")
+                _append_log(astakos_db, config.profile_id, "RESTORE", "f_acc", utc_now(t0 + timedelta(minutes=2)), "acc.slot")
+                proc3 = CandidateProcessor(config, ctx, store, mem, clock=lambda: t0 + timedelta(minutes=3))
+                proc3.tick()
+                acc_rows = [r for r in store.list_followups(ctx=ctx, channel="telegram") if r["bound_fact_id"] == "f_acc"]
+                self.assertEqual(len(acc_rows), 1)
+                self.assertEqual(acc_rows[0]["status"], "active")
+
+                # 3. P2 (reconciler.py): Post-restore manual follow-up survives unrelated revision bump after old REVOKE.
+                _insert_fact(
+                    astakos_db, fact_id="f_post_rev", profile_id=config.profile_id,
+                    slot_key="post.slot", structured_value={}, content="Post restore manual",
+                    revision=3, status="active",
+                    created_at=utc_now(t0 + timedelta(minutes=2)),
+                    observed_at=utc_now(t0 + timedelta(minutes=2)),
+                )
+                _append_log(astakos_db, config.profile_id, "REVOKE", "f_post_rev", utc_now(t0 + timedelta(minutes=1)), "post.slot")
+                _append_log(astakos_db, config.profile_id, "RESTORE", "f_post_rev", utc_now(t0 + timedelta(minutes=2)), "post.slot")
+                cr_post = store.create_followup(
+                    ctx=ctx,
+                    fact_id="f_post_rev",
+                    title="Post-restore manual with later rev bump",
+                    trigger_kind="scheduled_recheck",
+                    next_eval_at=utc_now(t0 + timedelta(hours=6)),
+                    delivery_channel="telegram",
+                    actor="owner",
+                    now=t0 + timedelta(minutes=3),
+                )
+                self.assertEqual(cr_post["status"], "created")
+                # Unrelated in-place revision bump (e.g., FEEDBACK_HELPFUL) after post-restore creation
+                _set_fact_field(astakos_db, "f_post_rev", revision=4, updated_at=utc_now(t0 + timedelta(minutes=4)))
+                Reconciler(store, mem).reconcile(ctx=ctx, now=t0 + timedelta(minutes=5))
+                post_row = store.get_followup(cr_post["id"], ctx=ctx)
+                self.assertEqual(post_row["status"], "needs_recheck")
+                self.assertNotEqual(post_row["close_reason"], "bound_fact_revoked_then_restored")
+
 
 class TestPhase25PairedLiveMemory(unittest.TestCase):
     def setUp(self) -> None:

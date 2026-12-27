@@ -352,9 +352,16 @@ class CandidateProcessor:
                 _write_state_cas(conn, self.key, state, raw_before)
                 return 0
 
-            for _, action, fact_id, _ in page:
+            fresh_active_in_tick = set()
+            for entry in page:
+                _, action, fact_id, _ = entry[:4]
+                event_ts = entry[4] if len(entry) > 4 else ""
                 if action in CHANGE_ACTIONS and _tracked_id(fact_id):
-                    self._consume(conn, scope, state, action, fact_id, now)
+                    self._consume(
+                        conn, scope, state, action, fact_id, now,
+                        event_ts=event_ts,
+                        fresh_active_in_tick=fresh_active_in_tick,
+                    )
             self._reclassify_upgraded(conn, scope, state, now)
             if state.get("terminal_lineage_repair") != TERMINAL_LINEAGE_REPAIR:
                 # Resume a bounded sweep of already tracked cases after upgrading.
@@ -1296,19 +1303,30 @@ class CandidateProcessor:
         if case["decision"] != "suppressed":
             self._save_state(conn, case, "revoked", reason, now, clear=True)
 
-    def _consume(self, conn, scope, state, action, fact_id, now):
+    def _consume(self, conn, scope, state, action, fact_id, now, *, event_ts="", fresh_active_in_tick=None):
         existing = self._case(conn, fact_id)
         fact = self._fact(scope, fact_id)
         if action == "REVOKE":
-            target_case = existing
+            target_case = existing if (existing is not None and existing["source_fact_id"] == fact_id) else None
             if target_case is None and fact is not None:
                 parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
                 if not ambiguous:
                     target_case = next(iter(parents.values()), None)
-            if target_case is not None and (
-                target_case["source_fact_id"] == fact_id
-                or (fact is not None and fact["status"] == "revoked")
-            ):
+            if target_case is not None:
+                # If the current snapshot is already active (REVOKE -> RESTORE within one poll window),
+                # preserve any candidate/follow-up created against the restored fact instead of cancelling it.
+                if fact is not None and fact["status"] == "active":
+                    if fresh_active_in_tick is not None and fact_id in fresh_active_in_tick:
+                        return
+                    revoke_dt = _instant(event_ts) if event_ts else None
+                    if revoke_dt is not None:
+                        bound_row = (
+                            conn.execute("SELECT created_at_utc FROM followups WHERE id=?", (target_case["followup_id"],)).fetchone()
+                            if target_case["followup_id"] else None
+                        )
+                        ref_dt = _instant(bound_row["created_at_utc"]) if bound_row is not None else _instant(target_case["created_at"])
+                        if ref_dt is not None and ref_dt > revoke_dt:
+                            return
                 self._revoke_case_and_managed_followup(conn, scope, state, target_case, now, reason="source_revoked")
                 return
             if fact is None or fact["status"] == "revoked":
@@ -1318,7 +1336,7 @@ class CandidateProcessor:
                 self._save_state(conn, existing, "revoked", "source_unavailable", now, clear=True)
             return
         if fact["status"] == "revoked":
-            target_case = existing
+            target_case = existing if (existing is not None and existing["source_fact_id"] == fact_id) else None
             if target_case is None:
                 parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
                 if ambiguous:
@@ -1338,6 +1356,8 @@ class CandidateProcessor:
                 case = next(iter(parents.values()), None)
             self._expire_or_hold_invalid(conn, scope, state, case, fact, now)
             return
+        if fresh_active_in_tick is not None:
+            fresh_active_in_tick.add(fact_id)
         self._consider(conn, scope, state, existing, fact, now)
 
     def _consider(self, conn, scope, state, existing, fact, now, *, allow_reclassify=False):

@@ -1141,9 +1141,12 @@ class Reconciler:
         if snap_status == "active" and revoked_log_ts is not None:
             revoked_dt = _parse_utc_dt(revoked_log_ts)
             created_dt = _parse_utc_dt(fu.get("created_at_utc"))
-            if snap_rev > int(fu["bound_revision"]) or (
-                revoked_dt is not None and created_dt is not None and revoked_dt > created_dt
-            ):
+            was_revoked_after_creation = (
+                revoked_dt > created_dt
+                if (revoked_dt is not None and created_dt is not None)
+                else (snap_rev > int(fu["bound_revision"]))
+            )
+            if was_revoked_after_creation:
                 return self._transition_with_cas(
                     fu=fu,
                     new_status="cancelled",

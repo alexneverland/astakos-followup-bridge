@@ -723,7 +723,7 @@ class AstakosReadOnlyClient:
                 ).fetchall()
                 return (
                     (int(head["id"]) if head else 0, sequence, stamp(head)), stamp(anchor),
-                    [(int(row["id"]), row["action"], row["allowed_target"], stamp(row[:4])) for row in rows],
+                    [(int(row["id"]), row["action"], row["allowed_target"], stamp(row[:4]), str(row["ts"] or "")) for row in rows],
                 )
             finally:
                 self._conn.execute("ROLLBACK")
