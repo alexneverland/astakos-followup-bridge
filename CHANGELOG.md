@@ -4,6 +4,13 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.7] - 2026-12-27
+
+Portable IANA timezone scheduling and locale-aware notifications, paired with Astakos Memory `v0.2.0-rc.11` and Explorer `v1.0.0-rc.2`. Schema v6, tool contracts, dependencies and LLM invocation budget unchanged.
+
+- Use the configured Bridge IANA timezone for provisioning, offset-free manual scheduling, and quiet hours; require an explicit offset for skipped or repeated local DST times (PR #34).
+- Accept locale tags with deterministic English template fallback, allow configurable unambiguous or local numeric notification date formats, and preserve owner-authored natural questions (PR #34).
+
 ## [0.1.0-rc.6] - 2026-12-27
 
 Paired with Astakos Memory `v0.2.0-rc.10` and Explorer `v1.0.0-rc.2`. Schema v6, tool contracts, dependencies and LLM invocation budget unchanged.
