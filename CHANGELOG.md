@@ -4,6 +4,14 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.6] - 2026-12-27
+
+Paired with Astakos Memory `v0.2.0-rc.10` and Explorer `v1.0.0-rc.2`. Schema v6, tool contracts, dependencies and LLM invocation budget unchanged.
+
+- Natural outcome check-ins use confirmed private facts and existing owner grants, configured delay, quiet hours, bounded delivery and revision/closure checks (PR #32).
+- Natural check-ins are independent of Hermes Autonomous, with no new config or scheduler inspection; separate proactive plugins may send on the same topic. Regular Bridge follow-up policy remains unchanged.
+- Optional roadmap items deferred; no additional scheduler or delivery mechanism.
+
 ## [0.1.0-rc.5] - 2026-12-27
 
 Paired with Astakos Memory `v0.2.0-rc.9` and Explorer `v1.0.0-rc.2`. Schema v6 and six tools unchanged, no new dependencies or LLM calls.
