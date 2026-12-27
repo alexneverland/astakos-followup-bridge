@@ -174,6 +174,18 @@ def is_owner_followup_reschedule(fact):
     return _primary_schedule_signature(projected) is not None
 
 
+def _origin_observed_ok(origin, started_at, now, *, requested_at=None):
+    raw_obs = origin.get("observed_at")
+    if raw_obs is None or raw_obs == "":
+        return True
+    obs_at = _instant(raw_obs)
+    if obs_at is None or not (started_at <= obs_at <= now):
+        return False
+    if requested_at is not None and requested_at <= obs_at:
+        return False
+    return True
+
+
 def confirmed_reschedule_anchor(fact, bound, now, read_parent, *, attempt_started_at):
     """Verify reciprocal single-parent lineage for a changed primary schedule anchor (start_at/due_at/deadline)."""
     if fact is None or fact.get("status") != "active" or fact.get("verification_state") != "user_confirmed":
@@ -215,7 +227,8 @@ def confirmed_reschedule_anchor(fact, bound, now, read_parent, *, attempt_starte
             if parent_sig[2] == new_sig[2]:
                 return None
             recorded_at = _instant(origin.get("created_at"))
-            if recorded_at is None or not (started_at <= recorded_at <= now):
+            if (recorded_at is None or not (started_at <= recorded_at <= now)
+                    or not _origin_observed_ok(origin, started_at, now)):
                 return None
             return new_sig
         if same_segment and _primary_schedule_signature(parent) == new_sig:
@@ -274,7 +287,8 @@ def confirmed_recheck_anchor(fact, bound, now, read_parent, *, attempt_started_a
             recorded_at = _instant(origin.get("created_at"))
             if (len(prior) > 1 or any(v is None or v == requested_at for v in prior)
                     or recorded_at is None or not started_at <= recorded_at <= now
-                    or requested_at <= recorded_at):
+                    or requested_at <= recorded_at
+                    or not _origin_observed_ok(origin, started_at, now, requested_at=requested_at)):
                 return None
             return requested_at
         if same_segment and _owner_check_signature(parent) == signature:

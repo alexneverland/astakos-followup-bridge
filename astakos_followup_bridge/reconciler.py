@@ -225,6 +225,7 @@ class Reconciler:
         expired_leaves: List[str] = []
         forgotten_leaves: List[str] = []
         archived_leaves: List[str] = []
+        revoked_leaves: List[str] = []
         inaccessible_leaves: List[str] = []
         intermediate_nodes: List[Tuple[str, int]] = []
         ambiguous = False
@@ -269,6 +270,9 @@ class Reconciler:
             if status == "forgotten":
                 forgotten_leaves.append(nid)
                 continue
+            if status == "revoked":
+                revoked_leaves.append(nid)
+                continue
             if status == "archived":
                 archived_leaves.append(nid)
                 continue
@@ -305,6 +309,7 @@ class Reconciler:
             "expired_leaves": expired_leaves,
             "forgotten_leaves": forgotten_leaves,
             "archived_leaves": archived_leaves,
+            "revoked_leaves": revoked_leaves,
             "inaccessible_leaves": inaccessible_leaves,
             "intermediate_nodes": intermediate_nodes,
             "ambiguous": ambiguous,
@@ -736,6 +741,18 @@ class Reconciler:
                 detail={"old_fact_id": bound_fact_id, "forgotten_ids": frontier["forgotten_leaves"]},
                 now=now_dt,
             )
+        if frontier["revoked_leaves"]:
+            return self._transition_with_cas(
+                fu=fu,
+                new_status="cancelled",
+                action_name="cancelled_revoked",
+                event_type="FACT_REVOKED",
+                reason="replacement_fact_revoked",
+                ctx=ctx,
+                curator_log_id=curator_log_id,
+                detail={"old_fact_id": bound_fact_id, "revoked_ids": frontier["revoked_leaves"]},
+                now=now_dt,
+            )
         if frontier["archived_leaves"] and not inaccessible:
             return self._transition_with_cas(
                 fu=fu,
@@ -850,7 +867,7 @@ class Reconciler:
                 ctx,
                 delivery_channel=deliv_ch,
             )
-            if dep_snap is None or dep_snap["status"] in {"forgotten", "archived"}:
+            if dep_snap is None or dep_snap["status"] in {"forgotten", "archived", "revoked"}:
                 return self._transition_with_cas(
                     fu=fu,
                     new_status="needs_recheck",
@@ -903,7 +920,7 @@ class Reconciler:
                     dep_cands = dep_frontier["active_candidates"]
                     if len(dep_cands) == 1 and not dep_frontier["ambiguous"] and not dep_frontier["inaccessible_leaves"]:
                         eval_snap = next(iter(dep_cands.values()))
-                    elif dep_frontier["forgotten_leaves"] or dep_frontier["inaccessible_leaves"]:
+                    elif dep_frontier["forgotten_leaves"] or dep_frontier["revoked_leaves"] or dep_frontier["inaccessible_leaves"]:
                         return self._transition_with_cas(
                             fu=fu,
                             new_status="needs_recheck",
@@ -981,6 +998,7 @@ class Reconciler:
         curator_log_id: Optional[int],
         restore_detected: bool,
         now_dt: datetime,
+        revoked_log_ts: Optional[str] = None,
     ) -> Tuple[str, Optional[ReconcileAction]]:
         fu = self.store.get_followup(followup_id, ctx=ctx)
         if fu is None:
@@ -1108,6 +1126,38 @@ class Reconciler:
 
         if has_restore_hold:
             return "noop", None
+        if snap_status == "revoked":
+            return self._transition_with_cas(
+                fu=fu,
+                new_status="cancelled",
+                action_name="cancelled_revoked",
+                event_type="FACT_REVOKED",
+                reason="bound_fact_revoked",
+                ctx=ctx,
+                curator_log_id=curator_log_id,
+                detail={"old_fact_id": bound_fact_id},
+                now=now_dt,
+            )
+        if snap_status == "active" and revoked_log_ts is not None:
+            revoked_dt = _parse_utc_dt(revoked_log_ts)
+            created_dt = _parse_utc_dt(fu.get("created_at_utc"))
+            was_revoked_after_creation = (
+                revoked_dt > created_dt
+                if (revoked_dt is not None and created_dt is not None)
+                else (snap_rev > int(fu["bound_revision"]))
+            )
+            if was_revoked_after_creation:
+                return self._transition_with_cas(
+                    fu=fu,
+                    new_status="cancelled",
+                    action_name="cancelled_revoked",
+                    event_type="FACT_REVOKED",
+                    reason="bound_fact_revoked_then_restored",
+                    ctx=ctx,
+                    curator_log_id=curator_log_id,
+                    detail={"old_fact_id": bound_fact_id},
+                    now=now_dt,
+                )
         if snap_status == "archived":
             return self._transition_with_cas(
                 fu=fu,
@@ -1428,6 +1478,7 @@ class Reconciler:
 
         entries_scanned = 0
         log_by_fact: Dict[str, int] = {}
+        revoked_in_log: Dict[str, str] = {}
         scan_cursor = cursor_before
         restore_detected = False
         cur_mseq = 0
@@ -1451,6 +1502,8 @@ class Reconciler:
                     tid = str(entry.get("target_id") or "").strip()
                     if tid:
                         log_by_fact[tid] = int(entry["id"])
+                        if entry.get("action") == "REVOKE":
+                            revoked_in_log[tid] = str(entry.get("ts") or "")
                 if page.next_cursor_id <= scan_cursor:
                     break
                 scan_cursor = page.next_cursor_id
@@ -1497,6 +1550,7 @@ class Reconciler:
                                 curator_log_id=log_id,
                                 restore_detected=restore_detected,
                                 now_dt=now_dt,
+                                revoked_log_ts=revoked_in_log.get(str(fu["bound_fact_id"])),
                             )
                             break
                         except _TransientReconcileConflict:
