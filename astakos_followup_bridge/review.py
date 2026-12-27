@@ -235,11 +235,15 @@ class ReviewQueue:
             # A check-in can join an existing authorized review, but cannot wake
             # the reviewer on its own or displace regular items in a full batch.
             regular_ids = set(results.would_send_followup_ids)
-            if natural and regular_ids and self.config.show_notification_questions:
-                first = min(natural, key=lambda fid: (rows[fid]["next_eval_at_utc"] or "", fid))
-                combined = self.shadow(now, regular_ids | {first})
-                if regular_ids <= set(combined.would_send_followup_ids):
-                    results = combined
+            if natural and 0 < len(regular_ids) < self.runner.gate.policy.max_batch_size and self.config.show_notification_questions:
+                scope = rows[next(iter(regular_ids))]["applicable_channel"]
+                same_scope = {fid for fid in natural if rows[fid]["applicable_channel"] == scope}
+                if same_scope:
+                    checkins = self.shadow(now, same_scope).would_send_followup_ids
+                    if checkins:
+                        combined = self.shadow(now, regular_ids | {checkins[0]})
+                        if regular_ids <= set(combined.would_send_followup_ids):
+                            results = combined
             bucket = timestamp // 300
             if record_comparison and state.get("autonomous_hold_bucket") != bucket:
                 observed = self.autonomous_hold_counts(now, rows, results, state)

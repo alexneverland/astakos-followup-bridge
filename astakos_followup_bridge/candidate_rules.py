@@ -562,7 +562,7 @@ def _outcome_checkin(fact, data, now, hours, episode, gate_policy):
             return held("proposed", "checkin_event_end_unknown")
         from .gate import SendGatePolicy, resolve_gate_tzinfo
 
-        zone_name = data.get("timezone", (gate_policy or SendGatePolicy()).timezone)
+        zone_name = data.get("timezone", fact["structured"].get("timezone", (gate_policy or SendGatePolicy()).timezone))
         try:
             zone = resolve_gate_tzinfo(zone_name)
         except (ValueError, TypeError):

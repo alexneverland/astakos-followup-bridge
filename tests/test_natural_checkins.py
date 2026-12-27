@@ -9,13 +9,13 @@ from astakos_followup_bridge.candidate_rules import classify, project_structure
 class NaturalCheckinTests(unittest.TestCase):
     now = datetime(2026, 12, 27, 8, tzinfo=timezone.utc)
 
-    def decision(self, *, hours=12, envelope=None, now=None, **fact_fields):
+    def decision(self, *, hours=12, envelope=None, now=None, structured_fields=None, **fact_fields):
         body = {"category": "outcome_checkin", "status": "pending", "responsibility": "owner",
                 "episode_key": "workshop_outcome"}
         body.update(envelope or {})
         fact = {
             "verification_state": "user_confirmed", "visibility": "user_private", "observed_at": self.now.isoformat(),
-            "structured": project_structure({"followup_v1": body}), **fact_fields,
+            "structured": project_structure({**(structured_fields or {}), "followup_v1": body}), **fact_fields,
         }
         return classify(fact, {} if hours is None else {"outcome_checkin": hours}, now or self.now)
 
@@ -35,6 +35,9 @@ class NaturalCheckinTests(unittest.TestCase):
         })
         self.assertEqual(decision.next_at, "2026-12-29T23:00:00+00:00")
         self.assertEqual(decision.event_policy_expiry, "2026-12-31T23:00:00+00:00")
+        other_zone = self.decision(hours=1, envelope={"start_at": "2026-12-28"},
+                                   structured_fields={"timezone": "America/Los_Angeles"})
+        self.assertEqual(other_zone.next_at, "2026-12-29T09:00:00+00:00")
 
     def test_undated_opt_in_expiry_and_resolution(self):
         self.assertEqual(self.decision(hours=None).reason, "outcome_checkin_policy_disabled")

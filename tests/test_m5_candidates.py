@@ -296,7 +296,10 @@ class M5CandidateTests(unittest.TestCase):
         fid = p.add("workshop.outcome", {"followup_v1": envelope})
         p.tick()
         p.advance(1)
-        p.add("second.outcome", {"followup_v1": {**envelope, "episode_key": "other_outcome"}})
+        second_id = p.add("drawing.class", {"followup_v1": {
+            **envelope, "episode_key": "other_outcome", "notification_title": "Drawing class",
+            "notification_question": "How did drawing class go?",
+        }})
         p.tick()
         first = next(row for row in p.rows() if row["root_fact_id"] == fid)
         self.assertEqual(first["max_sends"], 1)
@@ -324,6 +327,15 @@ class M5CandidateTests(unittest.TestCase):
         with p.open() as (worker, store, reconciler, runner):
             q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
             regular_row = next(row for row in p.rows() if row["root_fact_id"] == regular)
+            second = next(row for row in p.rows() if row["root_fact_id"] == second_id)
+            overlap = Mock(return_value=AutonomousSnapshot(status="ok", active_subjects=("Workshop outcome",)))
+            with patch.object(runner.gate.autonomous_reader, "read_snapshot", overlap):
+                held_signal = q.wake()
+            self.assertIn(second["id"], held_signal)
+            self.assertNotIn(first["id"], held_signal)
+            raw, staged = q.read()
+            staged["batch"] = None
+            self.assertTrue(q.commit(raw, staged))
             signal = q.wake()
             self.assertTrue(signal.startswith("review ids "), signal)
             self.assertIn(regular_row["id"], signal)
