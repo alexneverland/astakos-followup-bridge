@@ -19,7 +19,7 @@ from astakos_followup_bridge.candidate_rules import CLASSIFIER_VERSION, classify
 from astakos_followup_bridge.candidates import CandidateProcessor, current_grant, reviewable_candidate_ids, scope_key
 from astakos_followup_bridge.companion import Companion
 from astakos_followup_bridge.delivery import ParsedTransportResult
-from astakos_followup_bridge.gate import SendGatePolicy
+from astakos_followup_bridge.gate import AutonomousSnapshot, SendGatePolicy
 from astakos_followup_bridge.hermes_cron import execute
 from astakos_followup_bridge.hermes_plugin import run_command, run_tool, validate_args
 from astakos_followup_bridge.review import ReviewQueue, canonical
@@ -274,6 +274,137 @@ class M5CandidateTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.profile = SyntheticProfile(root.name)
         self.addCleanup(self.profile.memory.close)
+
+    def test_outcome_checkin_reuses_review_and_resolves_after_owner_update(self):
+        from astakos_memory.followup import canonical_category
+
+        if canonical_category("outcome_checkin") != "outcome_checkin":
+            if os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1":
+                self.fail("Paired Memory must support outcome check-ins")
+            self.skipTest("Legacy Memory has no outcome check-in envelope")
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        p = SyntheticProfile(root.name, settings={
+            **SETTINGS, "automatic_recheck_hours": {"outcome_checkin": 1},
+            "show_notification_details": True, "show_notification_questions": True,
+        })
+        self.addCleanup(p.memory.close)
+        p.enable()
+        envelope = {"category": "outcome_checkin", "status": "pending", "responsibility": "owner",
+                    "episode_key": "workshop_outcome", "notification_title": "Workshop",
+                    "notification_question": "How did the workshop go?"}
+        fid = p.add("workshop.outcome", {"followup_v1": envelope})
+        p.tick()
+        p.advance(1)
+        second_id = p.add("drawing.class", {"followup_v1": {
+            **envelope, "episode_key": "other_outcome", "notification_title": "Drawing class",
+            "notification_question": "How did drawing class go?",
+        }})
+        p.tick()
+        first = next(row for row in p.rows() if row["root_fact_id"] == fid)
+        self.assertEqual(first["max_sends"], 1)
+        self.assertIsNone(first["deadline_utc"])
+        p.advance(60)
+        with p.open() as (worker, store, reconciler, runner):
+            q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
+            self.assertEqual(q.wake(), "quiet")
+            model = Mock(side_effect=AssertionError("standalone outcome check-in must not wake inference"))
+            self.assertEqual(q.review(q.wake(), model), "idle")
+            model.assert_not_called()
+            ctx = q.scoped_context(q.rows())
+            quiet = runner.gate.evaluate_followup(
+                first, ctx=ctx, now=p.now + timedelta(hours=12),
+            )
+            self.assertTrue(quiet.reason.startswith("quiet_hours:"), quiet)
+        regular = p.add("ordinary_delivery")
+        p.tick()
+        with p.open() as (worker, store, reconciler, runner):
+            q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
+            regular_row = next(row for row in p.rows() if row["root_fact_id"] == regular)
+            second = next(row for row in p.rows() if row["root_fact_id"] == second_id)
+            signal = q.wake()
+            self.assertTrue(signal.startswith("review ids "), signal)
+            self.assertIn(regular_row["id"], signal)
+            self.assertIn(first["id"], signal)
+            self.assertNotIn(second["id"], signal)
+            self.assertEqual(len(q.read()[1]["batch"]["versions"]), 2)
+            preview = q.shadow(p.now, (regular_row["id"], first["id"])).rendered_message
+            self.assertIn(envelope["notification_question"], preview)
+
+            def close_during_review(payload):
+                self.assertNotIn(envelope["notification_question"], payload)
+                p.update(fid, "workshop.outcome", {"followup_v1": {**envelope, "status": "completed"}})
+                p.tick()
+                return canonical({row_id: {"action": "send"} for row_id in (regular_row["id"], first["id"])})
+
+            model = Mock(side_effect=close_during_review)
+            self.assertEqual(q.review(signal, model), "reviewed")
+            model.assert_called_once()
+            self.assertEqual(q.read()[1]["items"][regular_row["id"]]["outcome"], "would_send")
+            self.assertNotIn(first["id"], q.read()[1]["items"])
+        self.assertEqual(next(row for row in p.rows() if row["id"] == first["id"])["status"], "completed")
+
+    def test_outcome_checkin_delivery_is_independent_of_autonomous(self):
+        from astakos_memory.followup import canonical_category
+
+        if canonical_category("outcome_checkin") != "outcome_checkin":
+            if os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1":
+                self.fail("Paired Memory must support outcome check-ins")
+            self.skipTest("Legacy Memory has no outcome check-in envelope")
+        for auto_status in ("absent", "ok", "read_error"):
+            with self.subTest(autonomous=auto_status):
+                root = tempfile.TemporaryDirectory()
+                self.addCleanup(root.cleanup)
+                p = SyntheticProfile(root.name, settings={
+                    **SETTINGS, "automatic_recheck_hours": {**SETTINGS["automatic_recheck_hours"], "outcome_checkin": 1},
+                    "show_notification_details": True, "show_notification_questions": True, "live_delivery_enabled": True,
+                })
+                self.addCleanup(p.memory.close)
+                p.enable()
+                with p.open(interactive=True) as (_, store, _, _):
+                    self.assertEqual(p.config.set_live(store, p.owner, enabled=True), {"status": "live"})
+                question = "How did the workshop go?"
+                envelope = {"category": "outcome_checkin", "status": "pending", "responsibility": "owner",
+                            "episode_key": "workshop_outcome", "notification_title": "Workshop",
+                            "notification_question": question}
+                fid = p.add("workshop.outcome", {"followup_v1": envelope})
+                other = p.add("ordinary_delivery")
+                p.tick()
+                p.advance(65)
+                with p.open() as (worker, store, reconciler, runner):
+                    q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now,
+                                    policy_loader=lambda: p.config)
+                    rows = {row["root_fact_id"]: row for row in q.rows().values()}
+                    checkin, regular = rows[fid], rows[other]
+                    snapshot = AutonomousSnapshot(
+                        status=auto_status,
+                        active_subjects=("Workshop outcome",) if auto_status == "ok" else (),
+                        last_send_ts=p.now.timestamp() if auto_status == "ok" else None,
+                    )
+
+                    def model(payload):
+                        inputs = {item["id"]: item for item in json.loads(payload)["followups"]}
+                        self.assertEqual(set(inputs), {checkin["id"], regular["id"]})
+                        self.assertFalse(inputs[checkin["id"]]["topic_overlap"])
+                        self.assertNotIn(question, payload)
+                        return canonical({row_id: {"action": "send"} for row_id in inputs})
+
+                    reviewer = Mock(side_effect=model)
+                    with patch.object(runner.gate.autonomous_reader, "read_snapshot", return_value=snapshot) as external:
+                        self.assertEqual(q.shadow(p.now, (checkin["id"],)).would_send_followup_ids, (checkin["id"],))
+                        external.assert_not_called()
+                        self.assertEqual(q.review(q.wake(), reviewer), "sent")
+                    reviewer.assert_called_once()
+                    self.assertEqual(len(runner.transport.calls), 1)
+                    self.assertIn(question, runner.transport.calls[0]["message"])
+                    p.advance(120)
+                    verified = runner.verifier.verify(checkin["id"], ctx=q.scoped_context(q.rows()), now=p.now,
+                                                      require_lease=False)
+                    self.assertFalse(verified.ok)
+                    self.assertEqual(len(store.get_delivery_attempts(checkin["id"], ctx=p.owner)), 1)
+                p.update(fid, "workshop.outcome", {"followup_v1": {**envelope, "status": "completed"}})
+                p.tick()
+                self.assertEqual(next(row for row in p.rows() if row["id"] == checkin["id"])["status"], "completed")
 
     def test_scheduled_owner_appointment_without_preparation_enrolls(self):
         p=self.profile

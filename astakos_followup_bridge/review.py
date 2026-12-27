@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from .candidate_rules import OUTCOME_CHECKIN
 from .candidates import current_grant, reviewable_candidate_ids
 from .companion import public_item
 from .gate import SendGate
@@ -225,10 +226,24 @@ class ReviewQueue:
                 if fid in versions and versions[fid][0] == item["version"]
                 and not (live and item["outcome"] == "would_send")
             }
-            if batch and self.valid_batch(batch, versions, now):
+            if batch and self.valid_batch(batch, rows, now):
                 return self.signal(batch)
             state["batch"] = None
-            results = self.shadow(now, self.candidates(state, rows, timestamp))
+            requested = self.candidates(state, rows, timestamp)
+            natural = {fid for fid in requested if rows[fid]["condition"].get("category") == OUTCOME_CHECKIN}
+            results = self.shadow(now, requested - natural)
+            # A check-in can join an existing authorized review, but cannot wake
+            # the reviewer on its own or displace regular items in a full batch.
+            regular_ids = set(results.would_send_followup_ids)
+            if natural and 0 < len(regular_ids) < self.runner.gate.policy.max_batch_size and self.config.show_notification_questions:
+                scope = rows[next(iter(regular_ids))]["applicable_channel"]
+                same_scope = {fid for fid in natural if rows[fid]["applicable_channel"] == scope}
+                if same_scope:
+                    checkins = self.shadow(now, same_scope).would_send_followup_ids
+                    if checkins:
+                        combined = self.shadow(now, regular_ids | {checkins[0]})
+                        if regular_ids <= set(combined.would_send_followup_ids):
+                            results = combined
             bucket = timestamp // 300
             if record_comparison and state.get("autonomous_hold_bucket") != bucket:
                 observed = self.autonomous_hold_counts(now, rows, results, state)
@@ -277,11 +292,18 @@ class ReviewQueue:
         kind = "retry" if batch["retry"] else "review"
         return f"{kind} ids {ids} generation {batch['generation']}"
 
-    def valid_batch(self, batch, versions, now):
+    def valid_batch(self, batch, rows, now):
         if self.pending_legacy_dispatch():
             return False
+        natural = 0
         for fid, expected in batch["versions"].items():
-            if fid not in versions or list(versions[fid]) != expected:
+            row = rows.get(fid)
+            if row is None or list(item_versions(row)) != expected:
+                return False
+            natural += row["condition"].get("category") == OUTCOME_CHECKIN
+        if natural:
+            policy = self.policy_loader() if self.policy_loader else self.config
+            if natural != 1 or len(batch["versions"]) == 1 or not policy.show_notification_questions:
                 return False
         return set(self.shadow(now, batch["versions"]).would_send_followup_ids) == set(batch["versions"])
 
@@ -367,8 +389,7 @@ class ReviewQueue:
         if not batch or "started_at" in batch or self.signal(batch) != signal:
             return "idle"
         now = self.clock()
-        versions = {fid: item_versions(row) for fid, row in self.rows().items()}
-        if not self.valid_batch(batch, versions, now):
+        if not self.valid_batch(batch, self.rows(), now):
             return "stale"
         live_grant = self.config.live_grant(self.store) if self.runner.live_delivery_enabled else ""
         decision_context = self.current_context()
@@ -391,6 +412,10 @@ class ReviewQueue:
             # New display-only details must not expand the review provider's
             # egress. Use the same previously permitted persisted labels.
             rows = self.rows()
+            regular_versions = {
+                fid: versions for fid, versions in batch["versions"].items()
+                if rows[fid]["condition"].get("category") != OUTCOME_CHECKIN
+            }
             generic = self.runner.renderer.render(
                 [rows[item["id"]] for item in selection],
                 language=digest["language"],
@@ -414,8 +439,7 @@ class ReviewQueue:
                 return "fenced"
             claimed = canonical(state)
             self.config.links()
-            latest = {fid: item_versions(row) for fid, row in self.rows().items()}
-            if not self.valid_batch(batch, latest, self.clock()):
+            if not self.valid_batch(batch, self.rows(), self.clock()):
                 self.fail(state, int(self.clock().timestamp()), "stale")
                 return "stale" if self.commit(claimed, state) else "fenced"
             try:
@@ -438,10 +462,19 @@ class ReviewQueue:
                 else:
                     self.config.links()
                     now = self.clock()
-                    versions = {fid: item_versions(row) for fid, row in self.rows().items()}
-                    if self.valid_batch(batch, versions, now):
+                    latest = self.rows()
+                    valid = self.valid_batch(batch, latest, now)
+                    if not valid and len(regular_versions) < len(batch["versions"]):
+                        # A stale optional check-in must not trigger another model
+                        # review of the still-valid regular items.
+                        regular_batch = {**batch, "versions": regular_versions}
+                        if self.valid_batch(regular_batch, latest, now):
+                            batch = state["batch"] = regular_batch
+                            valid = True
+                    if valid:
                         result = "reviewed"
-                        for fid, decision in decisions.items():
+                        for fid in batch["versions"]:
+                            decision = decisions[fid]
                             action = decision["action"]
                             checks = state["items"].get(fid, {}).get("checks", 0)
                             ready = None

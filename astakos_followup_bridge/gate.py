@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .authz_bridge import BridgeAccessContext, _norm_channel, can_access_followup
 from .bridge_store import BridgeStore, LIFETIME_MAX_SENDS, TERMINAL_STATUSES, _tzdb_available, validate_timezone
+from .candidate_rules import OUTCOME_CHECKIN
 from .secrets import fold_greek
 
 
@@ -390,7 +391,12 @@ class SendGate:
         app_ch = fu.get("applicable_channel")
         next_eval_utc = str(fu.get("next_eval_at_utc") or "")
         created_utc = str(fu.get("created_at_utc") or "")
-        auto_snap = self._read_autonomous(autonomous_snap)
+        cat = _extract_category(fu)
+        # Outcome check-ins use Bridge's own delivery budget and lifecycle.
+        auto_snap = (
+            AutonomousSnapshot(status="absent") if cat == OUTCOME_CHECKIN
+            else self._read_autonomous(autonomous_snap)
+        )
 
         def _dec(
             decision: str,
@@ -478,7 +484,6 @@ class SendGate:
             return _dec("not_due", "already_sent_in_current_eval_window")
 
         # Category muting (static policy OR durable store mutes)
-        cat = _extract_category(fu)
         if cat:
             policy_muted = {c.strip().lower() for c in self.policy.muted_categories if c.strip()}
             store_muted = self.store.get_muted_categories(ctx.profile_id, ctx.owner_user_id)
@@ -540,10 +545,6 @@ class SendGate:
         autonomous_diagnostics: bool = False,
     ) -> BatchGateDecision:
         now_dt = _norm_utc_dt(now)
-        auto_snap = (
-            self.autonomous_reader.read_snapshot() if autonomous_diagnostics and self.autonomous_reader
-            else self._read_autonomous(None)
-        )
         sorted_rows = sorted(
             followups,
             key=lambda r: (
@@ -552,6 +553,12 @@ class SendGate:
                 str(r.get("id") or ""),
             ),
         )
+        if sorted_rows and all(_extract_category(row) == OUTCOME_CHECKIN for row in sorted_rows):
+            auto_snap = AutonomousSnapshot(status="absent")
+        elif autonomous_diagnostics and self.autonomous_reader:
+            auto_snap = self.autonomous_reader.read_snapshot()
+        else:
+            auto_snap = self._read_autonomous(None)
 
         decisions: Dict[str, GateDecision] = {}
         held_map: Dict[str, List[str]] = {}
