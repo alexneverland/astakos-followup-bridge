@@ -55,7 +55,7 @@ jobs:
   paired-memory-tests:
     env:
       # Immutable paired Astakos Memory locale contract.
-      PAIRED_MEMORY_SHA: 2638309d55e264cb3450a4d624d38eadfe484978
+      PAIRED_MEMORY_SHA: f16d7d2679cf86f096b2906f2c7dd30c67d629c4
     strategy:
       fail-fast: false
       matrix:
