@@ -5,8 +5,10 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from astakos_followup_bridge.candidate_rules import classify, project_structure
 from astakos_followup_bridge.gate import AutonomousCoexistenceReader
@@ -103,3 +105,30 @@ class NaturalCheckinTests(unittest.TestCase):
             (cron_dir / "jobs.json").write_text(json.dumps({"jobs": [job]}), encoding="utf-8")
             db.write_bytes(b"corrupt")
             self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "read_error")
+
+    def test_plugins_config_fallback_works_without_yaml_or_hermes_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db = home / "plugin-data" / "hermes-autonomous" / "followups.db"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE followups (subject TEXT, status TEXT)")
+                conn.execute("INSERT INTO followups VALUES ('Workshop outcome', 'active')")
+                conn.commit()
+            reader = AutonomousCoexistenceReader(db, home=home)
+            with patch.dict(sys.modules, {"yaml": None, "hermes_cli": None, "hermes_cli.config": None}):
+                for text, expected in (
+                    ("model: demo\nplugins:\n  disabled:\n    - hermes-autonomous\n", "disabled"),
+                    ("plugins:\n  enabled: [astakos-memory] # allow-list\n", "disabled"),
+                    ("plugins:\n  enabled:\n    - \"hermes-autonomous\"\n  disabled: ['hermes-autonomous']\n", "disabled"),
+                    ("plugins:\n  enabled: []\n", "disabled"),
+                    ("plugins:\n  enabled:\n    - hermes-autonomous\n", "ok"),
+                    ("plugins:\n  disabled:\n    - hermes-autonomous\n  disabled:\n    - other\n", "ok"),
+                    ("plugins: &a {disabled: [hermes-autonomous]}\n", "ok"),
+                    ("plugins:\n  disabled: [123]\n", "ok"),
+                    ("plugins:\n  disabled: [\"hermes-autonomous\n", "ok"),
+                    ("plugins:\n  disabled:\n    - 'unclosed\n", "ok"),
+                ):
+                    with self.subTest(text=text):
+                        (home / "config.yaml").write_text(text, encoding="utf-8")
+                        self.assertEqual(reader.read_snapshot().status, expected)

@@ -237,6 +237,217 @@ def _autonomous_cron_state(home: Path) -> str:
     return "disabled"
 
 
+_YAML_NON_STRINGS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
+
+
+def _strip_yaml_comment(line: str) -> str:
+    quote: Optional[str] = None
+    for idx, ch in enumerate(line):
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _parse_yaml_scalar_str(raw: str) -> Optional[str]:
+    val = raw.strip()
+    if not val:
+        return None
+    if val[0] in {"'", '"'}:
+        q = val[0]
+        if len(val) < 2 or val[-1] != q or q in val[1:-1]:
+            return None
+        if q == '"' and "\\" in val[1:-1]:
+            return None
+        inner = val[1:-1]
+        return inner if inner else None
+    if val[0] in "&*![{|?>:-@`" or any(ch in val for ch in ",[]{}"):
+        return None
+    if ": " in val or val.endswith(":"):
+        return None
+    low = val.lower()
+    if low in _YAML_NON_STRINGS:
+        return None
+    try:
+        float(val)
+        return None
+    except ValueError:
+        pass
+    return val
+
+
+def _parse_yaml_flow_list(raw: str) -> Optional[List[str]]:
+    val = raw.strip()
+    if not (val.startswith("[") and val.endswith("]")):
+        return None
+    inner = val[1:-1].strip()
+    if not inner:
+        return []
+    items: List[str] = []
+    cur: List[str] = []
+    quote: Optional[str] = None
+    for ch in inner:
+        if quote is not None:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            cur.append(ch)
+        elif ch in {"[", "]", "{", "}"}:
+            return None
+        elif ch == ",":
+            parsed = _parse_yaml_scalar_str("".join(cur))
+            if parsed is None:
+                return None
+            items.append(parsed)
+            cur = []
+        else:
+            cur.append(ch)
+    if quote is not None:
+        return None
+    last = "".join(cur)
+    if last.strip() or not items:
+        parsed = _parse_yaml_scalar_str(last)
+        if parsed is None:
+            return None
+        items.append(parsed)
+    return items
+
+
+def _parse_plugins_yaml_subset(text: str) -> Optional[Mapping[str, Any]]:
+    """Minimal fail-safe stdlib parser for top-level plugins.{enabled,disabled} lists.
+
+    Used only when neither PyYAML nor a matching Hermes runtime config loader is available.
+    Returns None on malformed, ambiguous, or unsupported YAML constructs.
+    """
+    lines = text.splitlines()
+    idx = 0
+    seen_doc = False
+    plugins_cfg: Optional[Dict[str, Any]] = None
+    saw_plugins = False
+    while idx < len(lines):
+        raw = _strip_yaml_comment(lines[idx])
+        if not raw.strip():
+            idx += 1
+            continue
+        if raw.strip() == "---":
+            if seen_doc:
+                return None
+            seen_doc = True
+            idx += 1
+            continue
+        if raw.strip() == "...":
+            break
+        if raw[0].isspace():
+            idx += 1
+            continue
+        if ":" not in raw:
+            return None
+        key, _, rest = raw.partition(":")
+        key = key.strip()
+        if rest and not rest[0].isspace():
+            return None
+        if key != "plugins":
+            idx += 1
+            continue
+        if saw_plugins:
+            return None
+        saw_plugins = True
+        rest_s = rest.strip()
+        if rest_s == "{}":
+            plugins_cfg = {}
+            idx += 1
+            continue
+        if rest_s.lower() in {"null", "~"}:
+            plugins_cfg = None
+            idx += 1
+            continue
+        if rest_s:
+            return None
+        plugins_cfg = {}
+        idx += 1
+        child_indent: Optional[int] = None
+        while idx < len(lines):
+            sub_raw = _strip_yaml_comment(lines[idx])
+            if not sub_raw.strip():
+                idx += 1
+                continue
+            prefix = sub_raw[: len(sub_raw) - len(sub_raw.lstrip(" \t"))]
+            if "\t" in prefix:
+                return None
+            indent = len(prefix)
+            if indent == 0:
+                break
+            if child_indent is None:
+                child_indent = indent
+            if indent < child_indent:
+                return None
+            if indent > child_indent:
+                idx += 1
+                continue
+            sub_body = sub_raw[indent:]
+            if ":" not in sub_body:
+                return None
+            sub_key, _, sub_rest = sub_body.partition(":")
+            sub_key = sub_key.strip()
+            if sub_rest and not sub_rest[0].isspace():
+                return None
+            if sub_key not in {"enabled", "disabled"}:
+                idx += 1
+                continue
+            if sub_key in plugins_cfg:
+                return None
+            val_s = sub_rest.strip()
+            if val_s.lower() in {"null", "~"}:
+                plugins_cfg[sub_key] = None
+                idx += 1
+                continue
+            if val_s.startswith("["):
+                parsed_list = _parse_yaml_flow_list(val_s)
+                if parsed_list is None:
+                    return None
+                plugins_cfg[sub_key] = parsed_list
+                idx += 1
+                continue
+            if val_s:
+                return None
+            idx += 1
+            items: List[str] = []
+            saw_item = False
+            while idx < len(lines):
+                item_raw = _strip_yaml_comment(lines[idx])
+                if not item_raw.strip():
+                    idx += 1
+                    continue
+                item_prefix = item_raw[: len(item_raw) - len(item_raw.lstrip(" \t"))]
+                if "\t" in item_prefix:
+                    return None
+                item_indent = len(item_prefix)
+                item_body = item_raw[item_indent:]
+                if item_indent < child_indent:
+                    break
+                if item_body.startswith("-") and (len(item_body) == 1 or item_body[1].isspace()):
+                    saw_item = True
+                    parsed_item = _parse_yaml_scalar_str(item_body[1:])
+                    if parsed_item is None:
+                        return None
+                    items.append(parsed_item)
+                    idx += 1
+                    continue
+                if item_indent == child_indent:
+                    break
+                return None
+            plugins_cfg[sub_key] = items if saw_item else None
+    return {"plugins": plugins_cfg} if saw_plugins else {}
+
+
 def _autonomous_plugin_state(home: Path) -> str:
     """Return 'absent' | 'enabled' | 'disabled' | 'unreadable'."""
     state, path = _safe_profile_file(home, "config.yaml")
@@ -245,13 +456,22 @@ def _autonomous_plugin_state(home: Path) -> str:
     try:
         import yaml
     except ImportError:
+        cfg: Any = None
+        loaded = False
         try:
             from hermes_cli.config import get_hermes_home, load_config_readonly
-            if Path(get_hermes_home()).resolve() != Path(home).resolve():
-                return "unreadable"
-            cfg = load_config_readonly()
+            if Path(get_hermes_home()).resolve() == Path(home).resolve():
+                cfg = load_config_readonly()
+                loaded = True
         except Exception:
-            return "unreadable"
+            pass
+        if not loaded:
+            try:
+                cfg = _parse_plugins_yaml_subset(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                return "unreadable"
+            if cfg is None:
+                return "unreadable"
     else:
         try:
             cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
