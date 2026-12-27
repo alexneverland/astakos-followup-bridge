@@ -27,7 +27,11 @@ _AUTO_EXPIRED_CLOSE_REASONS = frozenset({
 })
 
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
-CHANGE_ACTIONS = {"ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET", "ARCHIVE", "ARCHIVE_EXPIRED_SLOT"}
+CHANGE_ACTIONS = {
+    "ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET",
+    "ARCHIVE", "ARCHIVE_EXPIRED_SLOT", "REVOKE",
+    "FEEDBACK_HELPFUL", "FEEDBACK_OUTDATED",
+}
 NON_AUTO_ACTIVATE_STATUSES = frozenset({"proposed", "blocked", "needs_recheck", "needs_rebind_review"})
 PAGE_SIZE = 50
 SWEEP_SIZE = 25
@@ -1260,12 +1264,67 @@ class CandidateProcessor:
                 if child_fact is not None:
                     self._link(conn, case["id"], child)
 
+    def _revoke_case_and_managed_followup(self, conn, scope, state, case, now, *, reason="source_revoked"):
+        if case is None:
+            return
+        if case["followup_id"] and case["policy_epoch"] == state["epoch"]:
+            bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+            if bound is not None and bound["status"] in OPEN_STATUSES:
+                managed = json.loads(bound["condition_json"] or "{}").get("bridge_m5_grant") == scope.grant
+                if managed and bound["status"] != "uncertain_sent":
+                    fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]}))
+                    if (
+                        can_access_followup(fu_ctx, dict(bound))[0]
+                        and not self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx)
+                    ):
+                        res = self.store.transition_status(
+                            bound["id"],
+                            "cancelled",
+                            ctx=fu_ctx,
+                            actor="m5_policy",
+                            respect_active_lease=True,
+                            expected_bound_fact_id=bound["bound_fact_id"],
+                            expected_bound_revision=int(bound["bound_revision"]),
+                            expected_status=bound["status"],
+                            expected_state_version=int(bound["state_version"]),
+                            event_type="CANDIDATE_SOURCE_REVOKED",
+                            reason="bound_fact_revoked",
+                            _candidate_transaction=conn,
+                            now=now,
+                        )
+                        self._handle_tx_result(res, bound, scope)
+        if case["decision"] != "suppressed":
+            self._save_state(conn, case, "revoked", reason, now, clear=True)
+
     def _consume(self, conn, scope, state, action, fact_id, now):
         existing = self._case(conn, fact_id)
         fact = self._fact(scope, fact_id)
+        if action == "REVOKE":
+            target_case = existing
+            if target_case is None and fact is not None:
+                parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
+                if not ambiguous:
+                    target_case = next(iter(parents.values()), None)
+            if target_case is not None and (
+                target_case["source_fact_id"] == fact_id
+                or (fact is not None and fact["status"] == "revoked")
+            ):
+                self._revoke_case_and_managed_followup(conn, scope, state, target_case, now, reason="source_revoked")
+                return
+            if fact is None or fact["status"] == "revoked":
+                return
         if fact is None or fact["status"] in {"forgotten", "archived"}:
             if existing and existing["source_fact_id"] == fact_id:
                 self._save_state(conn, existing, "revoked", "source_unavailable", now, clear=True)
+            return
+        if fact["status"] == "revoked":
+            target_case = existing
+            if target_case is None:
+                parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
+                if ambiguous:
+                    return
+                target_case = next(iter(parents.values()), None)
+            self._revoke_case_and_managed_followup(conn, scope, state, target_case, now, reason="source_revoked")
             return
         if fact["status"] == "superseded":
             self._handle_superseded(conn, scope, existing, fact, now)
@@ -1429,6 +1488,9 @@ class CandidateProcessor:
             if fact is None or fact["status"] in {"forgotten", "archived"}:
                 self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
                 continue
+            if fact["status"] == "revoked":
+                self._revoke_case_and_managed_followup(conn, scope, state, case, now, reason="source_revoked")
+                continue
             if fact["status"] == "superseded":
                 self._handle_superseded(conn, scope, case, fact, now)
                 continue
@@ -1556,6 +1618,9 @@ class CandidateProcessor:
         if leaf["status"] in {"forgotten", "archived"}:
             self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
             return
+        if leaf["status"] == "revoked":
+            self._revoke_case_and_managed_followup(conn, lineage_scope, state, case, now, reason="source_revoked")
+            return
         if leaf["status"] != "active" or not is_interval_current(leaf["valid_from"], leaf["valid_until"], now):
             self._expire_or_hold_invalid(conn, lineage_scope, state, case, leaf, now)
             return
@@ -1578,6 +1643,9 @@ class CandidateProcessor:
             fact = self._fact(scope, case["source_fact_id"], allow_unscoped_lineage=allow_bound_unscoped)
             if fact is None or fact["status"] in {"forgotten", "archived"}:
                 self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+                continue
+            if fact["status"] == "revoked":
+                self._revoke_case_and_managed_followup(conn, scope, state, case, now, reason="source_revoked")
                 continue
             if bound and bound["status"] == "cancelled":
                 self._save_state(conn, case, "suppressed", "owner_cancelled", now)
