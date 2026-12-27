@@ -104,10 +104,13 @@ class TimezoneDatabaseUnavailableError(ValueError):
     """Raised when non-UTC timezone validation is requested without an available tzdb."""
 
 
+class LocalTimeRequiresOffsetError(ValueError):
+    """The wall time is repeated or skipped and needs an explicit offset."""
+
+
 def _tzdb_available() -> bool:
     try:
         ZoneInfo("UTC")
-        ZoneInfo("Europe/Athens")
         return True
     except ZoneInfoNotFoundError:
         return False
@@ -120,13 +123,13 @@ def validate_timezone(tz_name: str) -> str:
     clean = tz_name.strip()
     if not clean:
         raise ValueError("timezone must be non-empty")
+    if clean == "UTC":
+        return clean
     if _tzdb_available():
         try:
             return ZoneInfo(clean).key
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError(f"Unknown IANA timezone: {clean!r}") from exc
-    if clean == "UTC":
-        return "UTC"
     raise TimezoneDatabaseUnavailableError(
         f"Timezone database unavailable; cannot validate non-UTC timezone: {clean!r}"
     )
@@ -146,15 +149,15 @@ def normalize_utc_iso(value: str, *, tz_name: str = "UTC") -> str:
     if not raw:
         raise ValueError("Timestamp must be non-empty")
     dt = datetime.fromisoformat(raw)
-    if dt.tzinfo is None:
-        tz = validate_timezone(tz_name)
-        if _tzdb_available():
-            dt = dt.replace(tzinfo=ZoneInfo(tz))
-        elif tz == "UTC":
-            dt = dt.replace(tzinfo=timezone.utc)
-        else:
-            raise ValueError("Naive timestamp requires tzdata or explicit UTC offset")
-    return dt.astimezone(timezone.utc).isoformat()
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).isoformat()
+    key = validate_timezone(tz_name)
+    zone = timezone.utc if key == "UTC" else ZoneInfo(key)
+    possible = (dt.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc) for fold in (0, 1))
+    valid = {utc for utc in possible if utc.astimezone(zone).replace(tzinfo=None) == dt}
+    if len(valid) != 1:
+        raise LocalTimeRequiresOffsetError("Local time is skipped or repeated; include an explicit UTC offset")
+    return valid.pop().isoformat()
 
 
 def schedule_after_hard_deadline(next_eval: str, deadline: Optional[str],

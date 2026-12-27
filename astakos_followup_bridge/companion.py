@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from uuid import uuid4
 
 from .authz_bridge import (
@@ -16,7 +16,7 @@ from .delivery import DeliveryRunner, RecipientAuthorizer
 from .candidates import AutomaticPolicy
 from .gate import AutonomousCoexistenceReader, SendGate, SendGatePolicy
 from .reconciler import LifecycleCleanupPolicy, Reconciler
-from .renderer import NotificationRenderer
+from .renderer import DATE_FORMATS, NotificationRenderer, normalize_notification_locale
 from .secrets import contains_secret
 
 PLUGIN_ID = "astakos-followup-bridge"
@@ -42,13 +42,20 @@ class Companion:
     show_notification_details: bool = False
     show_notification_questions: bool = False
     lifecycle_cleanup: LifecycleCleanupPolicy = field(default_factory=LifecycleCleanupPolicy)
+    date_format: Optional[str] = None
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
         owner = read_setting("owner_id", "")
         channel = read_setting("channel", "")
         recipient = read_setting("recipient", "")
-        language = read_setting("language", "el")
+        try:
+            language = normalize_notification_locale(read_setting("language", "el"))
+        except ValueError as exc:
+            raise SetupNeeded("invalid_language") from exc
+        date_format = read_setting("date_format", None)
+        if date_format is not None and (not isinstance(date_format, str) or date_format not in DATE_FORMATS):
+            raise SetupNeeded("invalid_date_format")
         cron_enabled = read_setting("cron_enabled", False)
         live = read_setting("live_delivery_enabled", False)
         continuous = read_setting("continuous_delivery_enabled", False)
@@ -68,7 +75,6 @@ class Companion:
                        and len(value) <= 160 and not contains_secret(value)
                        for value in (owner, channel, recipient, language))
             or channel not in CHANNELS
-            or language not in {"el", "en"}
         ):
             raise SetupNeeded("setup_needed")
         try:
@@ -83,7 +89,9 @@ class Companion:
                 cooldown_minutes=read_setting("cooldown_minutes", 90),
                 respect_autonomous_cooldown=False,
             )
-        except (ValueError, TypeError, TimezoneDatabaseUnavailableError) as exc:
+        except TimezoneDatabaseUnavailableError as exc:
+            raise SetupNeeded("timezone_data_unavailable") from exc
+        except (ValueError, TypeError) as exc:
             raise SetupNeeded("invalid_gate_policy") from exc
         try:
             lifecycle_cleanup = LifecycleCleanupPolicy(
@@ -95,7 +103,7 @@ class Companion:
             raise SetupNeeded("invalid_lifecycle_policy") from exc
         config = cls(
             Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic,
-            gate_policy, live, continuous, details, questions, lifecycle_cleanup,
+            gate_policy, live, continuous, details, questions, lifecycle_cleanup, date_format,
         )
         config.links()
         return config
@@ -186,6 +194,8 @@ class Companion:
             policy += ("notification-details-opt-in-v1",)
         if self.show_notification_questions:
             policy += ("notification-questions-opt-in-v1",)
+        if self.date_format is not None:
+            policy += (("date-format", self.date_format),)
         return hashlib.sha256(repr(policy).encode()).hexdigest()
 
     def _live_permit(self, store: BridgeStore) -> str:
@@ -258,8 +268,10 @@ class Companion:
                 reader = AutonomousCoexistenceReader(autonomous_path)
                 runner = DeliveryRunner(
                     store, memory, SendGate(store, policy=self.gate_policy, autonomous_reader=reader),
-                    NotificationRenderer(prefix="Astakos · ", show_notification_details=self.show_notification_details,
-                                         show_notification_questions=self.show_notification_questions), self.recipient_authorizer(links),
+                    NotificationRenderer(default_language=self.language, prefix="Astakos · ",
+                                         show_notification_details=self.show_notification_details,
+                                         show_notification_questions=self.show_notification_questions,
+                                         date_format=self.date_format), self.recipient_authorizer(links),
                     live_delivery_enabled=bool(self.live_grant(store)),
                 )
                 yield store, Reconciler(store, memory, cleanup_policy=self.lifecycle_cleanup), runner

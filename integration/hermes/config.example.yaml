@@ -12,6 +12,8 @@ plugins:
         channel: telegram
         recipient: "<LINKED_DIRECT_CHAT_ID>"
         language: el
+        # Locale tags such as en-US and el-CY are accepted. Built-in templates use Greek or English.
+        # date_format: iso  # iso, dmy, or mdy. Greek defaults to dmy, other languages to iso.
         shadow_mode: true
         # Live ceiling for the verified Telegram DM only. The linked owner must
         # also run /bridge live on. /bridge live off revokes immediately.

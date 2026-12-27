@@ -187,7 +187,7 @@ def provision(expected_home: Path) -> str:
         raise SetupNeeded("script_missing")
     if any(job["name"] == JOB_NAME or job.get("script") == SCRIPT for job in list_jobs(include_disabled=True)):
         raise SetupNeeded("job_exists")
-    return create_paused_job(create_job)["id"]
+    return create_paused_job(create_job, timezone_name=config.gate_policy.timezone)["id"]
 
 
 def main():

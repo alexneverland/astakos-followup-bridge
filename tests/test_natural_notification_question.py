@@ -51,6 +51,14 @@ class NaturalQuestionTests(unittest.TestCase):
                 self.assertEqual(actual.followup_ids, baseline.followup_ids)
                 self.assertLessEqual(actual.char_count, cap)
 
+    def test_local_question_punctuation_survives_template_fallback(self):
+        for question in ("¿Cómo fue la clase?", "كيف كان الدرس؟", "授業はどうでしたか？", "Comment va le cours ?"):
+            with self.subTest(question=question):
+                self.env["notification_question"] = question
+                item = {**self.item, **self.project()}
+                expected = question.replace("\u202f", "")
+                self.assertEqual(self.renderer.render([item], language="ja-JP").text, "Astakos - " + expected)
+
     def test_appointment_upcoming_vs_preparation_natural_wording(self):
         base_appt = {
             "id": "appt-1",

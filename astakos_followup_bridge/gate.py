@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from .authz_bridge import BridgeAccessContext, _norm_channel, can_access_followup
-from .bridge_store import BridgeStore, LIFETIME_MAX_SENDS, TERMINAL_STATUSES, _tzdb_available, validate_timezone
+from .bridge_store import BridgeStore, LIFETIME_MAX_SENDS, TERMINAL_STATUSES, validate_timezone
 from .candidate_rules import OUTCOME_CHECKIN
 from .secrets import fold_greek
 
@@ -34,75 +34,10 @@ GATE_DECISIONS = frozenset(
 )
 
 
-def _last_sunday_0100_utc(year: int, month: int) -> datetime:
-    if month == 12:
-        next_month = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
-    else:
-        next_month = datetime(year, month + 1, 1, tzinfo=timezone.utc)
-    last_day = next_month - timedelta(days=1)
-    # weekday(): Monday=0 .. Sunday=6
-    offset_to_sunday = (last_day.weekday() - 6) % 7
-    sunday = last_day - timedelta(days=offset_to_sunday)
-    return sunday.replace(hour=1, minute=0, second=0, microsecond=0)
-
-
-class _EuropeAthensFallbackTz(tzinfo):
-    """Exact stdlib EU DST rule for Europe/Athens when Windows Python lacks tzdata."""
-
-    def _is_dst(self, dt: datetime) -> bool:
-        # Convert wall clock conservatively via standard EET (UTC+2) anchor first, matching ZoneInfo fold semantics.
-        utc_guess = dt.replace(tzinfo=None) - timedelta(hours=2)
-        utc_guess = utc_guess.replace(tzinfo=timezone.utc)
-        start = _last_sunday_0100_utc(utc_guess.year, 3)
-        end = _last_sunday_0100_utc(utc_guess.year, 10)
-        return start <= utc_guess < end
-
-    def fromutc(self, dt: datetime) -> datetime:
-        if dt.tzinfo is not self:
-            raise ValueError("dt.tzinfo must be this timezone")
-        utc_dt = dt.replace(tzinfo=timezone.utc)
-        start = _last_sunday_0100_utc(utc_dt.year, 3)
-        end = _last_sunday_0100_utc(utc_dt.year, 10)
-        offset = timedelta(hours=3) if (start <= utc_dt < end) else timedelta(hours=2)
-        return (utc_dt + offset).replace(tzinfo=self)
-
-    def utcoffset(self, dt: Optional[datetime]) -> timedelta:
-        if dt is None:
-            return timedelta(hours=2)
-        # Disambiguate fold=1 in the autumn repeated hour (03:00-03:59 local EET vs 03:00-03:59 EEST)
-        naive = dt.replace(tzinfo=None)
-        if naive.month == 10:
-            end_utc = _last_sunday_0100_utc(naive.year, 10).replace(tzinfo=None)
-            eest_end = end_utc + timedelta(hours=3)  # 04:00 local
-            eet_start = end_utc + timedelta(hours=2)  # 03:00 local
-            if eet_start <= naive < eest_end and getattr(dt, "fold", 0) == 1:
-                return timedelta(hours=2)
-        return timedelta(hours=3) if self._is_dst(dt) else timedelta(hours=2)
-
-    def dst(self, dt: Optional[datetime]) -> timedelta:
-        return timedelta(hours=1) if self.utcoffset(dt) == timedelta(hours=3) else timedelta(hours=0)
-
-    def tzname(self, dt: Optional[datetime]) -> str:
-        return "EEST" if self.utcoffset(dt) == timedelta(hours=3) else "EET"
-
-
-_ATHENS_FALLBACK_TZ = _EuropeAthensFallbackTz()
-
-
 def resolve_gate_tzinfo(tz_name: str) -> tzinfo:
-    """Resolve an IANA timezone for gate evaluation, supporting Europe/Athens even without tzdata."""
-    clean = str(tz_name or "").strip()
-    if not clean:
-        raise ValueError("timezone must be non-empty")
-    if clean == "UTC":
-        return timezone.utc
-    if _tzdb_available():
-        return ZoneInfo(validate_timezone(clean))
-    if clean == "Europe/Athens":
-        return _ATHENS_FALLBACK_TZ
-    # Other non-UTC zones remain strictly fail-closed via validate_timezone()
-    validate_timezone(clean)
-    return timezone.utc
+    """Use IANA rules for every named zone. UTC needs no timezone database."""
+    key = validate_timezone(tz_name)
+    return timezone.utc if key == "UTC" else ZoneInfo(key)
 
 
 @dataclass(frozen=True)

@@ -53,6 +53,31 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
 }
 
 
+DATE_FORMATS = {"iso": "%Y-%m-%d", "dmy": "%d/%m/%Y", "mdy": "%m/%d/%Y"}
+_LOCALE_TAG = re.compile(r"[a-z]{2,8}(?:-[a-z0-9]{1,8}){0,7}")
+
+
+def normalize_notification_locale(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Invalid notification locale")
+    locale = value.strip().lower().replace("_", "-")
+    locale = {"gr": "el", "greek": "el", "english": "en"}.get(locale, locale)
+    if not _LOCALE_TAG.fullmatch(locale):
+        raise ValueError("Invalid notification locale")
+    return locale
+
+
+def _format_event(value: Any, date_format: str) -> Optional[str]:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2})?", value):
+        return None
+    try:
+        local = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    formatted = local.strftime(DATE_FORMATS[date_format])
+    return f"{formatted}, {local:%H:%M}" if "T" in value else formatted
+
+
 def _clean_single_line(text: str, *, max_len: int) -> str:
     collapsed = " ".join(str(text or "").split()).strip()
     if len(collapsed) <= max_len:
@@ -90,12 +115,13 @@ def clean_notification_question(value: Any) -> Optional[str]:
     """A bounded display-only question; reuse title hygiene and reject embedded times."""
     if not isinstance(value, str) or not 2 <= len(value) <= 96:
         return None
-    if value[-1] not in "?;\u037e" or any(c.isdigit() for c in value):
+    if value[-1] not in "?;;؟？" or any(c.isdigit() for c in value):
         return None
-    body = clean_notification_title(value[:-1])
+    prefix = "¿" if value.startswith("¿") else ""
+    body = clean_notification_title(value[len(prefix):-1].rstrip(" \u00a0\u202f"))
     if not body:
         return None
-    return body + ("?" if value[-1] == "?" else ";")
+    return prefix + body + (";" if value[-1] == "\u037e" else value[-1])
 
 
 def verified_notification_details(
@@ -144,18 +170,18 @@ def verified_notification_details(
     try:
         if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", start):
             day = date.fromisoformat(start)
-            details["_notification_event"] = day.strftime("%d/%m/%Y")
+            details["_notification_event"] = day.isoformat()
         else:
             instant = datetime.fromisoformat(start)
             if instant.tzinfo is not None and re.search(r"[T ][0-9]{2}:[0-9]{2}", start):
                 local = instant.astimezone(resolve_gate_tzinfo(timezone_name))
-                details["_notification_event"] = local.strftime("%d/%m/%Y, %H:%M")
+                details["_notification_event"] = local.strftime("%Y-%m-%dT%H:%M")
     except (ValueError, OverflowError):
         pass
     return details
 
 
-def _format_item_label(item: Mapping[str, Any], *, max_len: int = 160) -> str:
+def _format_item_label(item: Mapping[str, Any], *, event: Optional[str], fallback: str, max_len: int = 160) -> str:
     raw_title = str(item.get("title") or "").strip()
     raw_entity = str(item.get("bound_entity") or "").strip()
     raw_slot = str(item.get("bound_slot_key") or "").strip()
@@ -164,15 +190,14 @@ def _format_item_label(item: Mapping[str, Any], *, max_len: int = 160) -> str:
         if candidate and contains_secret(candidate):
             raise ValueError("secret_detected")
 
-    base = raw_title or raw_entity or raw_slot or "εκκρεμότητα"
+    base = raw_title or raw_entity or raw_slot or fallback
     # Include preserved entity/slot hint only when distinct and helpful without crowding
     if raw_entity and raw_entity.lower() not in base.lower() and len(base) + len(raw_entity) + 3 <= max_len:
         base = f"{raw_entity}: {base}"
     title = clean_notification_title(item.get("_notification_title"))
     if title:
         base = title
-    event = item.get("_notification_event")
-    if isinstance(event, str) and re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}(?:, [0-9]{2}:[0-9]{2})?", event):
+    if event:
         # Reserve space for the explicit event time; never truncate the time.
         suffix = " — " + event
         if max_len > len(suffix) + 8:
@@ -193,8 +218,9 @@ class NotificationRenderer:
         prefix: str = "",
         show_notification_details: bool = False,
         show_notification_questions: bool = False,
+        date_format: Optional[str] = None,
     ) -> None:
-        self.default_language = self._normalize_lang(default_language)
+        self.default_language = normalize_notification_locale(default_language)
         if type(max_lines) is not int or max_lines < 1:
             raise ValueError("max_lines must be >= 1")
         if type(max_chars) is not int or max_chars < 40:
@@ -204,34 +230,27 @@ class NotificationRenderer:
         self.prefix = prefix
         self.show_notification_details = show_notification_details is True
         self.show_notification_questions = self.show_notification_details and show_notification_questions is True
+        if date_format is not None and (not isinstance(date_format, str) or date_format not in DATE_FORMATS):
+            raise ValueError("Invalid notification date format")
+        self.date_format = date_format
         self._custom_override_keys: set[str] = set()
         self.templates: Dict[str, Dict[str, str]] = {
             k: dict(v) for k, v in _TEMPLATES.items()
         }
         if custom_templates:
             for lang, mapping in custom_templates.items():
-                norm_lang = self._normalize_lang(lang, allow_custom=True)
-                merged = dict(_TEMPLATES.get(norm_lang, _TEMPLATES["en"]))
+                norm_lang = normalize_notification_locale(lang)
+                merged = dict(_TEMPLATES.get(norm_lang.split("-", 1)[0], _TEMPLATES["en"]))
                 merged.update({str(tk): str(tv) for tk, tv in mapping.items()})
                 self.templates[norm_lang] = merged
                 self._custom_override_keys.update(str(tk) for tk in mapping)
 
-    @staticmethod
-    def _normalize_lang(language: Optional[str], *, allow_custom: bool = False) -> str:
-        raw = str(language or "").strip().lower()
-        if raw in {"el", "el-gr", "greek", "gr"}:
-            return "el"
-        if raw in {"en", "en-us", "en-gb", "english"}:
-            return "en"
-        if allow_custom and raw:
-            return raw
-        return raw if raw else "el"
-
     def _resolve_lang(self, language: Optional[str]) -> str:
-        norm = self._normalize_lang(language or self.default_language, allow_custom=True)
+        norm = normalize_notification_locale(language or self.default_language)
         if norm in self.templates:
             return norm
-        raise ValueError(f"Unsupported notification language: {norm!r}")
+        base = norm.split("-", 1)[0]
+        return base if base in self.templates else "en"
 
     @staticmethod
     def _appointment_mode(item: Mapping[str, Any]) -> str:
@@ -293,6 +312,9 @@ class NotificationRenderer:
             raise ValueError("cannot render empty notification batch")
         lang = self._resolve_lang(language)
         tpl = self.templates[lang]
+        is_greek = lang.split("-", 1)[0] == "el"
+        date_format = self.date_format or ("dmy" if is_greek else "iso")
+        fallback_label = "εκκρεμότητα" if is_greek else "follow-up"
         eff_max_lines = self.max_lines if max_lines is None else int(max_lines)
         eff_max_chars = self.max_chars if max_chars is None else int(max_chars)
         if eff_max_lines < 1 or eff_max_chars < 40:
@@ -301,37 +323,36 @@ class NotificationRenderer:
         fids: list[str] = []
         formatted_labels: list[str] = []
         # The generic reviewer never receives this projection. No new LLM call.
-        def natural_question(item, label):
+        def natural_question(item, label, event):
             if not natural or not clean_notification_title(item.get("_notification_title")):
                 return None
             question = clean_notification_question(item.get("_notification_question"))
-            event = item.get("_notification_event")
             if question:
-                if isinstance(event, str) and re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}(?:, [0-9]{2}:[0-9]{2})?", event):
+                if event:
                     question += " (" + event + ")"
                 return question
             mode = self._appointment_mode(item)
             if mode == "appointment_upcoming":
-                if lang == "el":
+                if is_greek:
                     return f"Υπενθύμιση: «{label}». Ισχύει κανονικά;"
                 return f'Reminder: "{label}". Still on as planned?'
             if mode == "appointment_prep":
-                if lang == "el":
+                if is_greek:
                     return f"Είσαι έτοιμος για «{label}» ή εκκρεμεί κάτι;"
                 return f'All set for "{label}", or is anything still pending?'
             # Legacy title-only facts remain useful without rewriting memories.
-            if lang == "el":
+            if is_greek:
                 return "Τι έγινε τελικά με το θέμα «" + label + "»;"
             return "Any news on " + '"' + label + '"?'
 
         def template_for(item, key):
             if key == "scheduled_recheck" and key not in self._custom_override_keys:
                 if self._appointment_mode(item) == "appointment_upcoming":
-                    return ("Υπενθύμιση για «{label}». Ισχύει κανονικά;" if lang == "el"
+                    return ("Υπενθύμιση για «{label}». Ισχύει κανονικά;" if is_greek
                             else 'Reminder for "{label}". Still on as scheduled?')
             elif key == "bullet_scheduled_recheck" and key not in self._custom_override_keys:
                 if self._appointment_mode(item) == "appointment_upcoming":
-                    return ("• {label} — Ισχύει κανονικά;" if lang == "el"
+                    return ("• {label} — Ισχύει κανονικά;" if is_greek
                             else "• {label} — Still on as scheduled?")
             return tpl[key]
 
@@ -346,8 +367,9 @@ class NotificationRenderer:
             raw_tpl = template_for(item, key)
             overhead = len(raw_tpl.replace("{label}", ""))
             label_budget = max(24, eff_max_chars - len(self.prefix) - overhead)
-            label = _format_item_label(item, max_len=min(200, label_budget))
-            question = natural_question(item, label)
+            event = _format_event(item.get("_notification_event"), date_format)
+            label = _format_item_label(item, event=event, fallback=fallback_label, max_len=min(200, label_budget))
+            question = natural_question(item, label, event)
             formatted_labels.append(question or label)
             text = question or raw_tpl.format(label=label).strip()
         else:
@@ -364,8 +386,9 @@ class NotificationRenderer:
                 raw_tpl = template_for(item, bkey)
                 overhead = len(raw_tpl.replace("{label}", ""))
                 label_budget = max(20, per_item_char_budget - overhead - len(f"#{position} "))
-                label = _format_item_label(item, max_len=min(140, label_budget))
-                question = natural_question(item, label)
+                event = _format_event(item.get("_notification_event"), date_format)
+                label = _format_item_label(item, event=event, fallback=fallback_label, max_len=min(140, label_budget))
+                question = natural_question(item, label, event)
                 formatted_labels.append(question or label)
                 bullet = question if question else raw_tpl.format(label=label).strip()
                 # Canonical wire marker is independent of the custom display template.
@@ -425,7 +448,7 @@ class NotificationRenderer:
             fid = str(item.get("id") or "").strip()
             if not fid:
                 raise ValueError("missing_followup_id")
-            _format_item_label(item)
+            _format_item_label(item, event=None, fallback="follow-up")
             all_ids.append(fid)
 
         for count in range(len(items), 0, -1):
@@ -439,7 +462,7 @@ class NotificationRenderer:
                 return rendered, tuple(all_ids[count:])
             except ValueError as exc:
                 msg = str(exc)
-                if "secret_detected" in msg or "Unsupported notification language" in msg:
+                if "secret_detected" in msg:
                     raise
                 continue
 

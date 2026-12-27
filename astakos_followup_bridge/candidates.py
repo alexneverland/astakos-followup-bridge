@@ -1520,11 +1520,12 @@ class CandidateProcessor:
             self._consider(conn, scope, state, case, fact, now, allow_reclassify=True)
 
     def _candidate_title(self, fact, decision):
-        title = CATEGORIES[decision.category][1 if self.config.language == "el" else 0]
+        is_greek = self.config.language.split("-", 1)[0] == "el"
+        title = CATEGORIES[decision.category][1 if is_greek else 0]
         groups = candidate_groups(fact.get("structured", {}))
         if (decision.category == "appointment" and len(groups) == 1
                 and groups[0][1].get("requires_preparation") is True):
-            title = "Προετοιμασία ραντεβού" if self.config.language == "el" else "Appointment preparation"
+            title = "Προετοιμασία ραντεβού" if is_greek else "Appointment preparation"
         return title
 
     def _create(
