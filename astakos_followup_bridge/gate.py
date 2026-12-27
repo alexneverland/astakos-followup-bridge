@@ -367,10 +367,10 @@ class SendGate:
         self.policy = policy or SendGatePolicy()
         self.autonomous_reader = autonomous_reader
 
-    def _read_autonomous(self, override: Optional[AutonomousSnapshot]) -> AutonomousSnapshot:
+    def _read_autonomous(self, override: Optional[AutonomousSnapshot], *, read_topics: bool = False) -> AutonomousSnapshot:
         if override is not None:
             return override
-        if self.autonomous_reader is None or not self.policy.respect_autonomous_cooldown:
+        if self.autonomous_reader is None or not (read_topics or self.policy.respect_autonomous_cooldown):
             return AutonomousSnapshot(status="absent")
         return self.autonomous_reader.read_snapshot()
 
@@ -391,7 +391,9 @@ class SendGate:
         app_ch = fu.get("applicable_channel")
         next_eval_utc = str(fu.get("next_eval_at_utc") or "")
         created_utc = str(fu.get("created_at_utc") or "")
-        auto_snap = self._read_autonomous(autonomous_snap)
+        cond = fu.get("condition") if isinstance(fu.get("condition"), Mapping) else {}
+        natural_checkin = cond.get("category") == OUTCOME_CHECKIN
+        auto_snap = self._read_autonomous(autonomous_snap, read_topics=natural_checkin)
 
         def _dec(
             decision: str,
@@ -435,7 +437,6 @@ class SendGate:
         if bound_vu and str(bound_vu) <= now_iso:
             return _dec("expired", "bound_fact_valid_until_passed")
 
-        cond = fu.get("condition") if isinstance(fu.get("condition"), Mapping) else {}
         deadline_utc = fu.get("deadline_utc")
         send_on_deadline = (
             str(fu.get("trigger_kind") or "") == "deadline_no_reply"
@@ -530,7 +531,7 @@ class SendGate:
                 )
 
         overlaps = _detect_topic_overlaps(fu, auto_snap.active_subjects)
-        if cond.get("category") == OUTCOME_CHECKIN and overlaps:
+        if natural_checkin and overlaps:
             return _dec("held_cooldown", "autonomous_topic_overlap", local_hr=local_hr)
         return _dec("eligible", "eligible", local_hr=local_hr, overlaps=overlaps)
 
@@ -543,10 +544,6 @@ class SendGate:
         autonomous_diagnostics: bool = False,
     ) -> BatchGateDecision:
         now_dt = _norm_utc_dt(now)
-        auto_snap = (
-            self.autonomous_reader.read_snapshot() if autonomous_diagnostics and self.autonomous_reader
-            else self._read_autonomous(None)
-        )
         sorted_rows = sorted(
             followups,
             key=lambda r: (
@@ -555,6 +552,8 @@ class SendGate:
                 str(r.get("id") or ""),
             ),
         )
+        read_topics = autonomous_diagnostics or any(_extract_category(row) == OUTCOME_CHECKIN for row in sorted_rows)
+        auto_snap = self._read_autonomous(None, read_topics=read_topics)
 
         decisions: Dict[str, GateDecision] = {}
         held_map: Dict[str, List[str]] = {}

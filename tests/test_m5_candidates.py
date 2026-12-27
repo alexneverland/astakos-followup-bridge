@@ -328,8 +328,16 @@ class M5CandidateTests(unittest.TestCase):
             q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
             regular_row = next(row for row in p.rows() if row["root_fact_id"] == regular)
             second = next(row for row in p.rows() if row["root_fact_id"] == second_id)
-            overlap = Mock(return_value=AutonomousSnapshot(status="ok", active_subjects=("Workshop outcome",)))
+            overlap = Mock(return_value=AutonomousSnapshot(
+                status="ok", last_send_ts=p.now.timestamp(), active_subjects=("Workshop outcome",),
+            ))
             with patch.object(runner.gate.autonomous_reader, "read_snapshot", overlap):
+                ctx = q.scoped_context(q.rows())
+                live_gate = runner.gate.evaluate_batch([regular_row, first], ctx=ctx, now=p.now)
+                self.assertEqual(live_gate.eligible_ids, (regular_row["id"],))
+                final = runner.verifier.verify(first["id"], ctx=ctx, now=p.now, require_lease=False)
+                self.assertFalse(final.ok)
+                self.assertIn("autonomous_topic_overlap", final.reason)
                 held_signal = q.wake()
             self.assertIn(second["id"], held_signal)
             self.assertNotIn(first["id"], held_signal)
