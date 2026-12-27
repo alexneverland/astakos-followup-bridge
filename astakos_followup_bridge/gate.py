@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
+import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -155,10 +156,137 @@ class SendGatePolicy:
 class AutonomousSnapshot:
     """Read-only observation of Hermes Autonomous's last_send & active follow-up subjects."""
 
-    status: str  # "ok" | "absent" | "read_error"
+    status: str  # "ok" | "absent" | "disabled" | "read_error"
     last_send_ts: Optional[float] = None
     active_subjects: Tuple[str, ...] = ()
     error: str = ""
+
+
+_AUTONOMOUS_PLUGIN_NAME = "hermes-autonomous"
+_INACTIVE_CRON_STATES = frozenset({"paused", "disabled", "completed", "cancelled", "removed"})
+
+
+def _safe_profile_file(home: Path, *parts: str) -> Tuple[str, Optional[Path]]:
+    """Return ('ok', path), ('absent', None), or ('unreadable', None) without following symlinks."""
+    try:
+        root = Path(home).resolve()
+    except OSError:
+        return "unreadable", None
+    cur = root
+    for part in parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return "unreadable", None
+            if not cur.exists():
+                return "absent", None
+            if cur.resolve() != cur:
+                return "unreadable", None
+        except OSError:
+            return "unreadable", None
+    try:
+        if not cur.is_file():
+            return "unreadable", None
+    except OSError:
+        return "unreadable", None
+    return "ok", cur
+
+
+def _is_autonomous_cron_job(job: Mapping[str, Any]) -> bool:
+    script = str(job.get("script") or "").replace("\\", "/")
+    if Path(script).name == "followup-digest.py":
+        return True
+    for key in ("monitor_script", "monitor", "monitorScript"):
+        mon = str(job.get(key) or "").replace("\\", "/")
+        if Path(mon).name == "followup-wake.py":
+            return True
+    prompt = str(job.get("prompt") or "").replace("\\", "/")
+    if "hermes-autonomous" in prompt and "prompts/review.md" in prompt:
+        return True
+    name = str(job.get("name") or "").lower()
+    return "proactive follow-ups" in name or "主动跟进" in name
+
+
+def _autonomous_cron_state(home: Path) -> str:
+    """Return 'absent' | 'none' | 'enabled' | 'disabled' | 'unreadable'."""
+    state, path = _safe_profile_file(home, "cron", "jobs.json")
+    if state != "ok" or path is None:
+        return state
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return "unreadable"
+    if isinstance(data, list):
+        jobs = data
+    elif isinstance(data, Mapping) and isinstance(data.get("jobs"), list):
+        jobs = data["jobs"]
+    else:
+        return "unreadable"
+    if any(not isinstance(job, Mapping) for job in jobs):
+        return "unreadable"
+    matching = [job for job in jobs if _is_autonomous_cron_job(job)]
+    if not matching:
+        return "none"
+    for job in matching:
+        if (
+            job.get("enabled") is not False
+            and job.get("paused") is not True
+            and str(job.get("state") or "").strip().lower() not in _INACTIVE_CRON_STATES
+        ):
+            return "enabled"
+    return "disabled"
+
+
+def _autonomous_plugin_state(home: Path) -> str:
+    """Return 'absent' | 'enabled' | 'disabled' | 'unreadable'."""
+    state, path = _safe_profile_file(home, "config.yaml")
+    if state != "ok" or path is None:
+        return state
+    try:
+        import yaml
+    except ImportError:
+        try:
+            from hermes_cli.config import get_hermes_home, load_config_readonly
+            if Path(get_hermes_home()).resolve() != Path(home).resolve():
+                return "unreadable"
+            cfg = load_config_readonly()
+        except Exception:
+            return "unreadable"
+    else:
+        try:
+            cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            return "unreadable"
+    if cfg is None:
+        return "absent"
+    if not isinstance(cfg, Mapping):
+        return "unreadable"
+    plugins = cfg.get("plugins")
+    if plugins is None:
+        return "absent"
+    if not isinstance(plugins, Mapping):
+        return "unreadable"
+    disabled = plugins.get("disabled")
+    enabled = plugins.get("enabled")
+    if disabled is not None and (not isinstance(disabled, list) or any(not isinstance(x, str) for x in disabled)):
+        return "unreadable"
+    if enabled is not None and (not isinstance(enabled, list) or any(not isinstance(x, str) for x in enabled)):
+        return "unreadable"
+    if disabled is not None and _AUTONOMOUS_PLUGIN_NAME in {x.strip() for x in disabled}:
+        return "disabled"
+    if enabled is not None:
+        return "enabled" if _AUTONOMOUS_PLUGIN_NAME in {x.strip() for x in enabled} else "disabled"
+    return "absent"
+
+
+def _is_autonomous_disabled(home: Path) -> bool:
+    """Fail-safe check for whether Hermes Autonomous is explicitly disabled in this profile."""
+    cron_state = _autonomous_cron_state(home)
+    if cron_state in {"enabled", "unreadable"}:
+        return False
+    if cron_state == "disabled":
+        return True
+    return _autonomous_plugin_state(home) == "disabled"
 
 
 class AutonomousCoexistenceReader:
@@ -168,13 +296,16 @@ class AutonomousCoexistenceReader:
     Autonomous sends in the same instant; it is strictly a best-effort cooldown signal.
     """
 
-    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 3000) -> None:
+    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 3000, home: Optional[Path] = None) -> None:
         self.db_path = Path(db_path)
         self.busy_timeout_ms = max(250, int(busy_timeout_ms))
+        self.home = Path(home) if home is not None else None
 
     def read_snapshot(self) -> AutonomousSnapshot:
         if not self.db_path.exists():
             return AutonomousSnapshot(status="absent")
+        if self.home is not None and _is_autonomous_disabled(self.home):
+            return AutonomousSnapshot(status="disabled")
         uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
         conn: Optional[sqlite3.Connection] = None
         try:
@@ -530,6 +661,8 @@ class SendGate:
                     local_hr=local_hr,
                 )
 
+        if natural_checkin and auto_snap.status == "read_error":
+            return _dec("held_cooldown", "autonomous_unreadable", local_hr=local_hr)
         overlaps = _detect_topic_overlaps(fu, auto_snap.active_subjects)
         if natural_checkin and overlaps:
             return _dec("held_cooldown", "autonomous_topic_overlap", local_hr=local_hr)

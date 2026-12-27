@@ -255,7 +255,7 @@ class Companion:
         autonomous_path = self.path("plugin-data", "hermes-autonomous", "followups.db")
         with AstakosReadOnlyClient(memory_path) as memory:
             with BridgeStore(bridge_path, astakos_client=memory) as store:
-                reader = AutonomousCoexistenceReader(autonomous_path)
+                reader = AutonomousCoexistenceReader(autonomous_path, home=self.home)
                 runner = DeliveryRunner(
                     store, memory, SendGate(store, policy=self.gate_policy, autonomous_reader=reader),
                     NotificationRenderer(prefix="Astakos · ", show_notification_details=self.show_notification_details,

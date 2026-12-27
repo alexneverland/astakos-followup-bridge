@@ -365,6 +365,178 @@ class M5CandidateTests(unittest.TestCase):
             self.assertNotIn(first["id"], q.read()[1]["items"])
         self.assertEqual(next(row for row in p.rows() if row["id"] == first["id"])["status"], "completed")
 
+    def test_outcome_checkin_autonomous_optional_and_fail_safe(self):
+        from astakos_memory.followup import canonical_category
+
+        if canonical_category("outcome_checkin") != "outcome_checkin":
+            if os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1":
+                self.fail("Paired Memory must support outcome check-ins")
+            self.skipTest("Legacy Memory has no outcome check-in envelope")
+
+        base_settings = {
+            **SETTINGS,
+            "automatic_recheck_hours": {**SETTINGS["automatic_recheck_hours"], "outcome_checkin": 1},
+            "show_notification_details": True,
+            "show_notification_questions": True,
+        }
+        envelope = {
+            "category": "outcome_checkin",
+            "status": "pending",
+            "responsibility": "owner",
+            "episode_key": "workshop_outcome",
+            "notification_title": "Workshop",
+            "notification_question": "How did the workshop go?",
+        }
+        active_job = {
+            "id": "1",
+            "name": "proactive follow-ups",
+            "enabled": True,
+            "state": "scheduled",
+            "script": "followup-digest.py",
+            "monitor_script": "followup-wake.py",
+        }
+
+        def make_profile(*, with_db=False, subjects=("Workshop outcome",), corrupt_db=False,
+                         config_yaml=None, cron_jobs=None):
+            root = tempfile.TemporaryDirectory()
+            self.addCleanup(root.cleanup)
+            p = SyntheticProfile(root.name, settings=base_settings)
+            self.addCleanup(p.memory.close)
+            if config_yaml is not None:
+                (p.home / "config.yaml").write_text(config_yaml, encoding="utf-8")
+            if cron_jobs is not None:
+                cron_dir = p.home / "cron"
+                cron_dir.mkdir(parents=True, exist_ok=True)
+                (cron_dir / "jobs.json").write_text(json.dumps(cron_jobs), encoding="utf-8")
+            if with_db:
+                auto_db = p.home / "plugin-data" / "hermes-autonomous" / "followups.db"
+                auto_db.parent.mkdir(parents=True, exist_ok=True)
+                if corrupt_db:
+                    auto_db.write_bytes(b"not a valid sqlite database")
+                else:
+                    _create_synthetic_autonomous_db(auto_db, active_subjects=list(subjects))
+            p.enable()
+            return p
+
+        # Case 1: Autonomous absent (no DB) -> eligible check-in joins review and passes pre-send verification
+        p = make_profile(with_db=False)
+        fid = p.add("workshop.outcome", {"followup_v1": envelope})
+        reg_id = p.add("ordinary_delivery")
+        p.tick()
+        p.advance(65)
+        with p.open() as (worker, store, reconciler, runner):
+            q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
+            self.assertEqual(runner.gate.autonomous_reader.read_snapshot().status, "absent")
+            signal = q.wake()
+            rows = q.rows()
+            fu = next(r for r in rows.values() if r["root_fact_id"] == fid)
+            reg = next(r for r in rows.values() if r["root_fact_id"] == reg_id)
+            self.assertTrue(signal.startswith("review ids "), signal)
+            self.assertIn(fu["id"], signal)
+            self.assertIn(reg["id"], signal)
+            model = Mock(return_value=canonical({fu["id"]: {"action": "send"}, reg["id"]: {"action": "send"}}))
+            self.assertEqual(q.review(signal, model), "reviewed")
+            model.assert_called_once()
+            ctx = q.scoped_context(rows)
+            self.assertTrue(runner.verifier.verify(fu["id"], ctx=ctx, now=p.now, require_lease=False).ok)
+
+        # Case 2: Standalone check-in with absent Autonomous -> zero model calls, expires after 48h
+        p = make_profile(with_db=False)
+        fid = p.add("workshop.outcome", {"followup_v1": envelope})
+        p.tick()
+        p.advance(65)
+        with p.open() as (worker, store, reconciler, runner):
+            q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
+            self.assertEqual(q.wake(), "quiet")
+            model = Mock(side_effect=AssertionError("standalone check-in must not invoke model"))
+            self.assertEqual(q.review("quiet", model), "idle")
+            model.assert_not_called()
+            p.advance(49 * 60)
+            ctx = q.scoped_context(q.rows())
+            reconciler.reconcile(ctx=ctx, now=p.now)
+            fu = next(r for r in p.rows() if r["root_fact_id"] == fid)
+            self.assertEqual(fu["status"], "expired")
+
+        # Cases 3a-3f: Stale DB under disabled plugin/cron vs active/corrupt/unreadable states
+        matrix = (
+            ("disabled_deny_list", True, ("Workshop outcome",), False,
+             "plugins:\n  enabled:\n    - astakos-memory\n  disabled:\n    - hermes-autonomous\n",
+             None, "disabled", "eligible", "eligible"),
+            ("disabled_omitted_from_allow_list", True, ("Workshop outcome",), False,
+             "plugins:\n  enabled:\n    - astakos-memory\n",
+             None, "disabled", "eligible", "eligible"),
+            ("disabled_cron_paused", True, ("Workshop outcome",), False,
+             "plugins:\n  enabled:\n    - hermes-autonomous\n",
+             {"jobs": [{**active_job, "enabled": False, "state": "paused"}]},
+             "disabled", "eligible", "eligible"),
+            ("disabled_plugin_but_active_cron", True, ("Workshop outcome",), False,
+             "plugins:\n  disabled:\n    - hermes-autonomous\n",
+             {"jobs": [active_job]},
+             "ok", "held_cooldown", "autonomous_topic_overlap"),
+            ("active_corrupt_db", True, (), True,
+             "plugins:\n  enabled:\n    - hermes-autonomous\n",
+             {"jobs": [active_job]},
+             "read_error", "held_cooldown", "autonomous_unreadable"),
+            ("active_matching_topic", True, ("Workshop outcome",), False,
+             "plugins:\n  enabled:\n    - hermes-autonomous\n",
+             {"jobs": [active_job]},
+             "ok", "held_cooldown", "autonomous_topic_overlap"),
+            ("active_non_matching_topic", True, ("Unrelated dentist visit",), False,
+             "plugins:\n  enabled:\n    - hermes-autonomous\n",
+             {"jobs": [active_job]},
+             "ok", "eligible", "eligible"),
+        )
+        for label, with_db, subjects, corrupt_db, cfg_yaml, cron_jobs, exp_auto, exp_dec, exp_reason in matrix:
+            with self.subTest(case=label):
+                p = make_profile(with_db=with_db, subjects=subjects, corrupt_db=corrupt_db,
+                                 config_yaml=cfg_yaml, cron_jobs=cron_jobs)
+                fid = p.add("workshop.outcome", {"followup_v1": envelope})
+                reg_id = p.add("ordinary_delivery")
+                p.tick()
+                p.advance(65)
+                with p.open() as (worker, store, reconciler, runner):
+                    q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
+                    rows = q.rows()
+                    ctx = q.scoped_context(rows)
+                    fu = next(r for r in rows.values() if r["root_fact_id"] == fid)
+                    reg = next(r for r in rows.values() if r["root_fact_id"] == reg_id)
+                    dec_fu = runner.gate.evaluate_followup(fu, ctx=ctx, now=p.now)
+                    self.assertEqual(dec_fu.autonomous_status, exp_auto, label)
+                    self.assertEqual(dec_fu.decision, exp_dec, label)
+                    self.assertEqual(dec_fu.reason, exp_reason, label)
+                    dec_reg = runner.gate.evaluate_followup(reg, ctx=ctx, now=p.now)
+                    self.assertEqual(dec_reg.decision, "eligible", label)
+                    if label in {"disabled_deny_list", "disabled_cron_paused"}:
+                        wake = q.wake()
+                        self.assertIn(reg["id"], wake, label)
+                        self.assertIn(fu["id"], wake, label)
+                    elif label == "active_corrupt_db":
+                        wake = q.wake()
+                        self.assertIn(reg["id"], wake, label)
+                        self.assertNotIn(fu["id"], wake, label)
+
+        # Fail-safe on corrupt cron/jobs.json and symlinked config.yaml
+        from astakos_followup_bridge.gate import AutonomousCoexistenceReader
+        p = make_profile(with_db=True, subjects=("Workshop outcome",),
+                         config_yaml="plugins:\n  disabled:\n    - hermes-autonomous\n")
+        (p.home / "cron").mkdir(parents=True, exist_ok=True)
+        (p.home / "cron" / "jobs.json").write_text("{bad json", encoding="utf-8")
+        auto_db = p.home / "plugin-data" / "hermes-autonomous" / "followups.db"
+        self.assertEqual(AutonomousCoexistenceReader(auto_db, home=p.home).read_snapshot().status, "ok")
+
+        # Symlinked config.yaml must fail safe when platform permits symlink creation
+        p_sym = make_profile(with_db=True, subjects=("Workshop outcome",))
+        real_cfg = p_sym.home / "real_config.yaml"
+        real_cfg.write_text("plugins:\n  disabled:\n    - hermes-autonomous\n", encoding="utf-8")
+        sym_cfg = p_sym.home / "config.yaml"
+        try:
+            sym_cfg.symlink_to(real_cfg)
+        except OSError:
+            pass
+        else:
+            sym_db = p_sym.home / "plugin-data" / "hermes-autonomous" / "followups.db"
+            self.assertEqual(AutonomousCoexistenceReader(sym_db, home=p_sym.home).read_snapshot().status, "ok")
+
     def test_scheduled_owner_appointment_without_preparation_enrolls(self):
         p=self.profile
         p.enable()

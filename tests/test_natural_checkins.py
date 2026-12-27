@@ -1,9 +1,15 @@
 """Outcome check-ins are distinct from scheduled reminders."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
 import unittest
 
 from astakos_followup_bridge.candidate_rules import classify, project_structure
+from astakos_followup_bridge.gate import AutonomousCoexistenceReader
 
 
 class NaturalCheckinTests(unittest.TestCase):
@@ -56,3 +62,44 @@ class NaturalCheckinTests(unittest.TestCase):
                 self.assertNotEqual(self.decision(envelope=fields).status, "eligible")
         self.assertEqual(self.decision(verification_state="assistant_inferred").reason, "unconfirmed")
         self.assertEqual(self.decision(visibility="global").reason, "invalid_outcome_checkin")
+
+    def test_autonomous_reader_distinguishes_absent_disabled_active_and_corrupt(self):
+        job = {
+            "id": "1", "name": "proactive follow-ups", "enabled": True,
+            "state": "scheduled", "script": "followup-digest.py", "monitor_script": "followup-wake.py",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db = home / "plugin-data" / "hermes-autonomous" / "followups.db"
+            # Absent DB
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "absent")
+            # Create valid DB with one active subject
+            db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE followups (subject TEXT, status TEXT)")
+                conn.execute("INSERT INTO followups VALUES ('Workshop outcome', 'active')")
+                conn.commit()
+            # No config.yaml / jobs.json -> unknown, keeps reading DB
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "ok")
+            # Disabled via deny-list
+            (home / "config.yaml").write_text("plugins:\n  disabled:\n    - hermes-autonomous\n", encoding="utf-8")
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "disabled")
+            # Disabled via allow-list omission
+            (home / "config.yaml").write_text("plugins:\n  enabled:\n    - astakos-memory\n", encoding="utf-8")
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "disabled")
+            # Active cron overrides disabled plugin config (fail-safe)
+            cron_dir = home / "cron"
+            cron_dir.mkdir(exist_ok=True)
+            (cron_dir / "jobs.json").write_text(json.dumps({"jobs": [job]}), encoding="utf-8")
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "ok")
+            # Paused cron disables even when plugin enabled
+            (home / "config.yaml").write_text("plugins:\n  enabled:\n    - hermes-autonomous\n", encoding="utf-8")
+            (cron_dir / "jobs.json").write_text(json.dumps({"jobs": [{**job, "enabled": False, "state": "paused"}]}), encoding="utf-8")
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "disabled")
+            # Corrupt jobs.json fails safe
+            (cron_dir / "jobs.json").write_text("{bad json", encoding="utf-8")
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "ok")
+            # Active + corrupt DB -> read_error
+            (cron_dir / "jobs.json").write_text(json.dumps({"jobs": [job]}), encoding="utf-8")
+            db.write_bytes(b"corrupt")
+            self.assertEqual(AutonomousCoexistenceReader(db, home=home).read_snapshot().status, "read_error")
