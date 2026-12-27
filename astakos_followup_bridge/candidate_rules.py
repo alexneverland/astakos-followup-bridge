@@ -11,6 +11,9 @@ import unicodedata
 from .secrets import contains_secret
 from .structured_rules import extract_json_path
 
+OUTCOME_CHECKIN = "outcome_checkin"
+OUTCOME_CHECKIN_WINDOW = timedelta(hours=48)
+
 CATEGORIES = {
     "reply": ("Waiting for a reply", "Αναμονή απάντησης", "deadline_no_reply", 48),
     "job_application": ("Job application", "Αίτηση εργασίας", "waiting_external", 120),
@@ -24,6 +27,7 @@ CATEGORIES = {
     "dependency": ("External dependency", "Εξωτερική εξάρτηση", "waiting_external", 72),
     "administrative": ("Administrative process", "Διοικητική εκκρεμότητα", "waiting_external", 72),
     "recheck": ("Temporary condition", "Προσωρινή κατάσταση", "scheduled_recheck", 24),
+    OUTCOME_CHECKIN: ("Outcome check-in", "Ερώτηση για την έκβαση", "scheduled_recheck", None),
 }
 CATEGORY_ALIASES = {
     "waiting_for_reply": "reply", "apantisi": "reply", "απαντηση": "reply",
@@ -108,7 +112,7 @@ def _owner_check_signature(fact):
     check_at = _instant(checks[0]) if len(checks) == 1 else None
     category = _category(envelope.get("category") or envelope.get("kind") or envelope.get("type"))
     episode = envelope.get("episode_key")
-    if check_at is None or not isinstance(episode, str) or not SAFE_ID.fullmatch(episode) or not category:
+    if check_at is None or not isinstance(episode, str) or not SAFE_ID.fullmatch(episode) or not category or category == OUTCOME_CHECKIN:
         return None
     return category, episode, check_at
 
@@ -366,6 +370,11 @@ def project_structure(raw):
         selected[key] = fields(section)
         if key == "followup_v1" and isinstance(section.get("event"), dict):
             selected[key]["event"] = fields(section["event"])
+        if key == "followup_v1" and _category(section.get("category") or section.get("kind") or section.get("type")) == OUTCOME_CHECKIN:
+            # A malformed anchor must not become an undated check-in through projection.
+            for anchor in ("start_at", "end_at", "check_at", "recheck_at", "due_at", "deadline", "eta", "event"):
+                if section.get(anchor) is not None:
+                    selected[key].setdefault(anchor, False)
     return selected
 
 
@@ -530,6 +539,59 @@ def candidate_groups(structured):
     return groups
 
 
+def _outcome_checkin(fact, data, now, hours, episode, gate_policy):
+    _, _, trigger, _ = CATEGORIES[OUTCOME_CHECKIN]
+
+    def held(status, reason):
+        return Decision(status, reason, OUTCOME_CHECKIN, trigger, episode=episode)
+
+    if data.get("requires_preparation") is True or any(
+        key in data for key in ("check_at", "recheck_at", "due_at", "deadline", "eta", "event")
+    ):
+        return held("rejected", "checkin_has_reminder_anchor")
+    if hours is None:
+        return held("proposed", "outcome_checkin_policy_disabled")
+    observed = _instant(fact.get("observed_at"))
+    if observed is None or observed > now:
+        return held("proposed", "invalid_observation_time")
+    start, end = data.get("start_at"), data.get("end_at")
+    anchor = observed
+    if start is not None or end is not None:
+        date_only = isinstance(start, str) and bool(EVENT_DATE.fullmatch(start))
+        if not date_only and (start is None or end is None):
+            return held("proposed", "checkin_event_end_unknown")
+        from .gate import SendGatePolicy, resolve_gate_tzinfo
+
+        zone_name = data.get("timezone", (gate_policy or SendGatePolicy()).timezone)
+        try:
+            zone = resolve_gate_tzinfo(zone_name)
+        except (ValueError, TypeError):
+            return held("proposed", "clarify_time")
+        _, anchor = _resolve_event_end_boundary(start, end, zone, is_date_only=date_only)
+        if anchor is None:
+            return held("proposed", "clarify_time")
+    valid_until = _instant(fact.get("valid_until"))
+    if fact.get("valid_until") and valid_until is None:
+        return held("proposed", "clarify_time")
+    try:
+        due = anchor + timedelta(hours=hours)
+        expiry = due + OUTCOME_CHECKIN_WINDOW
+    except OverflowError:
+        return held("proposed", "clarify_time")
+    if valid_until is not None:
+        expiry = min(expiry, valid_until)
+    if now >= expiry:
+        return held("stale", "checkin_window_passed")
+    if due >= expiry:
+        return held("proposed", "outside_fact_validity")
+    return Decision(
+        "eligible", OUTCOME_CHECKIN, OUTCOME_CHECKIN, trigger, max(due, now).isoformat(),
+        schedule_policy="policy_recheck", episode=episode,
+        semantic=fingerprint([OUTCOME_CHECKIN, due.isoformat(), expiry.isoformat()]),
+        event_policy_expiry=expiry.isoformat(),
+    )
+
+
 def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
     """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
     if fact.get("source_veto"):
@@ -557,6 +619,11 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         isinstance(episode, str) and SAFE_ID.fullmatch(episode) and not contains_secret(episode)
     ) else ""
     trigger = CATEGORIES[category][2]
+    if category == OUTCOME_CHECKIN and (
+        prefix != "followup_v1." or data.get("responsibility") != "owner" or not episode
+        or fact.get("visibility") != "user_private"
+    ):
+        return Decision("rejected", "invalid_outcome_checkin", category, trigger)
     if status in COMPLETED | CANCELLED:
         reason = "confirmed_completion" if status in COMPLETED else "confirmed_cancellation"
         return Decision("resolved", reason, category, trigger, episode=episode)
@@ -565,6 +632,8 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                         "ambiguous_status" if status else "missing_pending_status", category, trigger, episode=episode)
     if not owner_checkin_allowed(structured):
         return Decision("rejected", "not_owner_responsibility", category, trigger, episode=episode)
+    if category == OUTCOME_CHECKIN:
+        return _outcome_checkin(fact, data, now, recheck_hours.get(category), episode, gate_policy)
     if category == "appointment" and data.get("requires_preparation") is not True:
         # A versioned, explicitly owner-facing scheduled appointment is a real
         # attendance obligation even when no preparation is needed. A legacy

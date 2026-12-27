@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .authz_bridge import BridgeAccessContext, _norm_channel, can_access_followup
 from .bridge_store import BridgeStore, LIFETIME_MAX_SENDS, TERMINAL_STATUSES, _tzdb_available, validate_timezone
+from .candidate_rules import OUTCOME_CHECKIN
 from .secrets import fold_greek
 
 
@@ -529,6 +530,8 @@ class SendGate:
                 )
 
         overlaps = _detect_topic_overlaps(fu, auto_snap.active_subjects)
+        if cond.get("category") == OUTCOME_CHECKIN and overlaps:
+            return _dec("held_cooldown", "autonomous_topic_overlap", local_hr=local_hr)
         return _dec("eligible", "eligible", local_hr=local_hr, overlaps=overlaps)
 
     def evaluate_batch(

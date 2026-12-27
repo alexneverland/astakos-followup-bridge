@@ -81,3 +81,9 @@ the existing CAS, lease, restore, owner grant, quiet-hour, cooldown and final
 transport fences still apply. Text-only revisions, repeated ticks, policy/ETA
 changes and grant rotation do not add an allowance. Terminal, uncertain or held
 items are never automatically reopened.
+
+### Natural outcome check-ins
+
+An `outcome_checkin` uses a confirmed owner-private Memory fact and a stable episode key. It is proposed until the owner grants the existing automatic policy with an `automatic_recheck_hours.outcome_checkin` delay. The delay starts at the known event end or at observation for an undated plan. The policy expires 48 hours after the check-in becomes due, bounded by the fact's validity. Unclear event endings are held for clarification. An explicit reminder anchor is ineligible for this category.
+
+With notification questions enabled, one due check-in can join an eligible Bridge review if the regular items still fit. A check-in alone cannot start review inference. The existing per-episode ceiling, private recipient scope, quiet hours, consent and final revision checks apply. The gate holds a check-in when it recognizes a matching topic in the configured Autonomous snapshot. Memory resolution stops the check-in even when the owner responds through a different authorized channel.
