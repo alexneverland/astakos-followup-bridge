@@ -7,7 +7,7 @@ import threading
 from .candidates import CATEGORIES, CandidateProcessor, LEVELS, automatic_creation_authorized, current_grant
 from .candidate_rules import is_owner_scheduled_recheck
 from .bridge_store import (
-    OPEN_STATUSES, TRIGGER_KINDS, TimezoneDatabaseUnavailableError, normalize_utc_iso, validate_timezone,
+    OPEN_STATUSES, TRIGGER_KINDS, LocalTimeRequiresOffsetError, TimezoneDatabaseUnavailableError, normalize_utc_iso,
 )
 from .companion import CHANNELS, PLUGIN_ID, Companion, SetupNeeded, public_item
 from .gate import event_delivery_expired, event_policy_expired
@@ -55,12 +55,12 @@ TOOLS = {
 }
 
 
-def create_paused_job(create_job):
+def create_paused_job(create_job, *, timezone_name):
     """The catalog blueprint API cannot express script, no_agent or paused fields."""
     return create_job(
         prompt=None, schedule=SCHEDULE, name=JOB_NAME, script=SCRIPT,
         deliver="local", failure_deliver="local", no_agent=True, paused=True,
-        catch_up=False, attach_to_session=False, timezone="Europe/Athens",
+        catch_up=False, attach_to_session=False, timezone=timezone_name,
     )
 
 
@@ -199,27 +199,24 @@ def confirm_schedule(args, config, ctx, store, runner, *, policy_loader=None):
 def run_tool(operation, args, config, ctx, store, runner, *, policy_loader=None):
     if operation == "confirm_schedule":
         return confirm_schedule(args, config, ctx, store, runner, policy_loader=policy_loader)
+    zone = config.gate_policy.timezone
     try:
         schedule = {
-            key: normalize_utc_iso(args[key], tz_name="Europe/Athens") if key in args else None
+            key: normalize_utc_iso(args[key], tz_name=zone) if key in args else None
             for key in ("next_eval_at", "deadline")
         }
-    except TimezoneDatabaseUnavailableError:
+    except (LocalTimeRequiresOffsetError, TimezoneDatabaseUnavailableError):
         return {"status": "utc_offset_required"}
-    except ValueError:
+    except (ValueError, OverflowError):
         return {"status": "invalid_schedule"}
     if operation == "create":
         if automatic_creation_authorized(config, store) and args.get("manual_override") is not True:
             return {"status": "rejected", "reason": "automatic_creation_active"}
-        try:
-            storage_zone = validate_timezone("Europe/Athens")
-        except TimezoneDatabaseUnavailableError:
-            storage_zone = "UTC"
         condition = dict(args.get("condition", {}))
         result = store.create_followup(
             ctx=ctx, fact_id=args["fact_id"], title=args["title"], trigger_kind=args["trigger_kind"],
             next_eval_at=schedule["next_eval_at"], deadline=schedule["deadline"],
-            condition=condition, delivery_channel=config.channel, timezone_name=storage_zone,
+            condition=condition, delivery_channel=config.channel, timezone_name=zone,
             dependency_followup_id=args.get("dependency_followup_id"),
             dependency_fact_id=args.get("dependency_fact_id"), actor=PROFILE_OWNER,
         )

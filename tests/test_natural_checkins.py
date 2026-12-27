@@ -1,9 +1,14 @@
 """Outcome check-ins are distinct from scheduled reminders."""
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
+from astakos_followup_bridge.bridge_store import TimezoneDatabaseUnavailableError, normalize_utc_iso
 from astakos_followup_bridge.candidate_rules import classify, project_structure
+from astakos_followup_bridge.gate import SendGatePolicy, resolve_gate_tzinfo
+from astakos_followup_bridge.hermes_plugin import run_tool
 
 
 class NaturalCheckinTests(unittest.TestCase):
@@ -56,3 +61,50 @@ class NaturalCheckinTests(unittest.TestCase):
                 self.assertNotEqual(self.decision(envelope=fields).status, "eligible")
         self.assertEqual(self.decision(verification_state="assistant_inferred").reason, "unconfirmed")
         self.assertEqual(self.decision(visibility="global").reason, "invalid_outcome_checkin")
+
+    def test_quiet_hours_and_date_only_follow_profile_timezone(self):
+        test_time = datetime(2026, 12, 27, 21, tzinfo=timezone.utc)
+        for zone, quiet, local_hour in (
+            ("Europe/Athens", True, 23), ("America/New_York", False, 16),
+            ("Asia/Tokyo", True, 6), ("UTC", False, 21),
+        ):
+            with self.subTest(zone=zone):
+                self.assertEqual(SendGatePolicy(timezone=zone).is_quiet_hour(test_time), (quiet, local_hour))
+        decision = self.decision(hours=1, envelope={"start_at": "2026-12-28"},
+                                 structured_fields={"timezone": "Asia/Tokyo"})
+        self.assertEqual(decision.next_at, "2026-12-28T16:00:00+00:00")
+
+    def test_manual_schedule_uses_profile_zone_and_rejects_dst_ambiguity(self):
+        config = SimpleNamespace(gate_policy=SendGatePolicy(timezone="America/New_York"))
+        store = Mock()
+        store.get_followup.return_value = {"status": "active", "state_version": 1}
+        store.has_pending_restore_divergence.return_value = False
+        store.transition_status.return_value = {"status": "transitioned"}
+        for value, expected in (
+            ("2027-01-05T09:00", "2027-01-05T14:00:00+00:00"),
+            ("2027-01-05T09:00+09:00", "2027-01-05T00:00:00+00:00"),
+        ):
+            with self.subTest(value=value):
+                result = run_tool("update", {"id": "test-item", "next_eval_at": value}, config, None, store, None)
+                self.assertEqual(result["status"], "transitioned")
+                self.assertEqual(store.transition_status.call_args.kwargs["next_eval_at_utc"], expected)
+        store.transition_status.reset_mock()
+        for value in ("2027-03-14T02:30", "2027-11-07T01:30"):
+            result = run_tool("update", {"id": "test-item", "next_eval_at": value}, config, None, store, None)
+            self.assertEqual(result, {"status": "utc_offset_required"})
+        store.transition_status.assert_not_called()
+        early = normalize_utc_iso("2027-11-07T01:30-04:00")
+        late = normalize_utc_iso("2027-11-07T01:30-05:00")
+        self.assertEqual(early, "2027-11-07T05:30:00+00:00")
+        self.assertEqual(late, "2027-11-07T06:30:00+00:00")
+
+    def test_without_tzdata_use_utc_or_explicit_offsets(self):
+        with patch("astakos_followup_bridge.bridge_store._tzdb_available", return_value=False):
+            self.assertIs(resolve_gate_tzinfo("UTC"), timezone.utc)
+            self.assertEqual(normalize_utc_iso("2027-01-05T09:00", tz_name="UTC"), "2027-01-05T09:00:00+00:00")
+            for zone in ("Europe/Athens", "America/New_York", "Asia/Tokyo"):
+                with self.subTest(zone=zone):
+                    with self.assertRaises(TimezoneDatabaseUnavailableError):
+                        resolve_gate_tzinfo(zone)
+                    self.assertEqual(normalize_utc_iso("2027-01-05T09:00+09:00", tz_name=zone),
+                                     "2027-01-05T00:00:00+00:00")

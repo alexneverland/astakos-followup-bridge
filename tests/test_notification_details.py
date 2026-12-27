@@ -19,10 +19,10 @@ class NotificationDetailsTests(unittest.TestCase):
 
     def test_title_and_typed_event_time(self):
         details = self.project()
-        self.assertEqual(details["_notification_event"], "11/12/2026, 10:35")
+        self.assertEqual(details["_notification_event"], "2026-12-11T10:35")
         result = self.renderer.render([{**self.item, **details}])
         self.assertIn("Παραλαβή βιβλίων", result.text)
-        self.assertIn("10:35", result.text)
+        self.assertIn("11/12/2026, 10:35", result.text)
         self.assertNotIn("RAW PRIVATE PROSE", result.text)
         self.assertNotIn("Εκκρεμής εργασία", result.text)
         self.assertEqual(result.followup_ids, ("test-item",))
@@ -39,7 +39,7 @@ class NotificationDetailsTests(unittest.TestCase):
         self.env["start_at"] = "2026-12-11"
         details = self.project()
         self.assertNotIn("_notification_title", details)
-        self.assertEqual(details["_notification_event"], "11/12/2026")
+        self.assertEqual(details["_notification_event"], "2026-12-11")
         self.env["start_at"] = "2026-12-11T08:35:00"
         self.assertNotIn("_notification_event", self.project())
         self.env.pop("start_at")
@@ -73,7 +73,7 @@ class NotificationDetailsTests(unittest.TestCase):
     def test_optional_details_never_prevent_generic_delivery(self):
         item = {**self.item, "title": "Check", "bound_entity": "Demo",
                 "_notification_title": "An extended equipment inspection subject",
-                "_notification_event": "11/12/2026, 10:35"}
+                "_notification_event": "2026-12-11T10:35"}
         plain = {k:v for k,v in item.items() if not k.startswith("_notification_")}
         for cap in range(40, 201):
             baseline, _ = self.renderer.render_bounded([plain], max_chars=cap, language="en")
@@ -98,10 +98,24 @@ class NotificationDetailsTests(unittest.TestCase):
 
     def test_details_are_opt_in_even_for_valid_sensitive_title(self):
         item = {**self.item, "_notification_title": "Private medical appointment",
-                "_notification_event": "11/12/2026, 10:35"}
+                "_notification_event": "2026-12-11T10:35"}
         for setting in (False, "true", 1, None):
             result = NotificationRenderer(show_notification_details=setting).render([item])
             self.assertNotIn("Private medical appointment", result.text)
             self.assertNotIn("10:35", result.text)
         result = NotificationRenderer(show_notification_details=True).render([item])
         self.assertIn("Private medical appointment", result.text)
+
+    def test_locale_and_date_format_are_independent(self):
+        item = {**self.item, **self.project()}
+        for language, date_format, expected in (
+            ("el-CY", None, "11/12/2026, 10:35"),
+            ("en-US", "mdy", "12/11/2026, 10:35"),
+            ("en-GB", "dmy", "11/12/2026, 10:35"),
+            ("ja-JP", None, "2026-12-11, 10:35"),
+        ):
+            with self.subTest(language=language, date_format=date_format):
+                result = NotificationRenderer(
+                    default_language=language, date_format=date_format, show_notification_details=True,
+                ).render([item])
+                self.assertIn(expected, result.text)

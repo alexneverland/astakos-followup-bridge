@@ -562,11 +562,13 @@ def _outcome_checkin(fact, data, now, hours, episode, gate_policy):
             return held("proposed", "checkin_event_end_unknown")
         from .gate import SendGatePolicy, resolve_gate_tzinfo
 
-        zone_name = data.get("timezone", fact["structured"].get("timezone", (gate_policy or SendGatePolicy()).timezone))
-        try:
-            zone = resolve_gate_tzinfo(zone_name)
-        except (ValueError, TypeError):
-            return held("proposed", "clarify_time")
+        zone = timezone.utc
+        if date_only or (isinstance(end, str) and EVENT_DATE.fullmatch(end)):
+            zone_name = data.get("timezone", fact["structured"].get("timezone", (gate_policy or SendGatePolicy()).timezone))
+            try:
+                zone = resolve_gate_tzinfo(zone_name)
+            except (ValueError, TypeError):
+                return held("proposed", "clarify_time")
         _, anchor = _resolve_event_end_boundary(start, end, zone, is_date_only=date_only)
         if anchor is None:
             return held("proposed", "clarify_time")

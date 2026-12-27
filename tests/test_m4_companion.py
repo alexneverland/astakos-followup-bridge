@@ -1966,14 +1966,16 @@ class HermesRuntimeTests(unittest.TestCase):
             artifacts = Path(__file__).resolve().parents[1] / "integration" / "hermes"
             shutil.copytree(artifacts / PLUGIN_ID, home / "plugins" / PLUGIN_ID)
             shutil.copytree(artifacts / "scripts", home / "scripts")
+            settings = {**SETTINGS, "timezone": "Asia/Tokyo", "language": "en-US", "date_format": "mdy"}
             (home / "config.yaml").write_text(yaml.safe_dump({
-                "plugins": {"enabled": [PLUGIN_ID], "entries": {PLUGIN_ID: {"settings": SETTINGS}}},
+                "plugins": {"enabled": [PLUGIN_ID], "entries": {PLUGIN_ID: {"settings": settings}}},
             }), encoding="utf-8")
             (home / "astakos_memory").mkdir()
             (home / "astakos_memory" / "owner-links.json").write_text(
                 canonical({"telegram": {"555000111": "owner_1"}}), encoding="utf-8",
             )
-            profile = Companion.load(home, SETTINGS.get)
+            profile = Companion.load(home, settings.get)
+            self.assertEqual((profile.language, profile.date_format), ("en-us", "mdy"))
             memory = AstakosStore(home / "astakos_memory" / "astakos_memory.db", _SyntheticEmbedder(),
                                   profile_id=profile.profile_id)
             memory.close()
@@ -2008,6 +2010,7 @@ class HermesRuntimeTests(unittest.TestCase):
             self.assertEqual(job["name"], JOB_NAME)
             self.assertFalse(job["enabled"])
             self.assertTrue(job["no_agent"])
+            self.assertEqual(job["timezone"], "Asia/Tokyo")
             self.assertEqual((job["deliver"], job["failure_deliver"]), ("local", "local"))
 
             # Stage source on the isolated script path in lieu of installing into the live venv.
