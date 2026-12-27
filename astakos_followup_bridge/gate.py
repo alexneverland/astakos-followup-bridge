@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
-import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -156,357 +155,10 @@ class SendGatePolicy:
 class AutonomousSnapshot:
     """Read-only observation of Hermes Autonomous's last_send & active follow-up subjects."""
 
-    status: str  # "ok" | "absent" | "disabled" | "read_error"
+    status: str  # "ok" | "absent" | "read_error"
     last_send_ts: Optional[float] = None
     active_subjects: Tuple[str, ...] = ()
     error: str = ""
-
-
-_AUTONOMOUS_PLUGIN_NAME = "hermes-autonomous"
-_INACTIVE_CRON_STATES = frozenset({"paused", "disabled", "completed", "cancelled", "removed"})
-
-
-def _safe_profile_file(home: Path, *parts: str) -> Tuple[str, Optional[Path]]:
-    """Return ('ok', path), ('absent', None), or ('unreadable', None) without following symlinks."""
-    try:
-        root = Path(home).resolve()
-    except OSError:
-        return "unreadable", None
-    cur = root
-    for part in parts:
-        cur = cur / part
-        try:
-            if cur.is_symlink():
-                return "unreadable", None
-            if not cur.exists():
-                return "absent", None
-            if cur.resolve() != cur:
-                return "unreadable", None
-        except OSError:
-            return "unreadable", None
-    try:
-        if not cur.is_file():
-            return "unreadable", None
-    except OSError:
-        return "unreadable", None
-    return "ok", cur
-
-
-def _is_autonomous_cron_job(job: Mapping[str, Any]) -> bool:
-    script = str(job.get("script") or "").replace("\\", "/")
-    if Path(script).name == "followup-digest.py":
-        return True
-    for key in ("monitor_script", "monitor", "monitorScript"):
-        mon = str(job.get(key) or "").replace("\\", "/")
-        if Path(mon).name == "followup-wake.py":
-            return True
-    prompt = str(job.get("prompt") or "").replace("\\", "/")
-    if "hermes-autonomous" in prompt and "prompts/review.md" in prompt:
-        return True
-    name = str(job.get("name") or "").lower()
-    return "proactive follow-ups" in name or "主动跟进" in name
-
-
-def _autonomous_cron_state(home: Path) -> str:
-    """Return 'absent' | 'none' | 'enabled' | 'disabled' | 'unreadable'."""
-    state, path = _safe_profile_file(home, "cron", "jobs.json")
-    if state != "ok" or path is None:
-        return state
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return "unreadable"
-    if isinstance(data, list):
-        jobs = data
-    elif isinstance(data, Mapping) and isinstance(data.get("jobs"), list):
-        jobs = data["jobs"]
-    else:
-        return "unreadable"
-    if any(not isinstance(job, Mapping) for job in jobs):
-        return "unreadable"
-    matching = [job for job in jobs if _is_autonomous_cron_job(job)]
-    if not matching:
-        return "none"
-    for job in matching:
-        if (
-            job.get("enabled") is not False
-            and job.get("paused") is not True
-            and str(job.get("state") or "").strip().lower() not in _INACTIVE_CRON_STATES
-        ):
-            return "enabled"
-    return "disabled"
-
-
-_YAML_NON_STRINGS = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
-
-
-def _strip_yaml_comment(line: str) -> str:
-    quote: Optional[str] = None
-    for idx, ch in enumerate(line):
-        if quote is not None:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
-            return line[:idx].rstrip()
-    return line.rstrip()
-
-
-def _parse_yaml_scalar_str(raw: str) -> Optional[str]:
-    val = raw.strip()
-    if not val:
-        return None
-    if val[0] in {"'", '"'}:
-        q = val[0]
-        if len(val) < 2 or val[-1] != q or q in val[1:-1]:
-            return None
-        if q == '"' and "\\" in val[1:-1]:
-            return None
-        inner = val[1:-1]
-        return inner if inner else None
-    if val[0] in "&*![{|?>:-@`" or any(ch in val for ch in ",[]{}"):
-        return None
-    if ": " in val or val.endswith(":"):
-        return None
-    low = val.lower()
-    if low in _YAML_NON_STRINGS:
-        return None
-    try:
-        float(val)
-        return None
-    except ValueError:
-        pass
-    return val
-
-
-def _parse_yaml_flow_list(raw: str) -> Optional[List[str]]:
-    val = raw.strip()
-    if not (val.startswith("[") and val.endswith("]")):
-        return None
-    inner = val[1:-1].strip()
-    if not inner:
-        return []
-    items: List[str] = []
-    cur: List[str] = []
-    quote: Optional[str] = None
-    for ch in inner:
-        if quote is not None:
-            cur.append(ch)
-            if ch == quote:
-                quote = None
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-            cur.append(ch)
-        elif ch in {"[", "]", "{", "}"}:
-            return None
-        elif ch == ",":
-            parsed = _parse_yaml_scalar_str("".join(cur))
-            if parsed is None:
-                return None
-            items.append(parsed)
-            cur = []
-        else:
-            cur.append(ch)
-    if quote is not None:
-        return None
-    last = "".join(cur)
-    if last.strip() or not items:
-        parsed = _parse_yaml_scalar_str(last)
-        if parsed is None:
-            return None
-        items.append(parsed)
-    return items
-
-
-def _parse_plugins_yaml_subset(text: str) -> Optional[Mapping[str, Any]]:
-    """Minimal fail-safe stdlib parser for top-level plugins.{enabled,disabled} lists.
-
-    Used only when neither PyYAML nor a matching Hermes runtime config loader is available.
-    Returns None on malformed, ambiguous, or unsupported YAML constructs.
-    """
-    lines = text.splitlines()
-    idx = 0
-    seen_doc = False
-    plugins_cfg: Optional[Dict[str, Any]] = None
-    saw_plugins = False
-    while idx < len(lines):
-        raw = _strip_yaml_comment(lines[idx])
-        if not raw.strip():
-            idx += 1
-            continue
-        if raw.strip() == "---":
-            if seen_doc:
-                return None
-            seen_doc = True
-            idx += 1
-            continue
-        if raw.strip() == "...":
-            break
-        if raw[0].isspace():
-            idx += 1
-            continue
-        if ":" not in raw:
-            return None
-        key, _, rest = raw.partition(":")
-        key = key.strip()
-        if rest and not rest[0].isspace():
-            return None
-        if key != "plugins":
-            idx += 1
-            continue
-        if saw_plugins:
-            return None
-        saw_plugins = True
-        rest_s = rest.strip()
-        if rest_s == "{}":
-            plugins_cfg = {}
-            idx += 1
-            continue
-        if rest_s.lower() in {"null", "~"}:
-            plugins_cfg = None
-            idx += 1
-            continue
-        if rest_s:
-            return None
-        plugins_cfg = {}
-        idx += 1
-        child_indent: Optional[int] = None
-        while idx < len(lines):
-            sub_raw = _strip_yaml_comment(lines[idx])
-            if not sub_raw.strip():
-                idx += 1
-                continue
-            prefix = sub_raw[: len(sub_raw) - len(sub_raw.lstrip(" \t"))]
-            if "\t" in prefix:
-                return None
-            indent = len(prefix)
-            if indent == 0:
-                break
-            if child_indent is None:
-                child_indent = indent
-            if indent < child_indent:
-                return None
-            if indent > child_indent:
-                idx += 1
-                continue
-            sub_body = sub_raw[indent:]
-            if ":" not in sub_body:
-                return None
-            sub_key, _, sub_rest = sub_body.partition(":")
-            sub_key = sub_key.strip()
-            if sub_rest and not sub_rest[0].isspace():
-                return None
-            if sub_key not in {"enabled", "disabled"}:
-                idx += 1
-                continue
-            if sub_key in plugins_cfg:
-                return None
-            val_s = sub_rest.strip()
-            if val_s.lower() in {"null", "~"}:
-                plugins_cfg[sub_key] = None
-                idx += 1
-                continue
-            if val_s.startswith("["):
-                parsed_list = _parse_yaml_flow_list(val_s)
-                if parsed_list is None:
-                    return None
-                plugins_cfg[sub_key] = parsed_list
-                idx += 1
-                continue
-            if val_s:
-                return None
-            idx += 1
-            items: List[str] = []
-            saw_item = False
-            while idx < len(lines):
-                item_raw = _strip_yaml_comment(lines[idx])
-                if not item_raw.strip():
-                    idx += 1
-                    continue
-                item_prefix = item_raw[: len(item_raw) - len(item_raw.lstrip(" \t"))]
-                if "\t" in item_prefix:
-                    return None
-                item_indent = len(item_prefix)
-                item_body = item_raw[item_indent:]
-                if item_indent < child_indent:
-                    break
-                if item_body.startswith("-") and (len(item_body) == 1 or item_body[1].isspace()):
-                    saw_item = True
-                    parsed_item = _parse_yaml_scalar_str(item_body[1:])
-                    if parsed_item is None:
-                        return None
-                    items.append(parsed_item)
-                    idx += 1
-                    continue
-                if item_indent == child_indent:
-                    break
-                return None
-            plugins_cfg[sub_key] = items if saw_item else None
-    return {"plugins": plugins_cfg} if saw_plugins else {}
-
-
-def _autonomous_plugin_state(home: Path) -> str:
-    """Return 'absent' | 'enabled' | 'disabled' | 'unreadable'."""
-    state, path = _safe_profile_file(home, "config.yaml")
-    if state != "ok" or path is None:
-        return state
-    try:
-        import yaml
-    except ImportError:
-        cfg: Any = None
-        loaded = False
-        try:
-            from hermes_cli.config import get_hermes_home, load_config_readonly
-            if Path(get_hermes_home()).resolve() == Path(home).resolve():
-                cfg = load_config_readonly()
-                loaded = True
-        except Exception:
-            pass
-        if not loaded:
-            try:
-                cfg = _parse_plugins_yaml_subset(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError):
-                return "unreadable"
-            if cfg is None:
-                return "unreadable"
-    else:
-        try:
-            cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
-            return "unreadable"
-    if cfg is None:
-        return "absent"
-    if not isinstance(cfg, Mapping):
-        return "unreadable"
-    plugins = cfg.get("plugins")
-    if plugins is None:
-        return "absent"
-    if not isinstance(plugins, Mapping):
-        return "unreadable"
-    disabled = plugins.get("disabled")
-    enabled = plugins.get("enabled")
-    if disabled is not None and (not isinstance(disabled, list) or any(not isinstance(x, str) for x in disabled)):
-        return "unreadable"
-    if enabled is not None and (not isinstance(enabled, list) or any(not isinstance(x, str) for x in enabled)):
-        return "unreadable"
-    if disabled is not None and _AUTONOMOUS_PLUGIN_NAME in {x.strip() for x in disabled}:
-        return "disabled"
-    if enabled is not None:
-        return "enabled" if _AUTONOMOUS_PLUGIN_NAME in {x.strip() for x in enabled} else "disabled"
-    return "absent"
-
-
-def _is_autonomous_disabled(home: Path) -> bool:
-    """Fail-safe check for whether Hermes Autonomous is explicitly disabled in this profile."""
-    cron_state = _autonomous_cron_state(home)
-    if cron_state in {"enabled", "unreadable"}:
-        return False
-    if cron_state == "disabled":
-        return True
-    return _autonomous_plugin_state(home) == "disabled"
 
 
 class AutonomousCoexistenceReader:
@@ -516,16 +168,13 @@ class AutonomousCoexistenceReader:
     Autonomous sends in the same instant; it is strictly a best-effort cooldown signal.
     """
 
-    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 3000, home: Optional[Path] = None) -> None:
+    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 3000) -> None:
         self.db_path = Path(db_path)
         self.busy_timeout_ms = max(250, int(busy_timeout_ms))
-        self.home = Path(home) if home is not None else None
 
     def read_snapshot(self) -> AutonomousSnapshot:
         if not self.db_path.exists():
             return AutonomousSnapshot(status="absent")
-        if self.home is not None and _is_autonomous_disabled(self.home):
-            return AutonomousSnapshot(status="disabled")
         uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
         conn: Optional[sqlite3.Connection] = None
         try:
@@ -718,10 +367,10 @@ class SendGate:
         self.policy = policy or SendGatePolicy()
         self.autonomous_reader = autonomous_reader
 
-    def _read_autonomous(self, override: Optional[AutonomousSnapshot], *, read_topics: bool = False) -> AutonomousSnapshot:
+    def _read_autonomous(self, override: Optional[AutonomousSnapshot]) -> AutonomousSnapshot:
         if override is not None:
             return override
-        if self.autonomous_reader is None or not (read_topics or self.policy.respect_autonomous_cooldown):
+        if self.autonomous_reader is None or not self.policy.respect_autonomous_cooldown:
             return AutonomousSnapshot(status="absent")
         return self.autonomous_reader.read_snapshot()
 
@@ -742,9 +391,12 @@ class SendGate:
         app_ch = fu.get("applicable_channel")
         next_eval_utc = str(fu.get("next_eval_at_utc") or "")
         created_utc = str(fu.get("created_at_utc") or "")
-        cond = fu.get("condition") if isinstance(fu.get("condition"), Mapping) else {}
-        natural_checkin = cond.get("category") == OUTCOME_CHECKIN
-        auto_snap = self._read_autonomous(autonomous_snap, read_topics=natural_checkin)
+        cat = _extract_category(fu)
+        # Outcome check-ins use Bridge's own delivery budget and lifecycle.
+        auto_snap = (
+            AutonomousSnapshot(status="absent") if cat == OUTCOME_CHECKIN
+            else self._read_autonomous(autonomous_snap)
+        )
 
         def _dec(
             decision: str,
@@ -788,6 +440,7 @@ class SendGate:
         if bound_vu and str(bound_vu) <= now_iso:
             return _dec("expired", "bound_fact_valid_until_passed")
 
+        cond = fu.get("condition") if isinstance(fu.get("condition"), Mapping) else {}
         deadline_utc = fu.get("deadline_utc")
         send_on_deadline = (
             str(fu.get("trigger_kind") or "") == "deadline_no_reply"
@@ -831,7 +484,6 @@ class SendGate:
             return _dec("not_due", "already_sent_in_current_eval_window")
 
         # Category muting (static policy OR durable store mutes)
-        cat = _extract_category(fu)
         if cat:
             policy_muted = {c.strip().lower() for c in self.policy.muted_categories if c.strip()}
             store_muted = self.store.get_muted_categories(ctx.profile_id, ctx.owner_user_id)
@@ -881,11 +533,7 @@ class SendGate:
                     local_hr=local_hr,
                 )
 
-        if natural_checkin and auto_snap.status == "read_error":
-            return _dec("held_cooldown", "autonomous_unreadable", local_hr=local_hr)
         overlaps = _detect_topic_overlaps(fu, auto_snap.active_subjects)
-        if natural_checkin and overlaps:
-            return _dec("held_cooldown", "autonomous_topic_overlap", local_hr=local_hr)
         return _dec("eligible", "eligible", local_hr=local_hr, overlaps=overlaps)
 
     def evaluate_batch(
@@ -905,8 +553,12 @@ class SendGate:
                 str(r.get("id") or ""),
             ),
         )
-        read_topics = autonomous_diagnostics or any(_extract_category(row) == OUTCOME_CHECKIN for row in sorted_rows)
-        auto_snap = self._read_autonomous(None, read_topics=read_topics)
+        if sorted_rows and all(_extract_category(row) == OUTCOME_CHECKIN for row in sorted_rows):
+            auto_snap = AutonomousSnapshot(status="absent")
+        elif autonomous_diagnostics and self.autonomous_reader:
+            auto_snap = self.autonomous_reader.read_snapshot()
+        else:
+            auto_snap = self._read_autonomous(None)
 
         decisions: Dict[str, GateDecision] = {}
         held_map: Dict[str, List[str]] = {}
