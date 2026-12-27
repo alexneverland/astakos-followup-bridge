@@ -1,4 +1,4 @@
-# Astakos Follow-up Bridge (`v0.1.0-rc.5`)
+# Astakos Follow-up Bridge (`v0.1.0-rc.6`)
 
 **Remember what matters. Follow up when it matters.**
 
@@ -24,7 +24,7 @@ flowchart LR
     H --> C
 ```
 
-Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live delivery](docs/M6_LIVE_DELIVERY.md) · [Security](SECURITY.md) · [Latest pre-release](https://github.com/alexneverland/astakos-followup-bridge/releases/tag/v0.1.0-rc.5)
+Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live delivery](docs/M6_LIVE_DELIVERY.md) · [Security](SECURITY.md) · [Latest pre-release](https://github.com/alexneverland/astakos-followup-bridge/releases/tag/v0.1.0-rc.6)
 
 Independent community pre-release. Not an official Nous Research product or an approved Marketplace listing. Live pilot verified on the maintainer's Hermes installation; continuous-mode dispatch was tested with mock transports. Real-world multi-send reliability remains under observation.
 
@@ -44,7 +44,7 @@ See the [integration contract](docs/M4_INTEGRATION_CONTRACT.md), [configuration 
 
 Optional [notification details](docs/NOTIFICATION-RENDERING.md) and conversational questions are disabled by default; enabling them can reveal sensitive subjects/times in the linked Telegram DM and requires fresh live consent. Dev12 adds explicit scheduling receipt verification via `bridge_confirm_schedule` (verifying remaining send budget and reporting `max_sends_reached`, `restore_divergence_hold`, or `unscoped_facts_not_enabled` cleanly), WhatsApp DM interactive tool parity via the paired Memory turn policy (keeping live delivery, M5 enrollment, and `bridge_confirm_schedule` Telegram-only), configurable quiet hours/cooldown and receipt-bound grouped replies with the paired Memory provider. Enrollment is not delivery; actual dispatch depends on the scheduler and gates. Grouped confirmation trusts native Hermes-authorized session responders; actual interactive approval remains a live verification gate.
 
-### M5 automatic follow-up intelligence (`schema v6`, `0.1.0-rc.5`)
+### M5 automatic follow-up intelligence (`schema v6`, `0.1.0-rc.6`)
 
 - **Zero-LLM deterministic candidate detection (`candidate_rules.py`, `candidates.py`)**: Incrementally processes committed Astakos `curator_log` entries, supporting explicit category objects, `event.requires_preparation`, and `Astakos Memory v0.2.0-beta.5` through `v0.2.0-beta.9` optional `structured_value.followup_v1` envelopes across Greek, Greeklish, and English without extra LLM calls.
 - **Explicit opt-in & fail-closed authorization**: Detection, creation, and enrollment ceilings default to `false` and require a one-time grant from the linked Telegram DM (`/bridge auto enable detect|create|enroll`) bound to policy epoch and owner links; `/bridge auto off` or policy changes (including quiet hours / timezone) revoke immediately.
