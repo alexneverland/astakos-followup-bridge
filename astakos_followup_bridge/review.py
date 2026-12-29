@@ -232,18 +232,25 @@ class ReviewQueue:
             requested = self.candidates(state, rows, timestamp)
             natural = {fid for fid in requested if rows[fid]["condition"].get("category") == OUTCOME_CHECKIN}
             results = self.shadow(now, requested - natural)
-            # A check-in can join an existing authorized review, but cannot wake
-            # the reviewer on its own or displace regular items in a full batch.
+            # When regular items are due, at most one same-scope check-in can piggyback
+            # without displacing them. When no regular item is due, eligible check-ins
+            # run through the deterministic zero-LLM standalone path under the same gates.
             regular_ids = set(results.would_send_followup_ids)
-            if natural and 0 < len(regular_ids) < self.runner.gate.policy.max_batch_size and self.config.show_notification_questions:
-                scope = rows[next(iter(regular_ids))]["applicable_channel"]
-                same_scope = {fid for fid in natural if rows[fid]["applicable_channel"] == scope}
-                if same_scope:
-                    checkins = self.shadow(now, same_scope).would_send_followup_ids
-                    if checkins:
-                        combined = self.shadow(now, regular_ids | {checkins[0]})
-                        if regular_ids <= set(combined.would_send_followup_ids):
-                            results = combined
+            deterministic_checkin = False
+            if natural and self.config.show_notification_questions:
+                if 0 < len(regular_ids) < self.runner.gate.policy.max_batch_size:
+                    scope = rows[next(iter(regular_ids))]["applicable_channel"]
+                    same_scope = {fid for fid in natural if rows[fid]["applicable_channel"] == scope}
+                    if same_scope:
+                        checkins = self.shadow(now, same_scope).would_send_followup_ids
+                        if checkins:
+                            combined = self.shadow(now, regular_ids | {checkins[0]})
+                            if regular_ids <= set(combined.would_send_followup_ids):
+                                results = combined
+                elif not regular_ids:
+                    standalone = self.shadow(now, natural)
+                    results = standalone
+                    deterministic_checkin = bool(standalone.would_send_followup_ids)
             bucket = timestamp // 300
             if record_comparison and state.get("autonomous_hold_bucket") != bucket:
                 observed = self.autonomous_hold_counts(now, rows, results, state)
@@ -262,6 +269,8 @@ class ReviewQueue:
                     "retry": any(state["items"].get(fid, {}).get("failures", 0) for fid in ids),
                     "versions": {fid: list(versions[fid]) for fid in ids},
                 }
+                if deterministic_checkin:
+                    batch["deterministic"] = True
                 state["batch"] = batch
                 if self.commit(raw, state, batch["versions"]):
                     return self.signal(batch)
@@ -303,8 +312,15 @@ class ReviewQueue:
             natural += row["condition"].get("category") == OUTCOME_CHECKIN
         if natural:
             policy = self.policy_loader() if self.policy_loader else self.config
-            if natural != 1 or len(batch["versions"]) == 1 or not policy.show_notification_questions:
+            if not policy.show_notification_questions:
                 return False
+            if batch.get("deterministic") is True:
+                if natural != len(batch["versions"]) or natural > self.runner.gate.policy.max_batch_size:
+                    return False
+            elif natural != 1 or len(batch["versions"]) == 1:
+                return False
+        elif batch.get("deterministic") is True:
+            return False
         return set(self.shadow(now, batch["versions"]).would_send_followup_ids) == set(batch["versions"])
 
     def autonomous_hold_counts(self, now, rows, report, state):
@@ -434,76 +450,102 @@ class ReviewQueue:
             # durable claim, immediately before private data leaves the process.
             # A revocation or unreadable policy must fail closed.
             self.config.links()
-            state["evaluations"] += 1
-            if not self.commit(claimed, state, batch["versions"]):
-                return "fenced"
-            claimed = canonical(state)
-            self.config.links()
-            if not self.valid_batch(batch, self.rows(), self.clock()):
+            is_deterministic = batch.get("deterministic") is True
+            if is_deterministic and regular_versions:
                 self.fail(state, int(self.clock().timestamp()), "stale")
                 return "stale" if self.commit(claimed, state) else "fenced"
-            try:
-                raw_decisions = model(data)
-            except TimeoutError:
-                result = "provider_timeout"
-            except ProviderInitError:
-                result = "provider_init_failure"
-            except Exception:
-                result = "provider_failure"
-            else:
-                tokens = getattr(raw_decisions, "total_tokens", None)
-                if type(tokens) is int and tokens > 0:
-                    state["measured_calls"] = state.get("measured_calls", 0) + 1
-                    state["total_tokens"] = state.get("total_tokens", 0) + tokens
-                try:
-                    decisions = parse_decisions(raw_decisions, set(batch["versions"]))
-                except (TypeError, ValueError, RecursionError):
-                    result = "malformed"
+            if is_deterministic:
+                if not self.valid_batch(batch, self.rows(), self.clock()):
+                    self.fail(state, int(self.clock().timestamp()), "stale")
+                    return "stale" if self.commit(claimed, state) else "fenced"
+                now = self.clock()
+                result = "reviewed"
+                for fid in batch["versions"]:
+                    outcome = "would_send"
+                    if live_grant:
+                        approved[fid] = batch["versions"][fid][1]
+                        outcome = "send_consumed"
+                    state["items"][fid] = {
+                        "version": batch["versions"][fid][0],
+                        "failures": 0,
+                        "ready": None,
+                        "outcome": outcome,
+                    }
+                if approved:
+                    batch["dispatch_ids"] = sorted(approved)
                 else:
-                    self.config.links()
-                    now = self.clock()
-                    latest = self.rows()
-                    valid = self.valid_batch(batch, latest, now)
-                    if not valid and len(regular_versions) < len(batch["versions"]):
-                        # A stale optional check-in must not trigger another model
-                        # review of the still-valid regular items.
-                        regular_batch = {**batch, "versions": regular_versions}
-                        if self.valid_batch(regular_batch, latest, now):
-                            batch = state["batch"] = regular_batch
-                            valid = True
-                    if valid:
-                        result = "reviewed"
-                        for fid in batch["versions"]:
-                            decision = decisions[fid]
-                            action = decision["action"]
-                            checks = state["items"].get(fid, {}).get("checks", 0)
-                            ready = None
-                            outcome = action
-                            if action == "snooze":
-                                ready = int(now.timestamp()) + 60 * decision["minutes"]
-                            elif action == "skip" and live_grant:
-                                ready = int(now.timestamp()) + 86400 * min(2 ** min(checks, 3), 7)
-                                checks = min(checks + 1, 3)
-                            elif action == "send":
-                                outcome = "would_send"
-                                if live_grant:
-                                    approved[fid] = batch["versions"][fid][1]
-                                    outcome = "send_consumed"
-                            item = {
-                                "version": batch["versions"][fid][0], "failures": 0,
-                                "ready": ready, "outcome": outcome,
-                            }
-                            if checks:
-                                item["checks"] = checks
-                            if action == "propose_resolution":
-                                item["proposal"] = decision["proposal"]
-                            state["items"][fid] = item
-                        if approved:
-                            batch["dispatch_ids"] = sorted(approved)
-                        else:
-                            state["batch"] = None
+                    state["batch"] = None
+            else:
+                state["evaluations"] += 1
+                if not self.commit(claimed, state, batch["versions"]):
+                    return "fenced"
+                claimed = canonical(state)
+                self.config.links()
+                if not self.valid_batch(batch, self.rows(), self.clock()):
+                    self.fail(state, int(self.clock().timestamp()), "stale")
+                    return "stale" if self.commit(claimed, state) else "fenced"
+                try:
+                    raw_decisions = model(data)
+                except TimeoutError:
+                    result = "provider_timeout"
+                except ProviderInitError:
+                    result = "provider_init_failure"
+                except Exception:
+                    result = "provider_failure"
+                else:
+                    tokens = getattr(raw_decisions, "total_tokens", None)
+                    if type(tokens) is int and tokens > 0:
+                        state["measured_calls"] = state.get("measured_calls", 0) + 1
+                        state["total_tokens"] = state.get("total_tokens", 0) + tokens
+                    try:
+                        decisions = parse_decisions(raw_decisions, set(batch["versions"]))
+                    except (TypeError, ValueError, RecursionError):
+                        result = "malformed"
                     else:
-                        result = "stale"
+                        self.config.links()
+                        now = self.clock()
+                        latest = self.rows()
+                        valid = self.valid_batch(batch, latest, now)
+                        if not valid and len(regular_versions) < len(batch["versions"]):
+                            # A stale optional check-in must not trigger another model
+                            # review of the still-valid regular items.
+                            regular_batch = {**batch, "versions": regular_versions}
+                            if self.valid_batch(regular_batch, latest, now):
+                                batch = state["batch"] = regular_batch
+                                valid = True
+                        if valid:
+                            result = "reviewed"
+                            for fid in batch["versions"]:
+                                decision = decisions[fid]
+                                action = decision["action"]
+                                checks = state["items"].get(fid, {}).get("checks", 0)
+                                ready = None
+                                outcome = action
+                                if action == "snooze":
+                                    ready = int(now.timestamp()) + 60 * decision["minutes"]
+                                elif action == "skip" and live_grant:
+                                    ready = int(now.timestamp()) + 86400 * min(2 ** min(checks, 3), 7)
+                                    checks = min(checks + 1, 3)
+                                elif action == "send":
+                                    outcome = "would_send"
+                                    if live_grant:
+                                        approved[fid] = batch["versions"][fid][1]
+                                        outcome = "send_consumed"
+                                item = {
+                                    "version": batch["versions"][fid][0], "failures": 0,
+                                    "ready": ready, "outcome": outcome,
+                                }
+                                if checks:
+                                    item["checks"] = checks
+                                if action == "propose_resolution":
+                                    item["proposal"] = decision["proposal"]
+                                state["items"][fid] = item
+                            if approved:
+                                batch["dispatch_ids"] = sorted(approved)
+                            else:
+                                state["batch"] = None
+                        else:
+                            result = "stale"
         except Exception:
             pass  # Failure state contains a fixed code only. Provider/DB text can contain secrets.
         now_ts = int(self.clock().timestamp())

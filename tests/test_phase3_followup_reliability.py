@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from astakos_followup_bridge import AstakosReadOnlyClient
 from astakos_followup_bridge.authz_bridge import BridgeAccessContext
@@ -19,9 +21,11 @@ from astakos_followup_bridge.candidate_rules import (
     project_structure,
 )
 from astakos_followup_bridge.candidates import AutomaticPolicy, CandidateProcessor
+from astakos_followup_bridge.delivery import DeliveryRunner, ParsedTransportResult, RecipientAuthorizer
 from astakos_followup_bridge.gate import SendGate, SendGatePolicy
 from astakos_followup_bridge.reconciler import LifecycleCleanupPolicy, Reconciler
 from astakos_followup_bridge.renderer import NotificationRenderer, verified_notification_details
+from astakos_followup_bridge.review import ReviewQueue, canonical
 
 try:
     from astakos_memory.authz import AccessContext, canonical_profile_id
@@ -655,6 +659,284 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         self.processor.tick()
         fu_done = self.bstore.get_followup(fu["id"], ctx=self.ctx)
         self.assertEqual((fu_done["status"], fu_done["close_reason"]), ("completed", "confirmed_completion"))
+
+
+class _MockTransport:
+    def __init__(self, *, outcome: str = "sent") -> None:
+        self.outcome = outcome
+        self.calls: list[dict] = []
+
+    def send(
+        self,
+        *,
+        channel: str,
+        target: str,
+        message: str,
+        idempotency_key: str = "",
+        timeout_seconds: int = 120,
+    ) -> ParsedTransportResult:
+        self.calls.append({"channel": channel, "target": target, "message": message, "idempotency_key": idempotency_key})
+        if self.outcome == "uncertain":
+            return ParsedTransportResult(outcome="uncertain", error_code="timeout")
+        return ParsedTransportResult(outcome="sent", message_id=f"msg-{len(self.calls)}")
+
+
+class _LivePolicyCfg:
+    def __init__(self, base, *, live_enabled: bool = True, show_questions: bool = True, auto=None, gate_policy=None):
+        self.home = base.home
+        self.profile_id = base.profile_id
+        self.owner = base.owner
+        self.channel = base.channel
+        self.recipient = base.recipient
+        self.language = base.language
+        self.automatic = auto or base.automatic
+        self.gate_policy = gate_policy or base.gate_policy
+        self.cron_enabled = True
+        self.show_notification_details = True
+        self.show_notification_questions = show_questions
+        self.links = base.links
+        self.live_enabled = live_enabled
+        self._grant = "live-grant-synth" if live_enabled else ""
+
+    def live_grant(self, _store) -> str:
+        return self._grant
+
+    def authorize_dispatch(self, _store, grant: str, *, checkpoint=None) -> bool:
+        return bool(self.live_enabled and grant == self._grant)
+
+
+class StandaloneOutcomeCheckinTests(unittest.TestCase):
+    def setUp(self) -> None:
+        if not HAS_PAIRED_MEMORY or not _has_ack_support():
+            if os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1":
+                self.fail("Paired Memory with outcome_checkin + acknowledged support is required")
+            self.skipTest("Legacy Memory fixture lacks Phase 3 followup reliability support")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name).resolve()
+        self.profile_id = canonical_profile_id(self.home)
+        self.owner = "owner-synth"
+        self.recipient = "111222333"
+        self.mem_dir = self.home / "astakos_memory"
+        self.mem_dir.mkdir(parents=True)
+        (self.mem_dir / "owner-links.json").write_text(
+            json.dumps({"telegram": {self.recipient: self.owner}, "desktop": {"local": self.owner}}),
+            encoding="utf-8",
+        )
+        self.mem_db = self.mem_dir / "astakos_memory.db"
+        self.mem_store = AstakosStore(self.mem_db, HashEmbedder(), profile_id=self.profile_id)
+        self.addCleanup(self.mem_store.close)
+        self.desk_ctx = AccessContext(
+            profile_id=self.profile_id, user_id=self.owner, session_id="d1",
+            gateway_session_key="agent:main:local:dm:d1", origin_channel="desktop", verified_channel="desktop",
+        )
+        self.bridge_db = self.home / "plugin-data" / "astakos-followup-bridge" / "bridge.db"
+        self.bridge_db.parent.mkdir(parents=True)
+        self.astakos = AstakosReadOnlyClient(self.mem_db)
+        self.addCleanup(self.astakos.close)
+        self.bstore = BridgeStore(self.bridge_db, astakos_client=self.astakos)
+        self.addCleanup(self.bstore.close)
+        self.gate_policy = SendGatePolicy(
+            timezone="Europe/Athens", quiet_start_hour=0, quiet_end_hour=8,
+            cooldown_minutes=60, respect_autonomous_cooldown=False, max_batch_size=3,
+        )
+        self.auto = AutomaticPolicy(
+            ceiling=3, include_unscoped=True,
+            recheck_hours={"outcome_checkin": 24, "task": 24},
+            event_recheck_cutoff="20:00",
+        )
+        self.bctx = BridgeAccessContext(
+            profile_id=self.profile_id, owner_user_id=self.owner, origin_channel="telegram",
+            verified_channel="telegram", gateway_session_key=f"agent:main:telegram:dm:{self.recipient}",
+        )
+        self.now_holder = [datetime.fromisoformat("2026-12-28T10:00:00+00:00")]
+        self.cfg = _Cfg()
+        self.cfg.home = self.home
+        self.cfg.profile_id = self.profile_id
+        self.cfg.owner = self.owner
+        self.cfg.channel = "telegram"
+        self.cfg.recipient = self.recipient
+        self.cfg.language = "el"
+        self.cfg.automatic = self.auto
+        self.cfg.gate_policy = self.gate_policy
+        self.cfg.cron_enabled = True
+        self.cfg.show_notification_details = True
+        self.cfg.show_notification_questions = True
+        self.cfg.links = lambda: {self.recipient: self.owner}
+        self.processor = CandidateProcessor(
+            self.cfg, self.bctx, self.bstore, self.astakos,
+            clock=lambda: self.now_holder[0], gate_policy=self.gate_policy,
+        )
+        self.processor.set_policy(3)
+
+    def _add_checkin(self, ep: str, *, question: str = "How is it going?", applicable_channel=None) -> dict:
+        res = self.mem_store.add_fact(
+            f"Ongoing situation {ep}.",
+            ctx=self.desk_ctx, entity="Family", attribute=ep, memory_type="fact",
+            visibility="user_private", applicable_channel=applicable_channel,
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": OUTCOME_CHECKIN, "status": "pending", "responsibility": "owner",
+                "episode_key": ep, "notification_title": f"Update {ep}",
+                "notification_question": question,
+            }},
+            now=self.now_holder[0],
+        )
+        self.assertEqual(res["status"], "added", res)
+        return res
+
+    def _make_queue(self, *, live: bool = True, show_questions: bool = True, transport=None, gate_policy=None):
+        gp = gate_policy or self.gate_policy
+        lcfg = _LivePolicyCfg(self.cfg, live_enabled=live, show_questions=show_questions, gate_policy=gp)
+        reconciler = Reconciler(self.bstore, self.astakos)
+        gate = SendGate(self.bstore, policy=gp)
+        tp = transport or _MockTransport()
+        runner = DeliveryRunner(
+            self.bstore, self.astakos, gate,
+            NotificationRenderer(default_language="el", show_notification_details=True, show_notification_questions=show_questions),
+            RecipientAuthorizer({(self.owner, "telegram"): f"telegram:{self.recipient}"}),
+            transport=tp, live_delivery_enabled=live, clock=lambda: self.now_holder[0],
+        )
+        q = ReviewQueue(
+            lcfg, replace(self.bctx, scheduled_review_only=True),
+            self.bstore, reconciler, runner,
+            clock=lambda: self.now_holder[0], policy_loader=lambda: lcfg,
+        )
+        return q, lcfg, tp, runner
+
+    def test_standalone_due_outcome_checkin_delivers_with_zero_llm_and_no_replay(self) -> None:
+        self._add_checkin("solo-ep", question="Πώς εξελίσσεται η κατάσταση;")
+        self.processor.tick()
+        self.now_holder[0] = datetime.fromisoformat("2026-12-29T10:05:00+00:00")
+        q, _, tp, _ = self._make_queue(live=True)
+        signal = q.wake()
+        self.assertTrue(signal.startswith("review ids "), signal)
+        self.assertTrue(q.read()[1]["batch"].get("deterministic"))
+
+        fail_model = Mock(side_effect=AssertionError("LLM must not be called for standalone outcome_checkin"))
+        status = q.review(signal, fail_model)
+        self.assertEqual(status, "sent")
+        fail_model.assert_not_called()
+        self.assertEqual(len(tp.calls), 1)
+        self.assertIn("Πώς εξελίσσεται η κατάσταση;", tp.calls[0]["message"])
+        self.assertEqual(q.read()[1]["evaluations"], 0)
+        self.assertEqual(q.read()[1].get("measured_calls", 0), 0)
+
+        # Replay of the exact same signal returns idle with zero extra sends.
+        self.assertEqual(q.review(signal, fail_model), "idle")
+        # Restart with a fresh ReviewQueue enforces lifetime budget (max_sends=1).
+        q2, _, tp2, _ = self._make_queue(live=True)
+        self.now_holder[0] = datetime.fromisoformat("2026-12-29T15:00:00+00:00")
+        self.assertEqual(q2.wake(), "quiet")
+        self.assertEqual(tp2.calls, [])
+
+    def test_batched_standalone_checkins_respect_max_batch_size_and_reject_mixed_tamper(self) -> None:
+        for i in range(4):
+            self._add_checkin(f"batch-{i}", question=f"Update number {i}?")
+        self.processor.tick()
+        self.now_holder[0] = datetime.fromisoformat("2026-12-29T10:05:00+00:00")
+        q, _, tp, _ = self._make_queue(live=True)
+        signal = q.wake()
+        self.assertTrue(q.read()[1]["batch"].get("deterministic"))
+        self.assertEqual(len(q.read()[1]["batch"]["versions"]), 3)  # max_batch_size=3
+        fail_model = Mock(side_effect=AssertionError("LLM must not be called"))
+        self.assertEqual(q.review(signal, fail_model), "sent")
+        fail_model.assert_not_called()
+        self.assertEqual(len(tp.calls), 1)
+
+        # Cooldown blocks the 4th item right after the first batch send.
+        self.assertEqual(q.wake(), "held cooling")
+
+        # Tamper check: marking a batch containing a regular task as deterministic must fail valid_batch().
+        self.mem_store.add_fact(
+            "Regular task.", ctx=self.desk_ctx, entity="Task", attribute="reg",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": "task", "status": "pending", "responsibility": "owner", "episode_key": "reg-tamper"}},
+            now=datetime.fromisoformat("2026-12-28T10:00:00+00:00"),
+        )
+        self.processor.tick()
+        rows = q.rows()
+        reg_row = next(r for r in rows.values() if r["condition"].get("category") == "task")
+        chk_row = next(r for r in rows.values() if r["condition"].get("category") == OUTCOME_CHECKIN and r["sends_count"] == 0)
+        from astakos_followup_bridge.review import item_versions
+        tampered = {
+            "generation": 99, "retry": False, "deterministic": True,
+            "versions": {reg_row["id"]: list(item_versions(reg_row)), chk_row["id"]: list(item_versions(chk_row))},
+        }
+        self.assertFalse(q.valid_batch(tampered, rows, self.now_holder[0]))
+
+    def test_disabled_policy_quiet_hours_and_unauthorized_channel_block_standalone_delivery(self) -> None:
+        self._add_checkin("guard-ep", question="Should stay gated?")
+        self.processor.tick()
+
+        # Quiet hours (02:00 Athens = 00:00 UTC on Dec 30, after 24h due time) hold delivery.
+        self.now_holder[0] = datetime.fromisoformat("2026-12-30T00:00:00+00:00")
+        q_quiet, _, tp_quiet, _ = self._make_queue(live=True)
+        self.assertEqual(q_quiet.wake(), "held night")
+        self.assertEqual(tp_quiet.calls, [])
+
+        # show_notification_questions=False disables standalone wakeup.
+        self.now_holder[0] = datetime.fromisoformat("2026-12-30T10:05:00+00:00")
+        q_off, _, tp_off, _ = self._make_queue(live=True, show_questions=False)
+        self.assertEqual(q_off.wake(), "quiet")
+        self.assertEqual(tp_off.calls, [])
+
+        # Foreign owner / wrong channel cannot access or review the check-in.
+        foreign_ctx = replace(self.bctx, owner_user_id="foreign-owner", scheduled_review_only=True)
+        self.assertEqual(self.bstore.list_open_followups_page(ctx=foreign_ctx), [])
+        wrong_ch_ctx = replace(self.bctx, verified_channel="whatsapp", scheduled_review_only=True)
+        self.assertEqual(self.bstore.list_open_followups_page(ctx=wrong_ch_ctx), [])
+
+        # Disabled outcome_checkin policy keeps new facts proposed (never enrolled).
+        disabled_fact = {
+            "structured": project_structure({"followup_v1": {
+                "category": OUTCOME_CHECKIN, "status": "pending", "responsibility": "owner", "episode_key": "dis-ep",
+            }}),
+            "markers": [], "verification_state": "user_confirmed", "visibility": "user_private",
+            "observed_at": self.now_holder[0].isoformat(), "valid_until": None,
+        }
+        self.assertEqual(classify(disabled_fact, {"task": 24}, self.now_holder[0]).reason, "outcome_checkin_policy_disabled")
+
+        # Revoked live grant executes shadow mode only (0 transport calls, 0 LLM calls).
+        q_shadow, _, tp_shadow, _ = self._make_queue(live=False)
+        sig = q_shadow.wake()
+        fail_model = Mock(side_effect=AssertionError("LLM must not be called"))
+        self.assertEqual(q_shadow.review(sig, fail_model), "reviewed")
+        self.assertEqual(tp_shadow.calls, [])
+
+    def test_completion_before_delivery_and_uncertain_sent_never_autoresend(self) -> None:
+        # 1) Completed between wake() and review() -> stale, 0 sends.
+        f1 = self._add_checkin("race-ep", question="Still open?")
+        self.processor.tick()
+        self.now_holder[0] = datetime.fromisoformat("2026-12-29T10:05:00+00:00")
+        q, _, tp, _ = self._make_queue(live=True)
+        sig = q.wake()
+        self.assertTrue(sig.startswith("review ids "), sig)
+        self.mem_store.update_fact(
+            "Already resolved.", replaces_id=f1["id"], ctx=self.desk_ctx, entity="Family", attribute="race-ep",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": OUTCOME_CHECKIN, "status": "completed", "responsibility": "owner", "episode_key": "race-ep"}},
+            now=self.now_holder[0],
+        )
+        self.processor.tick()
+        fail_model = Mock(side_effect=AssertionError("LLM must not be called"))
+        self.assertEqual(q.review(sig, fail_model), "stale")
+        self.assertEqual(tp.calls, [])
+
+        # 2) Uncertain transport outcome quarantines without auto-resend.
+        self._add_checkin("unc-ep", question="Did it resolve?")
+        self.processor.tick()
+        self.now_holder[0] = datetime.fromisoformat("2026-12-30T12:00:00+00:00")
+        q_u, _, tp_u, _ = self._make_queue(live=True, transport=_MockTransport(outcome="uncertain"))
+        sig_u = q_u.wake()
+        q_u.review(sig_u, fail_model)
+        self.assertEqual(len(tp_u.calls), 1)
+        unc_rows = [r for r in self.bstore.list_open_followups_page(ctx=self.bctx) if r["status"] == "uncertain_sent"]
+        self.assertEqual(len(unc_rows), 1)
+        # Subsequent wakes never auto-resend uncertain_sent.
+        self.now_holder[0] = datetime.fromisoformat("2026-12-30T16:00:00+00:00")
+        self.assertEqual(q_u.wake(), "needs-review 1")
+        self.assertEqual(len(tp_u.calls), 1)
 
 
 if __name__ == "__main__":
