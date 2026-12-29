@@ -295,29 +295,34 @@ class M5CandidateTests(unittest.TestCase):
                     "notification_question": "How did the workshop go?"}
         fid = p.add("workshop.outcome", {"followup_v1": envelope})
         p.tick()
-        p.advance(1)
-        second_id = p.add("drawing.class", {"followup_v1": {
-            **envelope, "episode_key": "other_outcome", "notification_title": "Drawing class",
-            "notification_question": "How did drawing class go?",
-        }})
-        p.tick()
         first = next(row for row in p.rows() if row["root_fact_id"] == fid)
         self.assertEqual(first["max_sends"], 1)
         self.assertIsNone(first["deadline_utc"])
-        p.advance(60)
+        p.advance(61)
         with p.open() as (worker, store, reconciler, runner):
             q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
-            self.assertEqual(q.wake(), "quiet")
+            solo_signal = q.wake()
+            self.assertTrue(solo_signal.startswith("review ids "), solo_signal)
+            self.assertIn(first["id"], solo_signal)
+            self.assertTrue(q.read()[1]["batch"].get("deterministic"))
             model = Mock(side_effect=AssertionError("standalone outcome check-in must not wake inference"))
-            self.assertEqual(q.review(q.wake(), model), "idle")
+            self.assertEqual(q.review(solo_signal, model), "reviewed")
             model.assert_not_called()
+            self.assertEqual(q.read()[1]["evaluations"], 0)
+            self.assertEqual(q.read()[1]["items"][first["id"]]["outcome"], "would_send")
             ctx = q.scoped_context(q.rows())
             quiet = runner.gate.evaluate_followup(
                 first, ctx=ctx, now=p.now + timedelta(hours=12),
             )
             self.assertTrue(quiet.reason.startswith("quiet_hours:"), quiet)
+        # Now add a second due check-in alongside a regular item to verify piggyback batching.
+        second_id = p.add("drawing.class", {"followup_v1": {
+            **envelope, "episode_key": "other_outcome", "notification_title": "Drawing class",
+            "notification_question": "How did drawing class go?",
+        }})
         regular = p.add("ordinary_delivery")
         p.tick()
+        p.advance(61)
         with p.open() as (worker, store, reconciler, runner):
             q = ReviewQueue(p.config, worker.ctx, store, reconciler, runner, lambda: p.now)
             regular_row = next(row for row in p.rows() if row["root_fact_id"] == regular)
@@ -325,24 +330,27 @@ class M5CandidateTests(unittest.TestCase):
             signal = q.wake()
             self.assertTrue(signal.startswith("review ids "), signal)
             self.assertIn(regular_row["id"], signal)
-            self.assertIn(first["id"], signal)
-            self.assertNotIn(second["id"], signal)
+            self.assertIn(second["id"], signal)
+            self.assertNotIn(first["id"], signal)
+            self.assertFalse(q.read()[1]["batch"].get("deterministic"))
             self.assertEqual(len(q.read()[1]["batch"]["versions"]), 2)
-            preview = q.shadow(p.now, (regular_row["id"], first["id"])).rendered_message
-            self.assertIn(envelope["notification_question"], preview)
+            preview = q.shadow(p.now, (regular_row["id"], second["id"])).rendered_message
+            self.assertIn("How did drawing class go?", preview)
 
             def close_during_review(payload):
-                self.assertNotIn(envelope["notification_question"], payload)
-                p.update(fid, "workshop.outcome", {"followup_v1": {**envelope, "status": "completed"}})
+                self.assertNotIn("How did drawing class go?", payload)
+                p.update(second_id, "drawing.class", {"followup_v1": {
+                    **envelope, "episode_key": "other_outcome", "status": "completed",
+                }})
                 p.tick()
-                return canonical({row_id: {"action": "send"} for row_id in (regular_row["id"], first["id"])})
+                return canonical({row_id: {"action": "send"} for row_id in (regular_row["id"], second["id"])})
 
             model = Mock(side_effect=close_during_review)
             self.assertEqual(q.review(signal, model), "reviewed")
             model.assert_called_once()
             self.assertEqual(q.read()[1]["items"][regular_row["id"]]["outcome"], "would_send")
-            self.assertNotIn(first["id"], q.read()[1]["items"])
-        self.assertEqual(next(row for row in p.rows() if row["id"] == first["id"])["status"], "completed")
+            self.assertNotIn(second["id"], q.read()[1]["items"])
+        self.assertEqual(next(row for row in p.rows() if row["id"] == second["id"])["status"], "completed")
 
     def test_outcome_checkin_delivery_is_independent_of_autonomous(self):
         from astakos_memory.followup import canonical_category

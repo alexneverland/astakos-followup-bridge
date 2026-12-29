@@ -27,6 +27,8 @@ from .bridge_store import (
 )
 from .candidate_rules import (
     _primary_schedule_signature,
+    candidate_groups,
+    is_owner_followup_acknowledged,
     is_owner_followup_reschedule,
     is_owner_scheduled_recheck,
     project_structure,
@@ -492,6 +494,17 @@ class Reconciler:
         detail_extra: Dict[str, Any] = dict(extra_detail or {})
 
         vf_dt = _parse_utc_dt(target.get("valid_from"))
+        old_cat = str(cond.get("category") or "").strip().lower()
+        old_groups = candidate_groups(project_structure(old_snap.get("structured_value") or {}))
+        tgt_groups = candidate_groups(project_structure(target.get("structured_value") or {}))
+        old_ep = str(old_groups[0][1].get("episode_key") or "").strip() if len(old_groups) == 1 else ""
+        tgt_ep = str(tgt_groups[0][1].get("episode_key") or "").strip() if len(tgt_groups) == 1 else ""
+        tgt_cat = tgt_groups[0][0] if len(tgt_groups) == 1 else ""
+        ack_match = bool(
+            is_owner_followup_acknowledged(target)
+            and (not old_cat or tgt_cat == old_cat)
+            and (not old_ep or not tgt_ep or tgt_ep == old_ep)
+        )
         if vf_dt is not None and vf_dt > now_dt:
             target_status = (
                 old_status
@@ -501,6 +514,11 @@ class Reconciler:
             ev_type = "FACT_FUTURE_VALID"
             act_name = "rebound_future_blocked"
             eff_reason = "bound_fact_not_yet_valid"
+        elif ack_match:
+            target_status = "completed"
+            ev_type = "STRUCTURED_STATUS_COMPLETED"
+            act_name = "response_acknowledged"
+            eff_reason = "response_acknowledged"
         elif binding_rule is not None:
             decision = evaluate_binding_rule(
                 binding_rule,
