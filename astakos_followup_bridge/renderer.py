@@ -10,7 +10,7 @@ import unicodedata
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .secrets import contains_secret
-from .candidate_rules import CATEGORIES, PENDING, NON_ASSERTIONS, token, _category
+from .candidate_rules import CATEGORIES, OUTCOME_CHECKIN, PENDING, NON_ASSERTIONS, token, _category
 from .gate import resolve_gate_tzinfo
 
 
@@ -144,7 +144,11 @@ def verified_notification_details(
     if not isinstance(env, Mapping):
         return {}
     category = _category(env.get("category") or env.get("kind") or env.get("type"))
-    if (category not in CATEGORIES or category != cond.get("category")
+    cat_matches = (
+        category == cond.get("category")
+        or (cond.get("category") == OUTCOME_CHECKIN and cond.get("source_category") == category)
+    )
+    if (category not in CATEGORIES or not cat_matches
             or token(env.get("status", env.get("state"))) not in PENDING
             or any(env.get(k) is True for k in NON_ASSERTIONS)
             or any(token(env.get(k)) in NON_ASSERTIONS for k in ("assertion", "modality"))):
@@ -158,6 +162,17 @@ def verified_notification_details(
         question = clean_notification_question(env.get("notification_question"))
         if question:
             details["_notification_question"] = question
+    if category == "commitment" and "_notification_question" not in details:
+        _nested = env.get("event")
+        _raw_start = env.get("start_at") if env.get("start_at") is not None else (
+            _nested.get("start_at") if isinstance(_nested, Mapping) else None
+        )
+        if isinstance(_raw_start, str) and re.search(r"[T ][0-9]{2}:[0-9]{2}", _raw_start):
+            try:
+                if datetime.fromisoformat(_raw_start).tzinfo is not None:
+                    details["_notification_mode"] = "appointment_upcoming"
+            except (ValueError, OverflowError):
+                pass
     # Actual event, not the next check or ETA. Never infer a wall-clock time.
     nested = env.get("event")
     nested_start = nested.get("start_at") if isinstance(nested, Mapping) else None

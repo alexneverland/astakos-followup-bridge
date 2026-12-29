@@ -60,7 +60,7 @@ SCHEDULE_FIELDS = (
     ("eta", "reschedule_eta", 0),
 )
 SAFE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-CLASSIFIER_VERSION = "deterministic_v4"
+CLASSIFIER_VERSION = "deterministic_v5"
 DEFAULT_EVENT_RECHECK_CUTOFF = "20:00"
 EVENT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 EVENT_CUTOFF = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -134,7 +134,7 @@ def is_owner_scheduled_recheck(fact):
     return _owner_check_signature(projected) is not None
 
 
-def _primary_schedule_signature(fact):
+def _primary_schedule_signature(fact, *, allow_empty_anchors=False):
     """Extract (category, episode_key, primary_anchors) for an unvetoed pending followup_v1 fact."""
     groups = candidate_groups((fact or {}).get("structured") or {})
     if len(groups) != 1:
@@ -155,10 +155,39 @@ def _primary_schedule_signature(fact):
         for key in ("start_at", "end_at"):
             if isinstance(ev.get(key), str) and ev[key].strip():
                 anchors[f"event.{key}"] = ev[key].strip()
-    if not anchors:
+    if not anchors and not allow_empty_anchors:
         return None
     episode = str(data.get("episode_key") or "").strip()
     return (cat, episode, anchors)
+
+
+def is_owner_followup_acknowledged(fact):
+    """True when an authorized owner-confirmed pending followup_v1 explicitly acknowledges receipt/start."""
+    if not isinstance(fact, Mapping) or fact.get("verification_state") != "user_confirmed":
+        return False
+    content = fact.get("content")
+    if content is not None and (not isinstance(content, str) or source_veto(content)):
+        return False
+    raw_sv = fact.get("structured_value")
+    structured = project_structure(raw_sv) if isinstance(raw_sv, Mapping) else fact.get("structured")
+    if not isinstance(structured, Mapping):
+        return False
+    projected = {
+        "structured": structured,
+        "markers": list(fact.get("state_markers") or fact.get("markers") or ()),
+    }
+    groups = candidate_groups(structured)
+    if len(groups) != 1:
+        return False
+    _, data, _ = groups[0]
+    if _non_assertion(projected, data) or not owner_checkin_allowed(structured):
+        return False
+    status = token(data.get("status", data.get("state")))
+    if status not in PENDING or data.get("acknowledged") is not True:
+        return False
+    if any(data.get(k) is not None for k in ("check_at", "recheck_at")):
+        return False
+    return True
 
 
 def is_owner_followup_reschedule(fact):
@@ -223,7 +252,7 @@ def confirmed_reschedule_anchor(fact, bound, now, read_parent, *, attempt_starte
         if parent_id == sent_id:
             if int(parent["revision"]) != int(bound["last_sent_revision"]):
                 return None
-            parent_sig = _primary_schedule_signature(parent)
+            parent_sig = _primary_schedule_signature(parent, allow_empty_anchors=True)
             if parent_sig is None or parent_sig[0] != new_sig[0]:
                 return None
             if parent_sig[1] and new_sig[1] and parent_sig[1] != new_sig[1]:
@@ -317,6 +346,7 @@ class Decision:
     semantic: str = ""
     event_policy_expiry: str | None = None
     event_delivery_expiry: str | None = None
+    source_category: str = ""
 
 
 def source_veto(value):
@@ -347,7 +377,7 @@ def owner_checkin_allowed(structured):
 def project_structure(raw):
     """Discard unrelated private structured fields before candidate classification."""
     keys = {"category", "kind", "type", "status", "state", "assertion", "modality",
-            "requires_preparation", "episode_key", "timezone", "end_at"} | NON_ASSERTIONS
+            "requires_preparation", "acknowledged", "episode_key", "timezone", "end_at"} | NON_ASSERTIONS
     keys |= {path for path, _, _ in SCHEDULE_FIELDS if "." not in path}
 
     def fields(mapping):
@@ -634,6 +664,8 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                         "ambiguous_status" if status else "missing_pending_status", category, trigger, episode=episode)
     if not owner_checkin_allowed(structured):
         return Decision("rejected", "not_owner_responsibility", category, trigger, episode=episode)
+    if data.get("acknowledged") is True and not any(data.get(k) is not None for k in ("check_at", "recheck_at")):
+        return Decision("resolved", "response_acknowledged", category, trigger, episode=episode)
     if category == OUTCOME_CHECKIN:
         return _outcome_checkin(fact, data, now, recheck_hours.get(category), episode, gate_policy)
     if category == "appointment" and data.get("requires_preparation") is not True:
@@ -668,6 +700,43 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             fact, start_date, zone_name, event_recheck_cutoff, recheck_hours.get(category), now, valid_until,
             end_value=end_raw, gate_policy=gate_policy,
         )
+        if (outcome == "proposed" and reason in {"missing_schedule", "no_pre_event_window"}
+                and recheck_hours.get(OUTCOME_CHECKIN) is not None
+                and data.get("requires_preparation") is not True
+                and data.get("responsibility") == "owner"
+                and fact.get("visibility") == "user_private"
+                and bool(episode)):
+            allow_checkin = category == "appointment"
+            if not allow_checkin and category in {"commitment", "task"}:
+                from .gate import SendGatePolicy, resolve_gate_tzinfo
+
+                eff_zone_name = zone_name if zone_name is not None else (gate_policy or SendGatePolicy()).timezone
+                try:
+                    eff_zone = resolve_gate_tzinfo(eff_zone_name) if isinstance(eff_zone_name, str) else None
+                    allow_checkin = bool(
+                        eff_zone is not None and date.fromisoformat(start_date) == now.astimezone(eff_zone).date()
+                    )
+                except (ValueError, TypeError, OverflowError):
+                    allow_checkin = False
+            if allow_checkin:
+                checkin_dec = _outcome_checkin(
+                    fact, data, now, recheck_hours.get(OUTCOME_CHECKIN), episode, gate_policy
+                )
+                return Decision(
+                    status=checkin_dec.status,
+                    reason=checkin_dec.reason,
+                    category=checkin_dec.category,
+                    trigger=checkin_dec.trigger,
+                    next_at=checkin_dec.next_at,
+                    deadline=checkin_dec.deadline,
+                    schedule_policy=checkin_dec.schedule_policy,
+                    binding=checkin_dec.binding,
+                    episode=checkin_dec.episode,
+                    semantic=checkin_dec.semantic,
+                    event_policy_expiry=checkin_dec.event_policy_expiry,
+                    event_delivery_expiry=checkin_dec.event_delivery_expiry,
+                    source_category=category,
+                )
         gate_key = (
             [gate_policy.timezone, gate_policy.quiet_start_hour, gate_policy.quiet_end_hour]
             if gate_policy is not None else None
@@ -756,7 +825,8 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         # after a missed check time but never at or after the event itself.
         event_limit = None
         policy_limit = None
-        if category == "appointment" or (end_raw is not None and isinstance(start_date, str) and _instant(start_date) is not None):
+        if (category in {"appointment", "commitment"}
+                or (end_raw is not None and isinstance(start_date, str) and _instant(start_date) is not None)):
             starts = {_instant(raw) for name, _, _, raw in present
                       if name in {"start_at", "event.start_at"}}
             if len(starts) > 1:
@@ -778,10 +848,17 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                 )
                 if event_limit is None or policy_limit is None:
                     return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+                if category == "commitment" and end_raw is None:
+                    policy_limit = _day_start_instant(start_dt.astimezone(zone).date() + timedelta(days=1), zone)
+                    if policy_limit is None:
+                        return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+                if category == "commitment" and field in {"check_at", "recheck_at"}:
+                    event_limit = policy_limit
             elif end_raw is not None:
                 return Decision("proposed", "clarify_time", category, trigger, episode=episode)
-            if (policy_limit if policy_limit is not None else anchor) <= now:
-                return Decision("stale", "time_passed", category, trigger, episode=episode)
+            if category == "appointment" or start_dt is not None:
+                if (policy_limit if policy_limit is not None else anchor) <= now:
+                    return Decision("stale", "time_passed", category, trigger, episode=episode)
         latest = min([dt for dt in (valid_until, deadline) if dt is not None], default=None)
         if latest is not None and latest <= now:
             return Decision("stale", "time_passed", category, trigger, episode=episode)

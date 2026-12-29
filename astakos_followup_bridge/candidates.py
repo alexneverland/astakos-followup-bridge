@@ -157,6 +157,41 @@ def _state_grant(config, state):
     return fingerprint([scope_key(config), state["signature"], state["epoch"]])
 
 
+def _is_scope_m5_managed(bound, scope):
+    """True when bound is an M5-managed follow-up belonging to this exact profile/owner/channel scope."""
+    if bound is None:
+        return False
+    if (bound["profile_id"] != scope.ctx.profile_id
+            or bound["owner_user_id"] != scope.ctx.owner_user_id
+            or bound["delivery_channel"] != scope.ctx.verified_channel):
+        return False
+    try:
+        cond = json.loads(bound["condition_json"] or "{}")
+    except (ValueError, TypeError):
+        return False
+    return isinstance(cond, dict) and bool(str(cond.get("bridge_m5_grant") or "").strip())
+
+
+def _managed_fu_ctx(scope, bound, **extra):
+    """Build a follow-up access context for an M5-managed record under an active scope grant."""
+    if bound is None:
+        return None
+    if scope.grant and _is_scope_m5_managed(bound, scope):
+        try:
+            cond = json.loads(bound["condition_json"] or "{}")
+        except (ValueError, TypeError):
+            cond = {}
+        stored_grant = str(cond.get("bridge_m5_grant") or "").strip()
+        if stored_grant:
+            return replace(
+                scope.ctx,
+                review_dependency_ids=frozenset({bound["id"]}),
+                candidate_grant=stored_grant,
+                **extra,
+            )
+    return replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]}), **extra)
+
+
 def _tracked_id(raw):
     return raw if isinstance(raw, str) and SAFE_ID.fullmatch(raw) else ""
 
@@ -461,7 +496,7 @@ class CandidateProcessor:
         )
 
     def _close(self, conn, scope, followup, action, fact_id, fact_revision, now):
-        fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({followup["id"]}))
+        fu_ctx = _managed_fu_ctx(scope, followup)
         if self.store.has_pending_restore_divergence(followup["id"], ctx=fu_ctx):
             return False
         latest = self._fact(scope, fact_id)
@@ -480,7 +515,7 @@ class CandidateProcessor:
             gate_policy=self.gate_policy,
         )
         if (decision.status != "resolved"
-                or action != ("completed" if decision.reason == "confirmed_completion" else "cancelled")):
+                or action != ("completed" if decision.reason in {"confirmed_completion", "response_acknowledged"} else "cancelled")):
             raise RuntimeError("candidate_close_deferred")
         fu_ctx = replace(fu_ctx, scheduled_fact_ids=frozenset({fact_id}))
         result = self.store.rebind_followup(
@@ -830,8 +865,11 @@ class CandidateProcessor:
         if decision.status != "eligible" or not decision.next_at:
             return False
         old_fact = self._verified_prior_schedule_fact(conn, scope, case, bound, fact)
-        if old_fact is None and fact["id"] != bound["bound_fact_id"]:
-            old_fact = self._fact(scope, str(bound["bound_fact_id"]), allow_unscoped_lineage=True)
+        bound_fact = None
+        if fact["id"] != bound["bound_fact_id"]:
+            bound_fact = self._fact(scope, str(bound["bound_fact_id"]), allow_unscoped_lineage=True)
+        if old_fact is None:
+            old_fact = bound_fact
         old_sig = self._extract_schedule_anchors(old_fact)
         new_sig = self._extract_schedule_anchors(fact)
         if old_sig is None or new_sig is None:
@@ -841,6 +879,12 @@ class CandidateProcessor:
         old_anchors, new_anchors = old_sig[2], new_sig[2]
         if not new_anchors or new_anchors == old_anchors:
             return False
+        # For an expired bound follow-up, ensure an intermediate undated revision cannot
+        # disguise an unchanged original date as a new reschedule.
+        if bound["status"] == "expired" and bound_fact is not None and bound_fact is not old_fact:
+            bound_sig = self._extract_schedule_anchors(bound_fact)
+            if bound_sig is not None and bound_sig[2] and new_anchors == bound_sig[2]:
+                return False
         next_dt = _instant(decision.next_at)
         if next_dt is None or next_dt < now:
             return False
@@ -936,11 +980,7 @@ class CandidateProcessor:
         if (case is None or bound is None or bound["status"] != "expired"
                 or state["level"] < LEVELS["create"]):
             return False, "followup_terminal", 0, decision
-        fu_ctx = replace(
-            scope.ctx,
-            review_dependency_ids=frozenset({bound["id"]}),
-            scheduled_fact_ids=frozenset({fact["id"]}),
-        )
+        fu_ctx = _managed_fu_ctx(scope, bound, scheduled_fact_ids=frozenset({fact["id"]}))
         if not can_access_followup(fu_ctx, dict(bound))[0]:
             return False, "followup_terminal", 0, decision
         if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
@@ -1017,11 +1057,7 @@ class CandidateProcessor:
         return True, reason_tag, acct.total_used, eff_decision
 
     def _reconcile_bound(self, conn, scope, state, case, bound, fact, decision, now):
-        fu_ctx = replace(
-            scope.ctx,
-            review_dependency_ids=frozenset({bound["id"]}),
-            scheduled_fact_ids=frozenset({fact["id"]}),
-        )
+        fu_ctx = _managed_fu_ctx(scope, bound, scheduled_fact_ids=frozenset({fact["id"]}))
         if not can_access_followup(fu_ctx, dict(bound))[0]:
             return None
         if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
@@ -1040,6 +1076,12 @@ class CandidateProcessor:
         updated_cond = dict(existing_cond)
         if decision.category:
             updated_cond["category"] = decision.category
+        if decision.source_category:
+            updated_cond["source_category"] = decision.source_category
+        else:
+            updated_cond.pop("source_category", None)
+        if state["level"] >= LEVELS["create"] and updated_cond.get("bridge_m5_grant"):
+            updated_cond["bridge_m5_grant"] = scope.grant
 
         decision = self._resolve_carried_forward_decision(conn, scope, case, bound, fact, decision, now)
         if decision.status == "eligible":
@@ -1091,6 +1133,15 @@ class CandidateProcessor:
                 recovering_recheck=recovering_recheck,
             )
             if not unchanged or rearm:
+                rearm_scope = (
+                    replace(
+                        scope,
+                        ctx=replace(scope.ctx, candidate_grant=fu_ctx.candidate_grant),
+                        grant=fu_ctx.candidate_grant,
+                    )
+                    if rearm and fu_ctx.candidate_grant != scope.grant
+                    else scope
+                )
                 res = self.store.rebind_followup(
                     bound["id"],
                     fact["id"],
@@ -1105,7 +1156,7 @@ class CandidateProcessor:
                     condition=updated_cond,
                     title=title if title != bound["title"] else None,
                     extend_send_budget=rearm,
-                    _rearm_scope=scope,
+                    _rearm_scope=rearm_scope,
                     _rearm_recipient=scope.verified_recipient,
                     expected_bound_fact_id=bound["bound_fact_id"],
                     expected_bound_revision=int(bound["bound_revision"]),
@@ -1392,7 +1443,18 @@ class CandidateProcessor:
             if case["source_fact_id"] != fact_id and case["id"] not in parents:
                 return  # Same explicit episode with an independent fact is a dedup hit.
             if case["policy_epoch"] != state["epoch"]:
-                return  # A newer policy does not silently re-enroll an existing case.
+                # Never silently re-enroll unchanged or unbound old-epoch cases.
+                # Allow verified new Memory revisions continuing an M5-managed follow-up in this scope.
+                old_bound = (
+                    conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+                    if case["followup_id"] else None
+                )
+                if (state["level"] < LEVELS["create"]
+                        or case["id"] not in parents
+                        or fact_id == case["source_fact_id"]
+                        or int(fact["revision"]) <= int(case["source_revision"])
+                        or not _is_scope_m5_managed(old_bound, scope)):
+                    return
 
         bound = None
         if case is not None and case["followup_id"]:
@@ -1406,7 +1468,11 @@ class CandidateProcessor:
 
         status, reason = decision.status, decision.reason
         followup_id = bound["id"] if bound is not None else None
-        managed = bool(bound and json.loads(bound["condition_json"]).get("bridge_m5_grant") == scope.grant)
+        managed = (
+            _is_scope_m5_managed(bound, scope)
+            if state["level"] >= LEVELS["create"]
+            else bool(bound and json.loads(bound["condition_json"] or "{}").get("bridge_m5_grant") == scope.grant)
+        )
         if bound is not None and bound["status"] == "cancelled":
             status, reason = "suppressed", "owner_cancelled"
         elif bound is not None and bound["status"] not in OPEN_STATUSES:
@@ -1429,7 +1495,7 @@ class CandidateProcessor:
             else:
                 status, reason = "suppressed", recreate_reason
         elif decision.status == "resolved":
-            fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]})) if bound is not None else None
+            fu_ctx = _managed_fu_ctx(scope, bound) if bound is not None else None
             if (
                 managed
                 and bound["status"] not in {"uncertain_sent", "needs_rebind_review"}
@@ -1438,7 +1504,7 @@ class CandidateProcessor:
                 if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
                     status, reason = "suppressed", "restore_hold"
                 else:
-                    close = "completed" if decision.reason == "confirmed_completion" else "cancelled"
+                    close = "completed" if decision.reason in {"confirmed_completion", "response_acknowledged"} else "cancelled"
                     if not self._close(conn, scope, bound, close, fact_id, fact["revision"], now):
                         status, reason = "suppressed", "restore_hold"
                     else:
@@ -1470,6 +1536,7 @@ class CandidateProcessor:
                trigger_kind=excluded.trigger_kind, decision=excluded.decision, reason=excluded.reason,
                classifier=excluded.classifier, schedule_policy=excluded.schedule_policy,
                next_eval_at=excluded.next_eval_at, deadline=excluded.deadline,
+               policy_epoch=excluded.policy_epoch,
                followup_id=excluded.followup_id, updated_at=excluded.updated_at, state_version=state_version+1""",
             (case_id, self.scope_id, case["case_key"] if case is not None else decision.episode or fingerprint([fact_id]),
              fact_id, fact["revision"], decision.semantic, decision.category, decision.trigger, status, reason,
@@ -1534,6 +1601,8 @@ class CandidateProcessor:
     ):
         enrolled = state["level"] == LEVELS["enroll"]
         condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
+        if decision.source_category:
+            condition["source_category"] = decision.source_category
         if enrolled:
             condition["bridge_m4_review"] = True
         if decision.binding:
@@ -1567,14 +1636,14 @@ class CandidateProcessor:
 
     def _repair_terminal_binding(self, conn, scope, state, case, bound, now):
         """Recover a previously held managed item (or reconciler-rebound active item), never create or re-enroll."""
-        if (case["policy_epoch"] != state["epoch"]
-                or case["decision"] not in {"accepted", "enrolled"}
+        if (case["decision"] not in {"accepted", "enrolled"}
                 or case["reason"] == "ambiguous_lineage"
                 or bound["status"] not in {"needs_recheck", "active"}
                 or bound["bound_fact_id"] == case["source_fact_id"]
-                or json.loads(bound["condition_json"]).get("bridge_m5_grant") != scope.grant):
+                or not (case["policy_epoch"] == state["epoch"] or state["level"] >= LEVELS["create"])
+                or not _is_scope_m5_managed(bound, scope)):
             return
-        fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]}))
+        fu_ctx = _managed_fu_ctx(scope, bound)
         if (not can_access_followup(fu_ctx, dict(bound))[0]
                 or self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx)):
             return
@@ -1590,7 +1659,8 @@ class CandidateProcessor:
             gate_policy=self.gate_policy,
         )
         if decision.status != "resolved" and not (
-            decision.status == "eligible"
+            case["policy_epoch"] == state["epoch"]
+            and decision.status == "eligible"
             and (bound["status"] == "active" or self._is_race_induced_needs_recheck(conn, scope, state, case, bound))
         ):
             return
@@ -1677,7 +1747,8 @@ class CandidateProcessor:
                     self._save_state(conn, case, "stale", bound["close_reason"] or "followup_expired", now)
                 if (fact["status"] == "superseded"
                         and str(bound["close_reason"] or "") in _AUTO_EXPIRED_CLOSE_REASONS
-                        and json.loads(bound["condition_json"] or "{}").get("bridge_m5_grant") == scope.grant):
+                        and (case["policy_epoch"] == state["epoch"] or state["level"] >= LEVELS["create"])
+                        and _is_scope_m5_managed(bound, scope)):
                     cur = fact
                     seen = {fact["id"]}
                     leaf = None
