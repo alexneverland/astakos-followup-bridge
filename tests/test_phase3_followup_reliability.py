@@ -315,6 +315,30 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         self.assertEqual(dec.next_at, "2026-12-26T16:00:00+00:00")
         self.assertEqual(dec.event_delivery_expiry, "2026-12-26T20:00:00+00:00")
 
+        # Explicit check_at after start_at preserves check-in phrasing (not appointment_upcoming).
+        env_after = {
+            "category": "commitment",
+            "status": "scheduled",
+            "responsibility": "owner",
+            "episode_key": "shift-check-after-start",
+            "notification_title": "Shift check",
+            "start_at": "2026-12-26T14:00:00+02:00",
+            "end_at": "2026-12-26T22:00:00+02:00",
+            "check_at": "2026-12-26T18:00:00+02:00",
+        }
+        added = self._add("Shift with post-start check.", env_after, entity="Synth", attr="shift_after")
+        self.now_holder[0] = now
+        self.processor.tick()
+        fu = [f for f in self.bstore.list_open_followups_page(ctx=self.ctx) if f["bound_fact_id"] == added["id"]][0]
+        snap = self.astakos.get_authorized_fact(added["id"], self.ctx, delivery_channel="telegram", now=now)
+        details = verified_notification_details(fu, snap, timezone_name="Europe/Athens")
+        self.assertNotIn("_notification_mode", details)
+        rendered = NotificationRenderer(
+            default_language="el", prefix="Astakos · ",
+            show_notification_details=True, show_notification_questions=True,
+        ).render([{**fu, **details}])
+        self.assertNotIn("Υπενθύμιση", rendered.text)
+
     def test_case2_ongoing_personal_event_single_checkin_and_plain_noise_ignored(self) -> None:
         self.now_holder[0] = datetime.fromisoformat("2026-12-28T19:58:00+00:00")
         # Plain routine event without followup_v1 stays rejected (no noise check-ins).

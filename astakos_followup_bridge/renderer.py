@@ -165,8 +165,25 @@ def verified_notification_details(
         )
         if isinstance(_raw_start, str) and re.search(r"[T ][0-9]{2}:[0-9]{2}", _raw_start):
             try:
-                if datetime.fromisoformat(_raw_start).tzinfo is not None:
-                    details["_notification_mode"] = "appointment_upcoming"
+                _start_dt = datetime.fromisoformat(_raw_start)
+                if _start_dt.tzinfo is not None:
+                    _raw_checks = [env.get(k) for k in ("check_at", "recheck_at") if env.get(k) is not None]
+                    _upcoming = True
+                    if _raw_checks:
+                        _parsed_checks = []
+                        for _rc in _raw_checks:
+                            if not isinstance(_rc, str) or not re.search(r"[T ][0-9]{2}:[0-9]{2}", _rc):
+                                _upcoming = False
+                                break
+                            _cdt = datetime.fromisoformat(_rc)
+                            if _cdt.tzinfo is None:
+                                _upcoming = False
+                                break
+                            _parsed_checks.append(_cdt)
+                        if _upcoming and any(_cdt >= _start_dt for _cdt in _parsed_checks):
+                            _upcoming = False
+                    if _upcoming:
+                        details["_notification_mode"] = "appointment_upcoming"
             except (ValueError, OverflowError):
                 pass
     # Actual event, not the next check or ETA. Never infer a wall-clock time.
