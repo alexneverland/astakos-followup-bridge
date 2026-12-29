@@ -4,6 +4,28 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.8] - 2026-12-29
+
+Phase 3 real-world follow-up reliability hardening (PR #36), paired with Astakos Memory `v0.2.0-rc.15` (`796d2fa007555f287bd2ac8db07d68848441669f`) and Astakos Memory Explorer `v1.0.0-rc.3`. Schema v6, 6 tools, dependencies, and LLM invocation budget unchanged.
+
+- **Standalone zero-LLM `outcome_checkin` delivery path (`review.py`, `docs/M5_ARCHITECTURE.md`, `docs/INSTALLATION.md`)**:
+  - When no regular Bridge item is eligible, due `outcome_checkin` items proceed through a deterministic zero-LLM standalone path (`batch.deterministic = true`, rejecting any mixed/regular item fail-closed) instead of silently expiring.
+  - Enforces the exact same `SendGate` (quiet hours, cooldown, `max_batch_size`, 48-hour `event_policy_expiry` window, `max_sends=1`, `LIFETIME_MAX_SENDS`), private recipient scope, M6 live-delivery consent/grant rotation, M3 reservations, 10-point `PreSendVerifier`, and `uncertain_sent` quarantine fences with zero extra LLM calls.
+  - Required config: `automatic_detection: true`, `automatic_creation: true`, `automatic_enrollment: true`, active M5 `/bridge auto enable enroll` grant (plus `automatic_include_unscoped: true` when Memory enables `shared_owner_channels: true`), `automatic_recheck_hours.outcome_checkin` (`1..720`), `show_notification_details: true`, `show_notification_questions: true`, and (for live delivery) `live_delivery_enabled: true` plus an explicit linked-Telegram M6 live consent grant.
+- **Natural reply reconciliation & post-start phrasing (`candidate_rules.py`, `candidates.py`, `renderer.py`, `reconciler.py`)**:
+  - Reconciles underway (`acknowledged=True`) replies without falsely closing ongoing commitments.
+  - Restricts `appointment_upcoming` phrasing to pre-start checks so explicit post-start commitment checks use check-in phrasing.
+- **Cross-epoch stale episode re-evaluation & safety guards (`candidates.py`, `reconciler.py`)**:
+  - Re-evaluates stale expired episodes on materially new owner evidence across policy epochs while preserving lifetime send ceilings and avoiding duplicate enrollment.
+  - Clears `bridge_m4_review` on cross-epoch migration when grant level downgrades (`enroll -> create`).
+  - Propagates `fu_ctx.candidate_grant` across orphan-attempt quarantine call sites so cross-epoch expired `claimed` attempts quarantine cleanly without stalling the candidate cursor.
+  - Added regression coverage in `tests/test_phase3_followup_reliability.py`.
+- **Verification (Hermes Python `3.14.9`)**:
+  - Full paired Bridge suite (`BRIDGE_TEST_HERMES=1`, `ASTAKOS_REQUIRE_PAIRED_MEMORY=1`): `311/311` passed (`0` skips).
+  - `tools.plugin_guard.scan_plugin`: `verdict=safe` (`1` pre-existing baseline finding, `0` new).
+  - GitHub CI: `8/8` green on PR #36 (`aa91853`); Codex review clean (`👍`).
+  - Pinned `PAIRED_MEMORY_SHA` to immutable Astakos Memory `v0.2.0-rc.15` commit `796d2fa007555f287bd2ac8db07d68848441669f`.
+
 ## [0.1.0-rc.7] - 2026-12-27
 
 Portable IANA timezone scheduling and locale-aware notifications, paired with Astakos Memory `v0.2.0-rc.11` and Explorer `v1.0.0-rc.2`. Schema v6, tool contracts, dependencies and LLM invocation budget unchanged.
