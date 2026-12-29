@@ -449,61 +449,110 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         self.assertEqual(fu_after["max_sends"], 2)
         self.assertNotEqual(fu_after["condition"]["bridge_m5_grant"], old_grant)
 
-    def test_case4_date_only_flexible_appointment_falls_back_to_post_event_outcome_checkin(self) -> None:
+    def test_case3_cross_epoch_downgrade_from_enroll_to_create_clears_review_flag(self) -> None:
+        self.now_holder[0] = datetime.fromisoformat("2026-12-21T15:21:00+00:00")
+        env_base = {
+            "category": "task",
+            "responsibility": "owner",
+            "episode_key": "epoch-downgrade-task",
+            "notification_title": "Synthetic Task",
+        }
+        r1 = self._add("Initial enrolled task.", {**env_base, "status": "pending", "start_at": "2026-12-26"}, entity="Synth", attr="task")
+        self.processor.tick()
+        fu1 = self.bstore.list_open_followups_page(ctx=self.ctx)[0]
+        old_grant = fu1["condition"]["bridge_m5_grant"]
+        self.assertTrue(fu1["condition"].get("bridge_m4_review"))
+        # Owner withdraws enroll authority (switches from level=3 to level=2 create-only).
+        self.processor.set_policy(2)
+        self.now_holder[0] = datetime.fromisoformat("2026-12-22T10:00:00+00:00")
+        self._update(r1["id"], "Updated task under create-only grant.", {**env_base, "status": "pending", "start_at": "2026-12-29"}, entity="Synth", attr="task")
+        self.processor.tick()
+        fu_after = self.bstore.get_followup(fu1["id"], ctx=self.ctx)
+        self.assertEqual(fu_after["status"], "active")
+        self.assertNotEqual(fu_after["condition"]["bridge_m5_grant"], old_grant)
+        self.assertNotIn("bridge_m4_review", fu_after["condition"])
+        case = self.bstore._conn.execute(
+            "SELECT decision FROM candidate_cases WHERE followup_id=?", (fu1["id"],)
+        ).fetchone()
+        self.assertEqual(case["decision"], "accepted")
+
+    def test_case4_date_only_outcome_checkin_vs_strict_appointment_boundary(self) -> None:
         self.now_holder[0] = datetime.fromisoformat("2026-12-29T13:50:00+00:00")
-        env = {
-            "category": "appointment",
-            "status": "scheduled",
+        # Positive: flexible date-only plan emitted as outcome_checkin schedules naturally after end of local day.
+        checkin_env = {
+            "category": OUTCOME_CHECKIN,
+            "status": "pending",
             "responsibility": "owner",
             "episode_key": "alex-football-2026-12-29",
             "notification_title": "Afternoon football",
-            "notification_question": "Did you go to football with Alex?",
             "start_at": "2026-12-29",
         }
-        added = self._add("Going to football this afternoon.", env, entity="Alex", attr="football")
+        added = self._add("Going to football this afternoon.", checkin_env, entity="Alex", attr="football")
         self.processor.tick()
         fus = self.bstore.list_open_followups_page(ctx=self.ctx)
         self.assertEqual(len(fus), 1)
         fu = fus[0]
         self.assertEqual(fu["condition"]["category"], OUTCOME_CHECKIN)
-        self.assertEqual(fu["condition"]["source_category"], "appointment")
+        self.assertNotIn("source_category", fu["condition"])
         # End of Dec 29 Athens (22:00 UTC) + 24h outcome_checkin policy = Dec 30 22:00 UTC (never invented clock time!).
         self.assertEqual(fu["next_eval_at_utc"], "2026-12-30T22:00:00+00:00")
 
-        # Verified title/question preserved via source_category match.
+        # Outcome phrasing (NOT upcoming appointment phrasing).
         snap = self.astakos.get_authorized_fact(added["id"], self.ctx, delivery_channel="telegram", now=self.now_holder[0])
         details = verified_notification_details(fu, snap, timezone_name="Europe/Athens")
         self.assertEqual(details.get("_notification_title"), "Afternoon football")
-        self.assertEqual(details.get("_notification_question"), "Did you go to football with Alex?")
+        self.assertNotIn("_notification_mode", details)
+        rendered = NotificationRenderer(
+            default_language="el", prefix="Astakos · ",
+            show_notification_details=True, show_notification_questions=True,
+        ).render([{**fu, **details}])
+        self.assertNotIn("Υπενθύμιση", rendered.text)
 
-        # Negative: requires_preparation=True appointment stays proposed / missing_schedule (never downgraded).
+        # Negative: strict date-only appointment stays proposed / missing_schedule (AGENTS.md:L38 invariant).
+        appt_env = {
+            "category": "appointment",
+            "status": "scheduled",
+            "responsibility": "owner",
+            "episode_key": "strict-appt-2026-12-29",
+            "notification_title": "Afternoon appointment",
+            "start_at": "2026-12-29",
+        }
+        appt_fact = {
+            "structured": project_structure({"followup_v1": appt_env}),
+            "markers": [], "verification_state": "user_confirmed", "visibility": "user_private",
+            "observed_at": self.now_holder[0].isoformat(), "valid_until": None,
+        }
+        appt_dec = classify(appt_fact, self.auto.recheck_hours, self.now_holder[0], gate_policy=self.gate_policy)
+        self.assertEqual((appt_dec.status, appt_dec.reason), ("proposed", "missing_schedule"))
+
+        # Negative: requires_preparation=True appointment stays proposed / missing_schedule.
         prep_fact = {
-            "structured": project_structure({"followup_v1": {**env, "episode_key": "prep-appt", "requires_preparation": True}}),
+            "structured": project_structure({"followup_v1": {**appt_env, "episode_key": "prep-appt", "requires_preparation": True}}),
             "markers": [], "verification_state": "user_confirmed", "visibility": "user_private",
             "observed_at": self.now_holder[0].isoformat(), "valid_until": None,
         }
         prep_dec = classify(prep_fact, self.auto.recheck_hours, self.now_holder[0], gate_policy=self.gate_policy)
         self.assertEqual((prep_dec.status, prep_dec.reason), ("proposed", "missing_schedule"))
 
-        # Negative: disabled outcome_checkin policy keeps date-only appointment proposed / missing_schedule.
+        # Negative: disabled outcome_checkin policy keeps date-only outcome_checkin proposed.
         no_oc_hours = {k: v for k, v in self.auto.recheck_hours.items() if k != OUTCOME_CHECKIN}
-        plain_fact = {
-            "structured": project_structure({"followup_v1": env}),
+        checkin_fact = {
+            "structured": project_structure({"followup_v1": checkin_env}),
             "markers": [], "verification_state": "user_confirmed", "visibility": "user_private",
             "observed_at": self.now_holder[0].isoformat(), "valid_until": None,
         }
-        no_oc_dec = classify(plain_fact, no_oc_hours, self.now_holder[0], gate_policy=self.gate_policy)
-        self.assertEqual((no_oc_dec.status, no_oc_dec.reason), ("proposed", "missing_schedule"))
+        no_oc_dec = classify(checkin_fact, no_oc_hours, self.now_holder[0], gate_policy=self.gate_policy)
+        self.assertEqual((no_oc_dec.status, no_oc_dec.reason), ("proposed", "outcome_checkin_policy_disabled"))
 
         # Negative: classifier version bumped to deterministic_v5.
         self.assertEqual(CLASSIFIER_VERSION, "deterministic_v5")
 
-        # Resolution with original category ("appointment") closes the promoted outcome_checkin cleanly!
+        # Resolving the outcome_checkin closes it cleanly as confirmed_completion.
         self.now_holder[0] = datetime.fromisoformat("2026-12-29T19:00:00+00:00")
         self._update(
             added["id"],
             "Went to football this afternoon and had a great time.",
-            {**env, "status": "completed"},
+            {**checkin_env, "status": "completed"},
             entity="Alex",
             attr="football",
         )

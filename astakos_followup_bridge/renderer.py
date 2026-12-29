@@ -10,7 +10,7 @@ import unicodedata
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .secrets import contains_secret
-from .candidate_rules import CATEGORIES, OUTCOME_CHECKIN, PENDING, NON_ASSERTIONS, token, _category
+from .candidate_rules import CATEGORIES, PENDING, NON_ASSERTIONS, token, _category
 from .gate import resolve_gate_tzinfo
 
 
@@ -144,11 +144,7 @@ def verified_notification_details(
     if not isinstance(env, Mapping):
         return {}
     category = _category(env.get("category") or env.get("kind") or env.get("type"))
-    cat_matches = (
-        category == cond.get("category")
-        or (cond.get("category") == OUTCOME_CHECKIN and cond.get("source_category") == category)
-    )
-    if (category not in CATEGORIES or not cat_matches
+    if (category not in CATEGORIES or category != cond.get("category")
             or token(env.get("status", env.get("state"))) not in PENDING
             or any(env.get(k) is True for k in NON_ASSERTIONS)
             or any(token(env.get(k)) in NON_ASSERTIONS for k in ("assertion", "modality"))):

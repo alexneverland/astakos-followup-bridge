@@ -1076,11 +1076,9 @@ class CandidateProcessor:
         updated_cond = dict(existing_cond)
         if decision.category:
             updated_cond["category"] = decision.category
-        if decision.source_category:
-            updated_cond["source_category"] = decision.source_category
-        else:
-            updated_cond.pop("source_category", None)
         if state["level"] >= LEVELS["create"] and updated_cond.get("bridge_m5_grant"):
+            if updated_cond["bridge_m5_grant"] != scope.grant and state["level"] < LEVELS["enroll"]:
+                updated_cond.pop("bridge_m4_review", None)
             updated_cond["bridge_m5_grant"] = scope.grant
 
         decision = self._resolve_carried_forward_decision(conn, scope, case, bound, fact, decision, now)
@@ -1601,8 +1599,6 @@ class CandidateProcessor:
     ):
         enrolled = state["level"] == LEVELS["enroll"]
         condition = {"category": decision.category, "bridge_m5_grant": scope.grant}
-        if decision.source_category:
-            condition["source_category"] = decision.source_category
         if enrolled:
             condition["bridge_m4_review"] = True
         if decision.binding:

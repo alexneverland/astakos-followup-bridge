@@ -346,7 +346,6 @@ class Decision:
     semantic: str = ""
     event_policy_expiry: str | None = None
     event_delivery_expiry: str | None = None
-    source_category: str = ""
 
 
 def source_veto(value):
@@ -700,43 +699,6 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             fact, start_date, zone_name, event_recheck_cutoff, recheck_hours.get(category), now, valid_until,
             end_value=end_raw, gate_policy=gate_policy,
         )
-        if (outcome == "proposed" and reason in {"missing_schedule", "no_pre_event_window"}
-                and recheck_hours.get(OUTCOME_CHECKIN) is not None
-                and data.get("requires_preparation") is not True
-                and data.get("responsibility") == "owner"
-                and fact.get("visibility") == "user_private"
-                and bool(episode)):
-            allow_checkin = category == "appointment"
-            if not allow_checkin and category in {"commitment", "task"}:
-                from .gate import SendGatePolicy, resolve_gate_tzinfo
-
-                eff_zone_name = zone_name if zone_name is not None else (gate_policy or SendGatePolicy()).timezone
-                try:
-                    eff_zone = resolve_gate_tzinfo(eff_zone_name) if isinstance(eff_zone_name, str) else None
-                    allow_checkin = bool(
-                        eff_zone is not None and date.fromisoformat(start_date) == now.astimezone(eff_zone).date()
-                    )
-                except (ValueError, TypeError, OverflowError):
-                    allow_checkin = False
-            if allow_checkin:
-                checkin_dec = _outcome_checkin(
-                    fact, data, now, recheck_hours.get(OUTCOME_CHECKIN), episode, gate_policy
-                )
-                return Decision(
-                    status=checkin_dec.status,
-                    reason=checkin_dec.reason,
-                    category=checkin_dec.category,
-                    trigger=checkin_dec.trigger,
-                    next_at=checkin_dec.next_at,
-                    deadline=checkin_dec.deadline,
-                    schedule_policy=checkin_dec.schedule_policy,
-                    binding=checkin_dec.binding,
-                    episode=checkin_dec.episode,
-                    semantic=checkin_dec.semantic,
-                    event_policy_expiry=checkin_dec.event_policy_expiry,
-                    event_delivery_expiry=checkin_dec.event_delivery_expiry,
-                    source_category=category,
-                )
         gate_key = (
             [gate_policy.timezone, gate_policy.quiet_start_hour, gate_policy.quiet_end_hour]
             if gate_policy is not None else None
