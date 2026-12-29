@@ -500,6 +500,78 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(case["decision"], "accepted")
 
+    def test_cross_epoch_orphan_quarantine_preserves_stored_grant_and_unblocks_cursor(self) -> None:
+        self.now_holder[0] = datetime.fromisoformat("2026-12-25T15:00:00+00:00")
+        env = {
+            "category": "commitment",
+            "status": "scheduled",
+            "responsibility": "owner",
+            "episode_key": "epoch-orphan-shift",
+            "notification_title": "Synthetic Shift",
+            "start_at": "2026-12-26T14:00:00+02:00",
+        }
+        r1 = self._add("Scheduled shift.", env, entity="Maya", attr="orphan_shift")
+        self.processor.tick()
+        fu = self.bstore.list_open_followups_page(ctx=self.ctx)[0]
+        old_grant = fu["condition"]["bridge_m5_grant"]
+
+        # Rotate policy epoch so scope.grant != old_grant.
+        self._rotate_epoch()
+
+        # Insert an expired 'claimed' delivery attempt from before the rotation.
+        claimed_at = utc_now(datetime.fromisoformat("2026-12-26T11:25:00+00:00"))
+        expired_lease = utc_now(datetime.fromisoformat("2026-12-26T11:27:00+00:00"))
+        with self.bstore._lock, self.bstore._conn:
+            self.bstore._conn.execute(
+                """INSERT INTO delivery_attempts
+                   (attempt_id, followup_id, idempotency_key, bound_fact_id, bound_revision,
+                    target_channel, status, message_id, error_code, created_at_utc, finished_at_utc,
+                    worker_id, lease_generation, target_recipient)
+                   VALUES (?, ?, ?, ?, ?, 'telegram', 'claimed', NULL, NULL, ?, NULL, 'w-stale', 1, ?)""",
+                ("att-orphan-1", fu["id"], "idem-orphan-1", fu["bound_fact_id"],
+                 int(fu["bound_revision"]), claimed_at, f"telegram:{self.recipient}"),
+            )
+            self.bstore._conn.execute(
+                """UPDATE followups
+                   SET lease_owner='w-stale', lease_until_utc=?, lease_generation=1
+                   WHERE id=?""",
+                (expired_lease, fu["id"]),
+            )
+
+        # Issue a verified new Memory revision triggering reconciliation/closure.
+        self.now_holder[0] = datetime.fromisoformat("2026-12-26T12:13:00+00:00")
+        self._update(
+            r1["id"],
+            "Shift confirmed underway.",
+            {**env, "status": "in_progress", "acknowledged": True, "end_at": "2026-12-26T22:00:00+02:00"},
+            entity="Maya",
+            attr="orphan_shift",
+        )
+        unrelated = self._add(
+            "Unrelated new task.",
+            {"category": "task", "status": "pending", "responsibility": "owner", "episode_key": "after-orphan-task"},
+            entity="Synth",
+            attr="after_orphan",
+        )
+
+        # First tick must defer AND durably quarantine the orphan using the stored grant (NOT fail with candidate_grant_revoked).
+        with self.assertRaisesRegex(RuntimeError, "candidate_close_deferred"):
+            self.processor.tick()
+
+        att = self.bstore._conn.execute(
+            "SELECT status FROM delivery_attempts WHERE attempt_id='att-orphan-1'"
+        ).fetchone()
+        self.assertEqual(att["status"], "uncertain")
+        fu_q = self.bstore.get_followup(fu["id"], ctx=self.ctx)
+        self.assertEqual(fu_q["status"], "uncertain_sent")
+        self.assertEqual(fu_q["condition"]["bridge_m5_grant"], old_grant)
+
+        # Second tick succeeds, advances cursor, and enrolls the unrelated task without blocking.
+        self.processor.tick()
+        open_by_fact = {f["bound_fact_id"]: f for f in self.bstore.list_open_followups_page(ctx=self.ctx)}
+        self.assertIn(unrelated["id"], open_by_fact)
+        self.assertEqual(open_by_fact[fu["bound_fact_id"]]["status"], "uncertain_sent")
+
     def test_case4_date_only_outcome_checkin_vs_strict_appointment_boundary(self) -> None:
         self.now_holder[0] = datetime.fromisoformat("2026-12-29T13:50:00+00:00")
         # Positive: flexible date-only plan emitted as outcome_checkin schedules naturally after end of local day.

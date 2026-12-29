@@ -530,7 +530,7 @@ class CandidateProcessor:
             expected_target_structured_sha256=latest["structured_sha256"],
             astakos_client=self.memory, _candidate_transaction=conn, now=now,
         )
-        self._handle_tx_result(result, followup, scope)
+        self._handle_tx_result(result, followup, scope, grant=fu_ctx.candidate_grant)
         return True
 
     def _resolve_parents(self, conn, scope, fact, now):
@@ -590,13 +590,13 @@ class CandidateProcessor:
                 child = parent
         return parents, False
 
-    def _handle_tx_result(self, result, bound, scope):
+    def _handle_tx_result(self, result, bound, scope, *, grant=None):
         if result.get("reason") == "orphaned_attempt_marked_uncertain":
             raise _OrphanedAttemptDeferred(
                 bound["id"],
                 str(bound["status"]),
                 int(bound["state_version"]),
-                scope.grant,
+                grant or scope.grant,
             )
         if result.get("status") not in {"rebound", "transitioned", "unchanged"}:
             raise RuntimeError("candidate_close_deferred")
@@ -662,7 +662,7 @@ class CandidateProcessor:
                             _candidate_transaction=conn,
                             now=now,
                         )
-                        self._handle_tx_result(res, bound, scope)
+                        self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
                         if (not_yet_valid and scope.include_unscoped
                                 and not self.config.automatic.include_unscoped):
                             retry_at = utc_now(vf_dt)
@@ -1167,7 +1167,7 @@ class CandidateProcessor:
                     _candidate_transaction=conn,
                     now=now,
                 )
-                self._handle_tx_result(res, bound, scope)
+                self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
             enrolled = updated_cond.get("bridge_m4_review") is True
             return ("enrolled" if enrolled else "accepted"), "bound_reconcile"
 
@@ -1202,7 +1202,7 @@ class CandidateProcessor:
                 _candidate_transaction=conn,
                 now=now,
             )
-            self._handle_tx_result(res, bound, scope)
+            self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
             return "stale", decision.reason
 
         # Preserve an already-delivered active item through its event day even after the
@@ -1248,7 +1248,7 @@ class CandidateProcessor:
                     _candidate_transaction=conn,
                     now=now,
                 )
-                self._handle_tx_result(res, bound, scope)
+                self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
             enrolled = updated_cond.get("bridge_m4_review") is True
             return ("enrolled" if enrolled else "accepted"), "bound_reconcile"
 
@@ -1288,7 +1288,7 @@ class CandidateProcessor:
                     _candidate_transaction=conn,
                     now=now,
                 )
-                self._handle_tx_result(res, bound, scope)
+                self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
         else:
             res = self.store.transition_status(
                 bound["id"],
@@ -1307,7 +1307,7 @@ class CandidateProcessor:
                 _candidate_transaction=conn,
                 now=now,
             )
-            self._handle_tx_result(res, bound, scope)
+            self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
         return decision.status, decision.reason
 
     def _handle_superseded(self, conn, scope, case, fact, now):
@@ -1348,7 +1348,7 @@ class CandidateProcessor:
                             _candidate_transaction=conn,
                             now=now,
                         )
-                        self._handle_tx_result(res, bound, scope)
+                        self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
         if case["decision"] != "suppressed":
             self._save_state(conn, case, "revoked", reason, now, clear=True)
 
