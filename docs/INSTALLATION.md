@@ -1,13 +1,13 @@
-# Installation: v0.1.0-rc.7
+# Installation: v0.1.0-rc.8
 
-This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.6` or newer; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
+This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.15` or newer; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 
-Check out the exact v0.1.0-rc.7 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
+Check out the exact v0.1.0-rc.8 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
 
 ```bash
-git clone --branch v0.1.0-rc.7 https://github.com/alexneverland/astakos-followup-bridge.git
+git clone --branch v0.1.0-rc.8 https://github.com/alexneverland/astakos-followup-bridge.git
 cd astakos-followup-bridge
 ```
 
@@ -22,6 +22,17 @@ In the chosen profile settings explicitly enable the intended ceilings (detectio
 ## 4. Optional live delivery
 
 When shadow review is verified, follow [M6 live delivery](M6_LIVE_DELIVERY.md) for the one-attempt pilot. Continuous mode is a separate explicit opt-in after the pilot. Review and quiet-hour/cooldown gates still apply. The linked DM command `/bridge live status` reports the active mode. Turning off consent does not undo an in-flight send.
+
+### Natural outcome check-ins (`outcome_checkin`) configuration
+
+To enable natural post-event and ongoing-situation check-ins (including the standalone zero-LLM path when no regular Bridge item is eligible):
+
+- Enable the automatic ceilings: `automatic_detection: true`, `automatic_creation: true`, `automatic_enrollment: true`, and grant `/bridge auto enable enroll` in the linked Telegram DM (also set `automatic_include_unscoped: true` when Astakos Memory uses `shared_owner_channels: true`).
+- Set `automatic_recheck_hours.outcome_checkin` to whole hours `1..720` (for example `24`).
+- Enable `show_notification_details: true` and `show_notification_questions: true` (required for `outcome_checkin` rendering and admission).
+- For live sends (instead of shadow mode), also set `live_delivery_enabled: true` (and `continuous_delivery_enabled: true` for standing mode) and record an explicit linked-Telegram M6 live consent grant.
+
+When regular items are eligible, one due `outcome_checkin` can join the regular review batch. When no regular item is eligible, due `outcome_checkin` items run through the deterministic zero-LLM standalone path (`batch.deterministic = true`, rejecting mixed batches fail-closed) with zero extra LLM calls, while preserving `SendGate` (quiet hours, cooldown, `max_batch_size`, 48-hour `event_policy_expiry` window, `max_sends=1`, `LIFETIME_MAX_SENDS`), M6 grant rotation, M3 reservations, the 10-point `PreSendVerifier`, and `uncertain_sent` quarantine.
 
 ## 5. Stop or roll back
 
