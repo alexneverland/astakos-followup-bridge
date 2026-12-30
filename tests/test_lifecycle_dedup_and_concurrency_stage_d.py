@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -115,7 +116,8 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
         self.assertEqual(dec.reason, "owner_suppressed")
 
     @unittest.skipUnless(
-        hasattr(AstakosStore, "archive_unconfirmed_followup"),
+        os.environ.get("ASTAKOS_REQUIRE_LIFECYCLE_TESTS") == "1"
+        or hasattr(AstakosStore, "archive_unconfirmed_followup"),
         "requires paired Memory with archive_unconfirmed_followup (astakos-memory PR #71)",
     )
     def test_concurrent_archival_during_bridge_lifecycle_reconciles_without_send(self):
@@ -176,7 +178,8 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                 mem_store.close()
 
     @unittest.skipUnless(
-        hasattr(AstakosStore, "supersede_duplicate_followup"),
+        os.environ.get("ASTAKOS_REQUIRE_LIFECYCLE_TESTS") == "1"
+        or hasattr(AstakosStore, "supersede_duplicate_followup"),
         "requires paired Memory with supersede_duplicate_followup (astakos-memory PR #71)",
     )
     def test_duplicate_lineage_preserves_prior_send_budget_and_owner_suppression(self):
@@ -276,7 +279,8 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                 mem_store.close()
 
     @unittest.skipUnless(
-        hasattr(AstakosStore, "supersede_duplicate_followup"),
+        os.environ.get("ASTAKOS_REQUIRE_LIFECYCLE_TESTS") == "1"
+        or hasattr(AstakosStore, "supersede_duplicate_followup"),
         "requires paired Memory with supersede_duplicate_followup (astakos-memory PR #71)",
     )
     def test_suppressed_duplicate_lineage_never_re_enrolls(self):
@@ -334,7 +338,8 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                 mem_store.close()
 
     @unittest.skipUnless(
-        hasattr(AstakosStore, "supersede_duplicate_followup"),
+        os.environ.get("ASTAKOS_REQUIRE_LIFECYCLE_TESTS") == "1"
+        or hasattr(AstakosStore, "supersede_duplicate_followup"),
         "requires paired Memory with supersede_duplicate_followup (astakos-memory PR #71)",
     )
     def test_duplicate_lineage_uncertain_sent_and_claimed_attempt_blocks_reenrollment(self):
@@ -510,7 +515,8 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                 mem_store.close()
 
     @unittest.skipUnless(
-        hasattr(AstakosStore, "supersede_duplicate_followup"),
+        os.environ.get("ASTAKOS_REQUIRE_LIFECYCLE_TESTS") == "1"
+        or hasattr(AstakosStore, "supersede_duplicate_followup"),
         "requires paired Memory with supersede_duplicate_followup (astakos-memory PR #71)",
     )
     def test_duplicate_lineage_budget_expires_already_enrolled_winner(self):
