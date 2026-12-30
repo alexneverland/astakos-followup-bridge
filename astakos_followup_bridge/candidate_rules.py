@@ -623,7 +623,15 @@ def _outcome_checkin(fact, data, now, hours, episode, gate_policy):
     )
 
 
-def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
+def classify(
+    fact,
+    recheck_hours,
+    now,
+    *,
+    event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF,
+    gate_policy=None,
+    post_event_outcome_checkin=False,
+):
     """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
     if fact.get("source_veto"):
         return Decision("rejected", "source_veto")
@@ -699,6 +707,27 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             fact, start_date, zone_name, event_recheck_cutoff, recheck_hours.get(category), now, valid_until,
             end_value=end_raw, gate_policy=gate_policy,
         )
+        if (
+            post_event_outcome_checkin
+            and reason in {"no_pre_event_window", "time_passed"}
+            and category in {"appointment", "commitment", "task"}
+            and data.get("responsibility") == "owner"
+            and episode
+            and fact.get("visibility") == "user_private"
+            and recheck_hours.get(OUTCOME_CHECKIN) is not None
+        ):
+            checkin_data = {
+                "category": OUTCOME_CHECKIN,
+                "status": "pending",
+                "responsibility": "owner",
+                "episode_key": data.get("episode_key"),
+                "start_at": start_date,
+                **({"end_at": end_raw} if end_raw is not None else {}),
+                **({"timezone": zone_name} if zone_name is not None else {}),
+            }
+            checkin_dec = _outcome_checkin(fact, checkin_data, now, recheck_hours.get(OUTCOME_CHECKIN), episode, gate_policy)
+            if checkin_dec.status == "eligible":
+                return checkin_dec
         gate_key = (
             [gate_policy.timezone, gate_policy.quiet_start_hour, gate_policy.quiet_end_hour]
             if gate_policy is not None else None
