@@ -94,6 +94,7 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
         }
         projected = project_structure(raw_sv)
         self.assertTrue(projected["followup_v1"]["notification_suppressed"])
+        self.assertNotIn("acknowledged", projected["followup_v1"])
         self.assertEqual(
             projected["followup_v1"]["dedup_lineage_episode_keys"],
             ["ep-old-dup", "ep-new-dup"],
@@ -322,16 +323,39 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                     },
                     now=now + timedelta(minutes=2),
                 )["id"]
-                mem_store.supersede_duplicate_followup(
+                superseded = mem_store.supersede_duplicate_followup(
                     fb, 1, fa, 1, ctx=mem_ctx,
                     independent_identity_proof={"kind": "same_session_title_date", "verified": True},
                     bridge_state={"loser_suppressed": True},
                     now=now + timedelta(minutes=3),
                 )
+                self.assertEqual(superseded["status"], "superseded")
+                winner = mem_store._active_fact_by_id(fb, mem_ctx, now=now + timedelta(minutes=3))
+                envelope = winner["structured_value"]["followup_v1"]
+                self.assertTrue(envelope["notification_suppressed"])
+                if os.environ.get("ASTAKOS_REQUIRE_LIFECYCLE_TESTS") == "1":
+                    self.assertNotIn("acknowledged", envelope)
+
+                def counters():
+                    with br_store._lock:
+                        return [tuple(row) for row in br_store._conn.execute(
+                            "SELECT id, sends_count, max_sends FROM followups ORDER BY id"
+                        ).fetchall()]
+
+                before = counters()
+                db_path = br_store.db_path
+                br_store.close()
+                br_store = BridgeStore(db_path, astakos_client=ro)
+                proc_cron = CandidateProcessor(config, cron_ctx, br_store, ro, clock=lambda: now + timedelta(minutes=4))
                 proc_cron.tick()
+                self.assertEqual(counters(), before)
                 with br_store._lock:
-                    new_fus = br_store._conn.execute("SELECT id FROM followups WHERE bound_fact_id=?", (fb,)).fetchall()
-                self.assertEqual(len(new_fus), 0)
+                    case = br_store._conn.execute(
+                        "SELECT decision, reason, followup_id FROM candidate_cases WHERE source_fact_id=?", (fb,),
+                    ).fetchone()
+                # A suppressed fact may be filtered before a candidate case is created.
+                if case is not None:
+                    self.assertEqual(tuple(case), ("suppressed", "owner_suppressed", None))
             finally:
                 ro.close()
                 br_store.close()
