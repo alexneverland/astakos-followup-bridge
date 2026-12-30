@@ -114,6 +114,10 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
         self.assertEqual(dec.status, "resolved")
         self.assertEqual(dec.reason, "owner_suppressed")
 
+    @unittest.skipUnless(
+        hasattr(AstakosStore, "archive_unconfirmed_followup"),
+        "requires paired Memory with archive_unconfirmed_followup (astakos-memory PR #71)",
+    )
     def test_concurrent_archival_during_bridge_lifecycle_reconciles_without_send(self):
         now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
@@ -171,6 +175,10 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                 br_store.close()
                 mem_store.close()
 
+    @unittest.skipUnless(
+        hasattr(AstakosStore, "supersede_duplicate_followup"),
+        "requires paired Memory with supersede_duplicate_followup (astakos-memory PR #71)",
+    )
     def test_duplicate_lineage_preserves_prior_send_budget_and_owner_suppression(self):
         now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
@@ -267,6 +275,10 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                 br_store.close()
                 mem_store.close()
 
+    @unittest.skipUnless(
+        hasattr(AstakosStore, "supersede_duplicate_followup"),
+        "requires paired Memory with supersede_duplicate_followup (astakos-memory PR #71)",
+    )
     def test_suppressed_duplicate_lineage_never_re_enrolls(self):
         now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
