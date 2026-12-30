@@ -376,7 +376,8 @@ def owner_checkin_allowed(structured):
 def project_structure(raw):
     """Discard unrelated private structured fields before candidate classification."""
     keys = {"category", "kind", "type", "status", "state", "assertion", "modality",
-            "requires_preparation", "acknowledged", "episode_key", "timezone", "end_at"} | NON_ASSERTIONS
+            "requires_preparation", "acknowledged", "notification_suppressed", "episode_key",
+            "timezone", "end_at"} | NON_ASSERTIONS
     keys |= {path for path, _, _ in SCHEDULE_FIELDS if "." not in path}
 
     def fields(mapping):
@@ -385,6 +386,13 @@ def project_structure(raw):
         if "responsibility" in mapping:
             value = mapping["responsibility"]
             result["responsibility"] = value if isinstance(value, str) and value in {"owner", "agent", "unknown"} else "unknown"
+        if isinstance(mapping.get("dedup_lineage_episode_keys"), list):
+            safe_eps = [
+                ep for ep in mapping["dedup_lineage_episode_keys"][:8]
+                if isinstance(ep, str) and SAFE_ID.fullmatch(ep) and not contains_secret(ep)
+            ]
+            if safe_eps:
+                result["dedup_lineage_episode_keys"] = safe_eps
         return result
 
     selected = fields(raw)
@@ -623,7 +631,15 @@ def _outcome_checkin(fact, data, now, hours, episode, gate_policy):
     )
 
 
-def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF, gate_policy=None):
+def classify(
+    fact,
+    recheck_hours,
+    now,
+    *,
+    event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF,
+    gate_policy=None,
+    post_event_outcome_checkin=False,
+):
     """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
     if fact.get("source_veto"):
         return Decision("rejected", "source_veto")
@@ -663,6 +679,8 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                         "ambiguous_status" if status else "missing_pending_status", category, trigger, episode=episode)
     if not owner_checkin_allowed(structured):
         return Decision("rejected", "not_owner_responsibility", category, trigger, episode=episode)
+    if data.get("notification_suppressed") is True:
+        return Decision("resolved", "owner_suppressed", category, trigger, episode=episode)
     if data.get("acknowledged") is True and not any(data.get(k) is not None for k in ("check_at", "recheck_at")):
         return Decision("resolved", "response_acknowledged", category, trigger, episode=episode)
     if category == OUTCOME_CHECKIN:
@@ -699,6 +717,27 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
             fact, start_date, zone_name, event_recheck_cutoff, recheck_hours.get(category), now, valid_until,
             end_value=end_raw, gate_policy=gate_policy,
         )
+        if (
+            post_event_outcome_checkin
+            and reason in {"no_pre_event_window", "time_passed"}
+            and category in {"appointment", "commitment", "task"}
+            and data.get("responsibility") == "owner"
+            and episode
+            and fact.get("visibility") == "user_private"
+            and recheck_hours.get(OUTCOME_CHECKIN) is not None
+        ):
+            checkin_data = {
+                "category": OUTCOME_CHECKIN,
+                "status": "pending",
+                "responsibility": "owner",
+                "episode_key": data.get("episode_key"),
+                "start_at": start_date,
+                **({"end_at": end_raw} if end_raw is not None else {}),
+                **({"timezone": zone_name} if zone_name is not None else {}),
+            }
+            checkin_dec = _outcome_checkin(fact, checkin_data, now, recheck_hours.get(OUTCOME_CHECKIN), episode, gate_policy)
+            if checkin_dec.status == "eligible":
+                return checkin_dec
         gate_key = (
             [gate_policy.timezone, gate_policy.quiet_start_hour, gate_policy.quiet_end_hour]
             if gate_policy is not None else None
@@ -721,35 +760,41 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
                 and len(fields & {"start_at", "event.start_at"}) == 1
                 and len(checks) <= 1 and (checks or etas)):
             # An explicit recheck wins over an expected arrival/reply time.
-            # Do not silently schedule an imprecise secondary anchor or conflicting aliases.
-            if any(_instant(entry[3]) is None for entry in checks + etas):
-                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
-            is_explicit_owner_check = bool(checks) and category != "appointment"
-            checks = checks or etas
+            # Check whether the event date or valid_until has already passed BEFORE
+            # returning clarify_time so expired date-only items become stale/time_passed.
             from .gate import SendGatePolicy, resolve_gate_tzinfo
 
-            field, rule, offset, value = checks[0]
-            anchor = _instant(value)
             zone_name = data.get("timezone", structured.get("timezone"))
             gate = gate_policy if gate_policy is not None else SendGatePolicy()
             if zone_name is None:
                 zone_name = gate.timezone
-            if not isinstance(zone_name, str):
-                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
-            try:
-                zone = resolve_gate_tzinfo(zone_name)
-                day = date.fromisoformat(start_date)
-                end_day = day if end_raw is None else (
-                    date.fromisoformat(end_raw) if isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw) else None
-                )
-                if end_day is None or end_day < day:
-                    return Decision("proposed", "clarify_time", category, trigger, episode=episode)
-                event_limit, policy_limit = _resolve_event_end_boundary(start_date, end_raw, zone, is_date_only=True)
-            except (ValueError, TypeError, OverflowError):
-                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            zone = None
+            day = None
+            end_day = None
+            event_limit = None
+            policy_limit = None
+            if isinstance(zone_name, str):
+                try:
+                    zone = resolve_gate_tzinfo(zone_name)
+                    day = date.fromisoformat(start_date)
+                    end_day = day if end_raw is None else (
+                        date.fromisoformat(end_raw) if isinstance(end_raw, str) and EVENT_DATE.fullmatch(end_raw) else None
+                    )
+                    if end_day is not None and end_day >= day:
+                        event_limit, policy_limit = _resolve_event_end_boundary(start_date, end_raw, zone, is_date_only=True)
+                except (ValueError, TypeError, OverflowError):
+                    zone = None
             if ((valid_until is not None and valid_until <= now)
-                    or end_day < now.astimezone(zone).date()):
+                    or (zone is not None and end_day is not None and end_day < now.astimezone(zone).date())):
                 return Decision("stale", "time_passed", category, trigger, episode=episode)
+            if any(_instant(entry[3]) is None for entry in checks + etas):
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
+            is_explicit_owner_check = bool(checks) and category != "appointment"
+            checks = checks or etas
+            field, rule, offset, value = checks[0]
+            anchor = _instant(value)
+            if not isinstance(zone_name, str) or zone is None or end_day is None or end_day < day:
+                return Decision("proposed", "clarify_time", category, trigger, episode=episode)
             if (anchor is None or event_limit is None or policy_limit is None
                     or (fact.get("valid_until") and valid_until is None)):
                 return Decision("proposed", "clarify_time", category, trigger, episode=episode)
@@ -778,6 +823,22 @@ def classify(fact, recheck_hours, now, *, event_recheck_cutoff=DEFAULT_EVENT_REC
         field, rule, offset, value = present[0]
         anchor = _instant(value)
         if anchor is None:
+            # If the anchor is a date-only string whose calendar day has already passed,
+            # classify honestly as stale/time_passed rather than keeping clarify_time forever.
+            if valid_until is not None and valid_until <= now:
+                return Decision("stale", "time_passed", category, trigger, episode=episode)
+            if isinstance(value, str) and EVENT_DATE.fullmatch(value):
+                from .gate import SendGatePolicy, resolve_gate_tzinfo
+                zone_name = data.get("timezone", structured.get("timezone"))
+                if zone_name is None:
+                    zone_name = (gate_policy if gate_policy is not None else SendGatePolicy()).timezone
+                try:
+                    zone = resolve_gate_tzinfo(zone_name) if isinstance(zone_name, str) else None
+                    day = date.fromisoformat(value)
+                except (ValueError, TypeError):
+                    zone, day = None, None
+                if zone is not None and day is not None and day < now.astimezone(zone).date():
+                    return Decision("stale", "time_passed", category, trigger, episode=episode)
             return Decision("proposed", "clarify_time", category, trigger, episode=episode)
         if any(_instant(other) is None for _, _, _, other in present[1:]):
             return Decision("proposed", "clarify_time", category, trigger, episode=episode)

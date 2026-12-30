@@ -29,12 +29,13 @@ _AUTO_EXPIRED_CLOSE_REASONS = frozenset({
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
 CHANGE_ACTIONS = {
     "ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET",
-    "ARCHIVE", "ARCHIVE_EXPIRED_SLOT", "REVOKE",
+    "ARCHIVE", "ARCHIVE_EXPIRED_SLOT", "ARCHIVE_UNCONFIRMED", "DEDUP_SUPERSEDE", "REVOKE",
     "FEEDBACK_HELPFUL", "FEEDBACK_OUTDATED",
 }
 NON_AUTO_ACTIVATE_STATUSES = frozenset({"proposed", "blocked", "needs_recheck", "needs_rebind_review"})
 PAGE_SIZE = 50
 SWEEP_SIZE = 25
+PROPOSED_REVAL_INTERVAL_SECONDS = 3600
 TERMINAL_LINEAGE_REPAIR = 1
 
 
@@ -81,6 +82,8 @@ def _signature(config):
     gate = getattr(config, "gate_policy", None)
     if gate is not None and (gate.timezone, gate.quiet_start_hour, gate.quiet_end_hour) != ("Europe/Athens", 23, 8):
         fields.append({"gate": [gate.timezone, gate.quiet_start_hour, gate.quiet_end_hour]})
+    if getattr(config, "automatic_post_event_outcome_checkin", False):
+        fields.append("post-event-outcome-checkin-v1")
     return fingerprint(fields)
 
 
@@ -424,6 +427,10 @@ class CandidateProcessor:
                 if terminal_drift is not None:
                     state["sweep"] = ""
                     self._sweep(conn, scope, state, now)
+            # Time-based re-evaluation of proposed candidates independent of Memory mutation_seq.
+            prop_due = _instant(state.get("proposed_reval_at"))
+            if state.get("proposed_sweep_cursor") or prop_due is None or now >= prop_due:
+                self._sweep_proposed_staleness(conn, scope, state, now)
             self.config.links()
             if self.policy_loader and _signature(self.policy_loader()) != state["signature"]:
                 raise PermissionError("candidate_policy_changed")
@@ -513,6 +520,7 @@ class CandidateProcessor:
             latest, self.config.automatic.recheck_hours, now,
             event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
             gate_policy=self.gate_policy,
+            post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
         )
         if (decision.status != "resolved"
                 or action != ("completed" if decision.reason in {"confirmed_completion", "response_acknowledged"} else "cancelled")):
@@ -1184,6 +1192,7 @@ class CandidateProcessor:
                     now,
                     event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
                     gate_policy=self.gate_policy,
+                    post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
                 ).status != "stale"
             ):
                 raise RuntimeError("candidate_close_deferred")
@@ -1409,13 +1418,14 @@ class CandidateProcessor:
             fresh_active_in_tick.add(fact_id)
         self._consider(conn, scope, state, existing, fact, now)
 
-    def _consider(self, conn, scope, state, existing, fact, now, *, allow_reclassify=False):
+    def _consider(self, conn, scope, state, existing, fact, now, *, allow_reclassify=False, allow_clock_reclassify=False):
         fact_id = fact["id"]
         policy = self.config.automatic
         decision = classify(
             fact, policy.recheck_hours, now,
             event_recheck_cutoff=policy.event_recheck_cutoff,
             gate_policy=self.gate_policy,
+            post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
         )
         parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
         if ambiguous:
@@ -1426,11 +1436,23 @@ class CandidateProcessor:
             case = conn.execute(
                 "SELECT * FROM candidate_cases WHERE scope=? AND case_key=?", (self.scope_id, decision.episode),
             ).fetchone()
-        upgrading = bool(
-            allow_reclassify
+        clock_reclassifying = bool(
+            allow_clock_reclassify
             and case is not None
             and case["policy_epoch"] == state["epoch"]
-            and (case["classifier"] != CLASSIFIER_VERSION or case["reason"] == "restore_hold")
+            and case["decision"] == "proposed"
+            and not case["followup_id"]
+            and decision.status == "eligible"
+            and decision.category == "outcome_checkin"
+        )
+        upgrading = bool(
+            (
+                allow_reclassify
+                and case is not None
+                and case["policy_epoch"] == state["epoch"]
+                and (case["classifier"] != CLASSIFIER_VERSION or case["reason"] == "restore_hold")
+            )
+            or clock_reclassifying
         )
         if case is not None:
             self._link(conn, case["id"], fact_id)
@@ -1464,6 +1486,69 @@ class CandidateProcessor:
                 (scope.ctx.profile_id, scope.ctx.owner_user_id, scope.ctx.verified_channel, fact_id, fact_id),
             ).fetchone()
 
+        # Enforce suppression, uncertain-delivery quarantine, and lifetime send budget across
+        # dedup_lineage_episode_keys (including cross-category dedup pairs), explicitly excluding
+        # this case and its own bound follow-up so a winner never self-suppresses.
+        lineage_suppressed_reason = None
+        lineage_uncertain = False
+        other_lineage_sends = 0
+        raw_env = (fact.get("structured") or {}).get("followup_v1")
+        lineage_eps = raw_env.get("dedup_lineage_episode_keys") if isinstance(raw_env, dict) else None
+        if isinstance(lineage_eps, list):
+            cats = tuple(
+                dict.fromkeys(
+                    c for c in (decision.category, "appointment", "task", "commitment", "outcome_checkin") if c
+                )
+            )
+            lineage_keys = list(
+                dict.fromkeys(
+                    fingerprint([cat, ep])
+                    for ep in lineage_eps[:8]
+                    if isinstance(ep, str) and SAFE_ID.fullmatch(ep)
+                    for cat in cats
+                )
+            )
+            if lineage_keys:
+                lph = ",".join("?" for _ in lineage_keys)
+                lcases = conn.execute(
+                    f"SELECT id, decision, reason, followup_id FROM candidate_cases WHERE scope=? AND case_key IN ({lph})",
+                    (self.scope_id, *lineage_keys),
+                ).fetchall()
+                for lc in lcases:
+                    if case is not None and lc["id"] == case["id"]:
+                        continue
+                    if (
+                        lineage_suppressed_reason is None
+                        and lc["decision"] == "suppressed"
+                        and lc["reason"] in {"owner_cancelled", "owner_dismissed", "owner_suppressed"}
+                    ):
+                        lineage_suppressed_reason = lc["reason"]
+                    if lc["followup_id"]:
+                        if bound is not None and lc["followup_id"] == bound["id"]:
+                            continue
+                        lfu = conn.execute(
+                            "SELECT id, status, sends_count FROM followups WHERE id=?", (lc["followup_id"],)
+                        ).fetchone()
+                        if lfu is not None:
+                            if lfu["status"] == "cancelled" and lineage_suppressed_reason is None:
+                                lineage_suppressed_reason = "owner_cancelled"
+                            if lfu["status"] == "uncertain_sent":
+                                lineage_uncertain = True
+                            else:
+                                att_unc = conn.execute(
+                                    "SELECT 1 FROM delivery_attempts WHERE followup_id=? AND status IN ('claimed','uncertain') LIMIT 1",
+                                    (lfu["id"],),
+                                ).fetchone()
+                                if att_unc is not None:
+                                    lineage_uncertain = True
+                            other_lineage_sends += int(lfu["sends_count"] or 0)
+
+        lineage_block_reason = lineage_suppressed_reason or (
+            "lineage_uncertain_delivery"
+            if lineage_uncertain
+            else ("lineage_budget_exhausted" if other_lineage_sends >= 1 else None)
+        )
+
         status, reason = decision.status, decision.reason
         followup_id = bound["id"] if bound is not None else None
         managed = (
@@ -1474,24 +1559,27 @@ class CandidateProcessor:
         if bound is not None and bound["status"] == "cancelled":
             status, reason = "suppressed", "owner_cancelled"
         elif bound is not None and bound["status"] not in OPEN_STATUSES:
-            recreate_ok, recreate_reason, lifetime_sends, eff_decision = (
-                self._can_recreate_after_expired(conn, scope, state, case, bound, fact, decision, now)
-                if managed else (False, "followup_terminal", 0, decision)
-            )
-            if recreate_ok:
-                decision = eff_decision
-                status, reason, followup_id = self._create(
-                    conn, scope, state, fact, decision, now,
-                    predecessor_followup_id=bound["id"],
-                    prior_lifetime_sends=lifetime_sends,
-                    success_reason=recreate_reason,
-                )
-            elif bound["status"] == "expired" and recreate_reason == "followup_terminal":
-                status, reason = "stale", "followup_expired"
-            elif bound["status"] == "expired" and recreate_reason == "restore_hold":
-                status, reason = "stale", "restore_hold"
+            if lineage_block_reason is not None:
+                status, reason = "suppressed", lineage_block_reason
             else:
-                status, reason = "suppressed", recreate_reason
+                recreate_ok, recreate_reason, lifetime_sends, eff_decision = (
+                    self._can_recreate_after_expired(conn, scope, state, case, bound, fact, decision, now)
+                    if managed else (False, "followup_terminal", 0, decision)
+                )
+                if recreate_ok:
+                    decision = eff_decision
+                    status, reason, followup_id = self._create(
+                        conn, scope, state, fact, decision, now,
+                        predecessor_followup_id=bound["id"],
+                        prior_lifetime_sends=lifetime_sends,
+                        success_reason=recreate_reason,
+                    )
+                elif bound["status"] == "expired" and recreate_reason == "followup_terminal":
+                    status, reason = "stale", "followup_expired"
+                elif bound["status"] == "expired" and recreate_reason == "restore_hold":
+                    status, reason = "stale", "restore_hold"
+                else:
+                    status, reason = "suppressed", recreate_reason
         elif decision.status == "resolved":
             fu_ctx = _managed_fu_ctx(scope, bound) if bound is not None else None
             if (
@@ -1510,14 +1598,46 @@ class CandidateProcessor:
             else:
                 status = "suppressed"
         elif bound is not None:
-            if managed:
+            # Apply lineage suppression, uncertain-delivery fence, and shared budget even when
+            # the winning episode ALREADY has a bound follow-up (e.g. both enrolled prior to dedup).
+            if lineage_block_reason is not None and bound["status"] in OPEN_STATUSES:
+                if managed and bound["status"] not in {"uncertain_sent", "needs_rebind_review"}:
+                    fu_ctx = _managed_fu_ctx(scope, bound)
+                    if fu_ctx is not None and can_access_followup(fu_ctx, dict(bound))[0]:
+                        res = self.store.transition_status(
+                            bound["id"],
+                            "expired",
+                            ctx=fu_ctx,
+                            actor="m5_policy",
+                            respect_active_lease=True,
+                            expected_bound_fact_id=bound["bound_fact_id"],
+                            expected_bound_revision=int(bound["bound_revision"]),
+                            expected_status=bound["status"],
+                            expected_state_version=int(bound["state_version"]),
+                            event_type="CANDIDATE_STALE_EXPIRED",
+                            reason=lineage_block_reason,
+                            _candidate_transaction=conn,
+                            now=now,
+                        )
+                        if res.get("status") == "rejected":
+                            # Active lease (or concurrent mutation/quarantine): do not overwrite
+                            # candidate_cases to suppressed yet so the next tick retries cleanly.
+                            return
+                status, reason = "suppressed", lineage_block_reason
+            elif managed:
                 reconciled = self._reconcile_bound(conn, scope, state, case, bound, fact, decision, now)
                 if reconciled is not None:
                     status, reason = reconciled
             elif decision.status == "eligible":
                 status, reason = "accepted", "existing_followup"
+        elif lineage_suppressed_reason is not None:
+            status, reason = "suppressed", lineage_suppressed_reason
         elif decision.status == "eligible":
-            if state["level"] < LEVELS["create"]:
+            if lineage_uncertain:
+                status, reason = "suppressed", "lineage_uncertain_delivery"
+            elif other_lineage_sends >= 1:
+                status, reason = "suppressed", "lineage_budget_exhausted"
+            elif state["level"] < LEVELS["create"]:
                 status, reason = "proposed", "detection_only"
             else:
                 status, reason, followup_id = self._create(conn, scope, state, fact, decision, now)
@@ -1653,6 +1773,7 @@ class CandidateProcessor:
             target, self.config.automatic.recheck_hours, now,
             event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
             gate_policy=self.gate_policy,
+            post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
         )
         if decision.status != "resolved" and not (
             case["policy_epoch"] == state["epoch"]
@@ -1775,6 +1896,50 @@ class CandidateProcessor:
                 self._repair_terminal_binding(conn, scope, state, case, bound, now)
         state["sweep_pending"] = len(rows) == SWEEP_SIZE
         state["sweep"] = rows[-1]["id"] if state["sweep_pending"] else ""
+
+    def _sweep_proposed_staleness(self, conn, scope, state, now):
+        """Bounded, clock-driven staleness re-evaluation for proposed cases (0 LLM calls)."""
+        from datetime import timedelta
+
+        cursor = str(state.get("proposed_sweep_cursor") or "")
+        rows = conn.execute(
+            """SELECT * FROM candidate_cases
+               WHERE scope=? AND id>? AND decision='proposed' AND reason!='ambiguous_lineage'
+               ORDER BY id LIMIT ?""",
+            (self.scope_id, cursor, SWEEP_SIZE),
+        ).fetchall()
+        policy = self.config.automatic
+        for case in rows:
+            fact = self._fact(scope, case["source_fact_id"])
+            if fact is None or fact["status"] in {"forgotten", "archived"}:
+                self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+                continue
+            if fact["status"] == "revoked":
+                self._revoke_case_and_managed_followup(conn, scope, state, case, now, reason="source_revoked")
+                continue
+            if fact["status"] != "active":
+                continue
+            decision = classify(
+                fact, policy.recheck_hours, now,
+                event_recheck_cutoff=policy.event_recheck_cutoff,
+                gate_policy=self.gate_policy,
+                post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
+            )
+            if decision.status == "stale":
+                self._save_state(conn, case, "stale", decision.reason, now, clear=True)
+            elif (
+                decision.status == "eligible"
+                and decision.category == "outcome_checkin"
+                and getattr(self.config, "automatic_post_event_outcome_checkin", False)
+                and not case["followup_id"]
+            ):
+                self._consider(conn, scope, state, case, fact, now, allow_clock_reclassify=True)
+        if len(rows) == SWEEP_SIZE:
+            state["proposed_sweep_cursor"] = rows[-1]["id"]
+            state["proposed_reval_at"] = utc_now(now)
+        else:
+            state.pop("proposed_sweep_cursor", None)
+            state["proposed_reval_at"] = utc_now(now + timedelta(seconds=PROPOSED_REVAL_INTERVAL_SECONDS))
 
 
 def reviewable_candidate_ids(config, store):
