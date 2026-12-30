@@ -55,7 +55,7 @@ jobs:
   paired-memory-tests:
     env:
       # Immutable Memory lifecycle integration candidate.
-      PAIRED_MEMORY_SHA: 288b61e31e0c5c8f8be3b9fdb202c16b8602bab2
+      PAIRED_MEMORY_SHA: 97f57853b3774e17357b4b1ed9add6c051354400
     strategy:
       fail-fast: false
       matrix:
