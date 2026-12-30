@@ -1,13 +1,13 @@
-# Installation: v0.1.0-rc.8
+# Installation: v0.1.0-rc.9
 
-This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.15` or newer; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
+This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.19` recommended; `v0.2.0-rc.18` compatibility verified in CI; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 
 Check out the exact v0.1.0-rc.8 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
 
 ```bash
-git clone --branch v0.1.0-rc.8 https://github.com/alexneverland/astakos-followup-bridge.git
+git clone --branch v0.1.0-rc.9 https://github.com/alexneverland/astakos-followup-bridge.git
 cd astakos-followup-bridge
 ```
 
@@ -31,6 +31,7 @@ To enable natural post-event and ongoing-situation check-ins (including the stan
 - Set `automatic_recheck_hours.outcome_checkin` to whole hours `1..720` (for example `24`).
 - Enable `show_notification_details: true` and `show_notification_questions: true` (required for `outcome_checkin` rendering and admission).
 - For live sends (instead of shadow mode), also set `live_delivery_enabled: true` (and `continuous_delivery_enabled: true` for standing mode) and record an explicit linked-Telegram M6 live consent grant.
+- Optional post-event check-ins for past-dated events (`automatic_post_event_outcome_checkin`) default to `false` (leaving existing `m5_policy`/`m6_live` consent fingerprints unchanged). Enabling it appends `"post-event-outcome-checkin-v1"` to the consent fingerprint and requires fresh explicit owner consent.
 
 When regular items are eligible, one due `outcome_checkin` can join the regular review batch. When no regular item is eligible, due `outcome_checkin` items run through the deterministic zero-LLM standalone path (`batch.deterministic = true`, rejecting mixed batches fail-closed) with zero extra LLM calls, while preserving `SendGate` (quiet hours, cooldown, `max_batch_size`, 48-hour `event_policy_expiry` window, `max_sends=1`, `LIFETIME_MAX_SENDS`), M6 grant rotation, M3 reservations, the 10-point `PreSendVerifier`, and `uncertain_sent` quarantine.
 

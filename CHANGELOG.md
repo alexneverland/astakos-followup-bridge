@@ -4,6 +4,27 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.9] - 2026-12-30
+
+Follow-up Lifecycle Management compatibility, stale proposal expiry, opt-in post-event check-ins, and duplicate-lineage delivery safety (PR #38, merged at `b05dde8`), paired with Astakos Memory `v0.2.0-rc.19` (`46ca50ab5bc2b754c7a8ac47f079fb3c9a24a195`; `v0.2.0-rc.18` compatibility verified in CI) and Astakos Memory Explorer `v1.0.0-rc.3`. Schema v6, 6 tools, dependencies, and LLM invocation budget unchanged.
+
+- **Stale proposed expiry & clock-driven reclassification (`candidate_rules.py`, `candidates.py`)**:
+  - Date-only anchors whose calendar day has already passed now classify as `stale/time_passed` instead of staying stuck in `proposed/clarify_time`.
+  - Adds bounded hourly `_sweep_proposed_staleness()` inside `CandidateProcessor.tick()` independent of Memory `mutation_seq` (0 LLM calls).
+  - Adds `allow_clock_reclassify=True` on `_consider()` so current-classifier `proposed` proposals at the same revision reclassify to `outcome_checkin` when `automatic_post_event_outcome_checkin` is enabled, while preserving policy-epoch and suppression fences.
+- **Opt-in post-event `outcome_checkin` (`companion.py`, `candidate_rules.py`)**:
+  - Adds `automatic_post_event_outcome_checkin: bool = False` on `Companion` (NOT `AutomaticPolicy`), keeping `repr(self.automatic)` and existing `m5_policy`/`m6_live` consent fingerprints byte-identical when `False`. Enabling appends `"post-event-outcome-checkin-v1"` and requires fresh explicit owner consent.
+- **Duplicate-lineage suppression, uncertain-delivery quarantine & shared send budget (`candidate_rules.py`, `candidates.py`)**:
+  - Adds `ARCHIVE_UNCONFIRMED` and `DEDUP_SUPERSEDE` to `CHANGE_ACTIONS`; preserves `notification_suppressed` and `dedup_lineage_episode_keys` in `project_structure()` (returning `resolved/owner_suppressed` when suppressed).
+  - Checks `owner_cancelled`/`owner_dismissed`/`owner_suppressed`, `uncertain_sent`, and `delivery_attempts.status IN ('claimed','uncertain')` plus shared `sends_count` across `dedup_lineage_episode_keys` (including cross-category pairs), explicitly skipping self so a winner never self-suppresses.
+  - Enforces lineage fences uniformly across closed/recreate, open (expiring managed non-`uncertain_sent`/`needs_rebind_review` follow-ups with `respect_active_lease=True` and returning early on rejection to retry next tick), and unbound branches.
+- **CI & Verification (Hermes Python `3.14.9`)**:
+  - Pinned `paired-memory-tests` to immutable Astakos Memory `v0.2.0-rc.19` commit `46ca50ab5bc2b754c7a8ac47f079fb3c9a24a195` with `ASTAKOS_REQUIRE_LIFECYCLE_TESTS=1` so all 5 lifecycle integration tests execute without skips.
+  - Retained `paired-memory-rc18-compat` matrix job pinned to immutable `v0.2.0-rc.18` (`2826b8704f78a6b928587e15ddffa770785c443d`).
+  - Full paired Bridge suite (`ASTAKOS_REQUIRE_LIFECYCLE_TESTS=1`): `326/326` passed (`0` skipped).
+  - Entrypoint parity (`plugin.yaml` & `__init__.py`) OK; `tools.plugin_guard.scan_plugin`: `verdict=safe` (`1` pre-existing baseline finding in package source, `0` new).
+  - GitHub CI `10/10` green on PR #38 (`1c9ff85`); all 3 Codex review threads resolved.
+
 ## [0.1.0-rc.8] - 2026-12-29
 
 Phase 3 real-world follow-up reliability hardening (PR #36), paired with Astakos Memory `v0.2.0-rc.15` (`796d2fa007555f287bd2ac8db07d68848441669f`) and Astakos Memory Explorer `v1.0.0-rc.3`. Schema v6, 6 tools, dependencies, and LLM invocation budget unchanged.
