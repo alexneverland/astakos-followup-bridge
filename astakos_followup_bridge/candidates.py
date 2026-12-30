@@ -1464,6 +1464,38 @@ class CandidateProcessor:
                         or not _is_scope_m5_managed(old_bound, scope)):
                     return
 
+        # Enforce suppression and lifetime delivery budget across dedup_lineage_episode_keys.
+        lineage_prior_sends = 0
+        raw_env = (fact.get("structured") or {}).get("followup_v1")
+        lineage_eps = raw_env.get("dedup_lineage_episode_keys") if isinstance(raw_env, dict) else None
+        if isinstance(lineage_eps, list) and decision.category:
+            lineage_keys = [
+                fingerprint([decision.category, ep])
+                for ep in lineage_eps[:8]
+                if isinstance(ep, str) and SAFE_ID.fullmatch(ep)
+            ]
+            if lineage_keys:
+                lph = ",".join("?" for _ in lineage_keys)
+                lcases = conn.execute(
+                    f"SELECT decision, reason, followup_id FROM candidate_cases WHERE scope=? AND case_key IN ({lph})",
+                    (self.scope_id, *lineage_keys),
+                ).fetchall()
+                for lc in lcases:
+                    if lc["decision"] == "suppressed" and lc["reason"] in {"owner_cancelled", "owner_dismissed", "owner_suppressed"}:
+                        if case is not None:
+                            self._save_state(conn, case, "suppressed", lc["reason"], now, clear=True)
+                        return
+                    if lc["followup_id"]:
+                        lfu = conn.execute(
+                            "SELECT status, sends_count FROM followups WHERE id=?", (lc["followup_id"],)
+                        ).fetchone()
+                        if lfu is not None:
+                            if lfu["status"] == "cancelled":
+                                if case is not None:
+                                    self._save_state(conn, case, "suppressed", "owner_cancelled", now, clear=True)
+                                return
+                            lineage_prior_sends += int(lfu["sends_count"] or 0)
+
         bound = None
         if case is not None and case["followup_id"]:
             bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
@@ -1527,7 +1559,9 @@ class CandidateProcessor:
             elif decision.status == "eligible":
                 status, reason = "accepted", "existing_followup"
         elif decision.status == "eligible":
-            if state["level"] < LEVELS["create"]:
+            if lineage_prior_sends >= 1:
+                status, reason = "suppressed", "lineage_budget_exhausted"
+            elif state["level"] < LEVELS["create"]:
                 status, reason = "proposed", "detection_only"
             else:
                 status, reason, followup_id = self._create(conn, scope, state, fact, decision, now)
@@ -1817,6 +1851,13 @@ class CandidateProcessor:
             )
             if decision.status == "stale":
                 self._save_state(conn, case, "stale", decision.reason, now, clear=True)
+            elif (
+                decision.status == "eligible"
+                and decision.category == "outcome_checkin"
+                and getattr(self.config, "automatic_post_event_outcome_checkin", False)
+                and not case["followup_id"]
+            ):
+                self._consider(conn, scope, state, case, fact, now, allow_reclassify=True)
         if len(rows) == SWEEP_SIZE:
             state["proposed_sweep_cursor"] = rows[-1]["id"]
             state["proposed_reval_at"] = utc_now(now)

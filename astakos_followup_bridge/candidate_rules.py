@@ -376,7 +376,8 @@ def owner_checkin_allowed(structured):
 def project_structure(raw):
     """Discard unrelated private structured fields before candidate classification."""
     keys = {"category", "kind", "type", "status", "state", "assertion", "modality",
-            "requires_preparation", "acknowledged", "episode_key", "timezone", "end_at"} | NON_ASSERTIONS
+            "requires_preparation", "acknowledged", "notification_suppressed", "episode_key",
+            "timezone", "end_at"} | NON_ASSERTIONS
     keys |= {path for path, _, _ in SCHEDULE_FIELDS if "." not in path}
 
     def fields(mapping):
@@ -385,6 +386,13 @@ def project_structure(raw):
         if "responsibility" in mapping:
             value = mapping["responsibility"]
             result["responsibility"] = value if isinstance(value, str) and value in {"owner", "agent", "unknown"} else "unknown"
+        if isinstance(mapping.get("dedup_lineage_episode_keys"), list):
+            safe_eps = [
+                ep for ep in mapping["dedup_lineage_episode_keys"][:8]
+                if isinstance(ep, str) and SAFE_ID.fullmatch(ep) and not contains_secret(ep)
+            ]
+            if safe_eps:
+                result["dedup_lineage_episode_keys"] = safe_eps
         return result
 
     selected = fields(raw)
@@ -671,6 +679,8 @@ def classify(
                         "ambiguous_status" if status else "missing_pending_status", category, trigger, episode=episode)
     if not owner_checkin_allowed(structured):
         return Decision("rejected", "not_owner_responsibility", category, trigger, episode=episode)
+    if data.get("notification_suppressed") is True:
+        return Decision("resolved", "owner_suppressed", category, trigger, episode=episode)
     if data.get("acknowledged") is True and not any(data.get(k) is not None for k in ("check_at", "recheck_at")):
         return Decision("resolved", "response_acknowledged", category, trigger, episode=episode)
     if category == OUTCOME_CHECKIN:
