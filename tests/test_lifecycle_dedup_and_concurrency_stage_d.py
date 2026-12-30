@@ -306,6 +306,21 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                 proc_cron = CandidateProcessor(config, cron_ctx, br_store, ro, clock=lambda: now + timedelta(minutes=1))
                 proc_cron.tick()
                 with br_store._lock:
+                    prior = br_store._conn.execute(
+                        "SELECT id FROM followups WHERE bound_fact_id = ?", (fa,),
+                    ).fetchone()
+                if prior is None:
+                    seeded = br_store.create_followup(
+                        ctx=tg_ctx, fact_id=fa, astakos_client=ro, title="Renew sub",
+                        trigger_kind="scheduled_recheck", next_eval_at=(now + timedelta(hours=1)).isoformat(),
+                        delivery_channel="telegram", condition={"category": "task"}, max_sends=1, now=now,
+                    )
+                    self.assertEqual(seeded["status"], "created", seeded)
+                    prior_id = seeded["id"]
+                else:
+                    prior_id = prior["id"]
+                with br_store._lock:
+                    br_store._conn.execute("UPDATE followups SET sends_count = 1 WHERE id = ?", (prior_id,))
                     br_store._conn.execute(
                         "UPDATE candidate_cases SET decision='suppressed', reason='owner_cancelled', followup_id=NULL WHERE source_fact_id=?",
                         (fa,),
@@ -343,6 +358,7 @@ class TestDedupLineageSuppressionStageD(unittest.TestCase):
                         ).fetchall()]
 
                 before = counters()
+                self.assertEqual({fid: sent for fid, sent, _ in before}.get(prior_id), 1)
                 db_path = br_store.db_path
                 br_store.close()
                 br_store = BridgeStore(db_path, astakos_client=ro)
