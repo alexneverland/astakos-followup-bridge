@@ -29,12 +29,13 @@ _AUTO_EXPIRED_CLOSE_REASONS = frozenset({
 LEVELS = {"detect": 1, "create": 2, "enroll": 3}
 CHANGE_ACTIONS = {
     "ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET",
-    "ARCHIVE", "ARCHIVE_EXPIRED_SLOT", "REVOKE",
+    "ARCHIVE", "ARCHIVE_EXPIRED_SLOT", "ARCHIVE_UNCONFIRMED", "DEDUP_SUPERSEDE", "REVOKE",
     "FEEDBACK_HELPFUL", "FEEDBACK_OUTDATED",
 }
 NON_AUTO_ACTIVATE_STATUSES = frozenset({"proposed", "blocked", "needs_recheck", "needs_rebind_review"})
 PAGE_SIZE = 50
 SWEEP_SIZE = 25
+PROPOSED_REVAL_INTERVAL_SECONDS = 3600
 TERMINAL_LINEAGE_REPAIR = 1
 
 
@@ -424,6 +425,10 @@ class CandidateProcessor:
                 if terminal_drift is not None:
                     state["sweep"] = ""
                     self._sweep(conn, scope, state, now)
+            # Time-based re-evaluation of proposed candidates independent of Memory mutation_seq.
+            prop_due = _instant(state.get("proposed_reval_at"))
+            if state.get("proposed_sweep_cursor") or prop_due is None or now >= prop_due:
+                self._sweep_proposed_staleness(conn, scope, state, now)
             self.config.links()
             if self.policy_loader and _signature(self.policy_loader()) != state["signature"]:
                 raise PermissionError("candidate_policy_changed")
@@ -1775,6 +1780,42 @@ class CandidateProcessor:
                 self._repair_terminal_binding(conn, scope, state, case, bound, now)
         state["sweep_pending"] = len(rows) == SWEEP_SIZE
         state["sweep"] = rows[-1]["id"] if state["sweep_pending"] else ""
+
+    def _sweep_proposed_staleness(self, conn, scope, state, now):
+        """Bounded, clock-driven staleness re-evaluation for proposed cases (0 LLM calls)."""
+        from datetime import timedelta
+
+        cursor = str(state.get("proposed_sweep_cursor") or "")
+        rows = conn.execute(
+            """SELECT * FROM candidate_cases
+               WHERE scope=? AND id>? AND decision='proposed' AND reason!='ambiguous_lineage'
+               ORDER BY id LIMIT ?""",
+            (self.scope_id, cursor, SWEEP_SIZE),
+        ).fetchall()
+        policy = self.config.automatic
+        for case in rows:
+            fact = self._fact(scope, case["source_fact_id"])
+            if fact is None or fact["status"] in {"forgotten", "archived"}:
+                self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+                continue
+            if fact["status"] == "revoked":
+                self._revoke_case_and_managed_followup(conn, scope, state, case, now, reason="source_revoked")
+                continue
+            if fact["status"] != "active":
+                continue
+            decision = classify(
+                fact, policy.recheck_hours, now,
+                event_recheck_cutoff=policy.event_recheck_cutoff,
+                gate_policy=self.gate_policy,
+            )
+            if decision.status == "stale":
+                self._save_state(conn, case, "stale", decision.reason, now, clear=True)
+        if len(rows) == SWEEP_SIZE:
+            state["proposed_sweep_cursor"] = rows[-1]["id"]
+            state["proposed_reval_at"] = utc_now(now)
+        else:
+            state.pop("proposed_sweep_cursor", None)
+            state["proposed_reval_at"] = utc_now(now + timedelta(seconds=PROPOSED_REVAL_INTERVAL_SECONDS))
 
 
 def reviewable_candidate_ids(config, store):
