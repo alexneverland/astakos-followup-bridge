@@ -44,3 +44,19 @@ Use `/bridge live off` and `/bridge auto off` for the corresponding grants. Paus
 The release's manual layout assembles the Python package beside the plugin entrypoint. Installing only the integration subdirectory is insufficient. A clean catalog-compatible distribution and documented public API migration remain future work.
 
 The development branch also contains a repository-root manifest and entrypoint for distribution validation. They are kept in parity with the manual deployment files. The root is not yet a supported one-command installer: manual script provisioning and the consent steps above are still required.
+
+
+## Lifecycle suppression and legacy rollback
+
+Memory lifecycle deduplication can preserve suppression and lifetime episode
+lineage without recording owner acknowledgment. Bridge v0.1.0-rc.9 can
+recognize those fields and decline enrollment or rearming.
+
+Before switching to Bridge v0.1.0-rc.8, stop every Gateway, Memory, Bridge and
+Explorer writer. Follow the [Memory lifecycle downgrade
+gate](https://github.com/alexneverland/astakos-memory/blob/main/docs/BACKUP-AND-ROLLBACK.md#legacy-lifecycle-downgrade-gate)
+using the newer Memory installer and the current checkpointed database. Exit
+code 2 blocks the downgrade. Keep the suppression-capable Bridge code when
+blocked. Retain the current SQLite files, consent and lifetime send counters
+during a compatible code-only rollback. Switching to an earlier database copy
+would discard newer delivery history.
