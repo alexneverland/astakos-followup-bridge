@@ -44,6 +44,7 @@ class Companion:
     lifecycle_cleanup: LifecycleCleanupPolicy = field(default_factory=LifecycleCleanupPolicy)
     date_format: Optional[str] = None
     automatic_post_event_outcome_checkin: bool = False
+    automatic_adaptive_outcome_checkin: bool = False
 
     @classmethod
     def load(cls, home: Path, read_setting) -> "Companion":
@@ -63,6 +64,7 @@ class Companion:
         details = read_setting("show_notification_details", False)
         questions = read_setting("show_notification_questions", False)
         post_event_checkin = read_setting("automatic_post_event_outcome_checkin", False)
+        adaptive_checkin = read_setting("automatic_adaptive_outcome_checkin", False)
         if (
             read_setting("shadow_mode", True) is not True
             or type(live) is not bool
@@ -70,6 +72,7 @@ class Companion:
             or type(details) is not bool
             or type(questions) is not bool
             or type(post_event_checkin) is not bool
+            or type(adaptive_checkin) is not bool
             or (questions and not details)
             or (details and channel != "telegram")
             or ((live or continuous) and channel != "telegram")
@@ -107,7 +110,7 @@ class Companion:
         config = cls(
             Path(home).resolve(), owner, channel, recipient, language, cron_enabled, automatic,
             gate_policy, live, continuous, details, questions, lifecycle_cleanup, date_format,
-            post_event_checkin,
+            post_event_checkin, adaptive_checkin,
         )
         config.links()
         return config
@@ -202,6 +205,8 @@ class Companion:
             policy += (("date-format", self.date_format),)
         if self.automatic_post_event_outcome_checkin:
             policy += ("post-event-outcome-checkin-v1",)
+        if self.automatic_adaptive_outcome_checkin:
+            policy += ("adaptive-outcome-checkin-v1",)
         return hashlib.sha256(repr(policy).encode()).hexdigest()
 
     def _live_permit(self, store: BridgeStore) -> str:

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
+import math
 import re
 from typing import Mapping
 import unicodedata
@@ -13,6 +14,8 @@ from .structured_rules import extract_json_path
 
 OUTCOME_CHECKIN = "outcome_checkin"
 OUTCOME_CHECKIN_WINDOW = timedelta(hours=48)
+CHECKIN_DELAY_HOURS_MIN = 1
+CHECKIN_DELAY_HOURS_MAX = 48
 
 CATEGORIES = {
     "reply": ("Waiting for a reply", "Αναμονή απάντησης", "deadline_no_reply", 48),
@@ -378,6 +381,19 @@ def owner_checkin_allowed(structured):
     return not isinstance(env, dict) or "responsibility" not in env or env["responsibility"] == "owner"
 
 
+def valid_checkin_delay_hours(value):
+    """Return integer delay hours within [1, 48], or None when absent/invalid."""
+    if type(value) is bool or value is None:
+        return None
+    if isinstance(value, int):
+        hours = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        hours = int(value)
+    else:
+        return None
+    return hours if CHECKIN_DELAY_HOURS_MIN <= hours <= CHECKIN_DELAY_HOURS_MAX else None
+
+
 def project_structure(raw):
     """Discard unrelated private structured fields before candidate classification."""
     keys = {"category", "kind", "type", "status", "state", "assertion", "modality",
@@ -391,6 +407,10 @@ def project_structure(raw):
         if "responsibility" in mapping:
             value = mapping["responsibility"]
             result["responsibility"] = value if isinstance(value, str) and value in {"owner", "agent", "unknown"} else "unknown"
+        if "checkin_delay_hours" in mapping:
+            delay = valid_checkin_delay_hours(mapping["checkin_delay_hours"])
+            if delay is not None:
+                result["checkin_delay_hours"] = delay
         if isinstance(mapping.get("dedup_lineage_episode_keys"), list):
             safe_eps = [
                 ep for ep in mapping["dedup_lineage_episode_keys"][:8]
@@ -581,7 +601,7 @@ def candidate_groups(structured):
     return groups
 
 
-def _outcome_checkin(fact, data, now, hours, episode, gate_policy):
+def _outcome_checkin(fact, data, now, hours, episode, gate_policy, *, adaptive_outcome_checkin=False):
     _, _, trigger, _ = CATEGORIES[OUTCOME_CHECKIN]
 
     def held(status, reason):
@@ -617,8 +637,13 @@ def _outcome_checkin(fact, data, now, hours, episode, gate_policy):
     valid_until = _instant(fact.get("valid_until"))
     if fact.get("valid_until") and valid_until is None:
         return held("proposed", "clarify_time")
+    suggested_hours = (
+        valid_checkin_delay_hours(data.get("checkin_delay_hours"))
+        if adaptive_outcome_checkin else None
+    )
+    effective_hours = suggested_hours if suggested_hours is not None else hours
     try:
-        due = anchor + timedelta(hours=hours)
+        due = anchor + timedelta(hours=effective_hours)
         expiry = due + OUTCOME_CHECKIN_WINDOW
     except OverflowError:
         return held("proposed", "clarify_time")
@@ -644,6 +669,7 @@ def classify(
     event_recheck_cutoff=DEFAULT_EVENT_RECHECK_CUTOFF,
     gate_policy=None,
     post_event_outcome_checkin=False,
+    adaptive_outcome_checkin=False,
 ):
     """Use versioned/legacy structured fields. Fact prose and validity are never mined for deadlines."""
     if fact.get("source_veto"):
@@ -689,7 +715,10 @@ def classify(
     if data.get("acknowledged") is True and not any(data.get(k) is not None for k in ("check_at", "recheck_at")):
         return Decision("resolved", "response_acknowledged", category, trigger, episode=episode)
     if category == OUTCOME_CHECKIN:
-        return _outcome_checkin(fact, data, now, recheck_hours.get(category), episode, gate_policy)
+        return _outcome_checkin(
+            fact, data, now, recheck_hours.get(category), episode, gate_policy,
+            adaptive_outcome_checkin=adaptive_outcome_checkin,
+        )
     if category == "appointment" and data.get("requires_preparation") is not True:
         # A versioned, explicitly owner-facing scheduled appointment is a real
         # attendance obligation even when no preparation is needed. A legacy
@@ -739,8 +768,12 @@ def classify(
                 "start_at": start_date,
                 **({"end_at": end_raw} if end_raw is not None else {}),
                 **({"timezone": zone_name} if zone_name is not None else {}),
+                **({"checkin_delay_hours": data["checkin_delay_hours"]} if "checkin_delay_hours" in data else {}),
             }
-            checkin_dec = _outcome_checkin(fact, checkin_data, now, recheck_hours.get(OUTCOME_CHECKIN), episode, gate_policy)
+            checkin_dec = _outcome_checkin(
+                fact, checkin_data, now, recheck_hours.get(OUTCOME_CHECKIN), episode, gate_policy,
+                adaptive_outcome_checkin=adaptive_outcome_checkin,
+            )
             if checkin_dec.status == "eligible":
                 return checkin_dec
         gate_key = (

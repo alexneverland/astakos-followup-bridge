@@ -84,6 +84,8 @@ def _signature(config):
         fields.append({"gate": [gate.timezone, gate.quiet_start_hour, gate.quiet_end_hour]})
     if getattr(config, "automatic_post_event_outcome_checkin", False):
         fields.append("post-event-outcome-checkin-v1")
+    if getattr(config, "automatic_adaptive_outcome_checkin", False):
+        fields.append("adaptive-outcome-checkin-v1")
     return fingerprint(fields)
 
 
@@ -521,6 +523,7 @@ class CandidateProcessor:
             event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
             gate_policy=self.gate_policy,
             post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
+            adaptive_outcome_checkin=bool(getattr(self.config, "automatic_adaptive_outcome_checkin", False)),
         )
         if (decision.status != "resolved"
                 or action != ("completed" if decision.reason in {"confirmed_completion", "response_acknowledged"} else "cancelled")):
@@ -786,6 +789,7 @@ class CandidateProcessor:
             now,
             event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
             gate_policy=self.gate_policy,
+            adaptive_outcome_checkin=bool(getattr(self.config, "automatic_adaptive_outcome_checkin", False)),
         )
         return alt if alt.status == "eligible" and alt.next_at else decision
 
@@ -1193,6 +1197,7 @@ class CandidateProcessor:
                     event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
                     gate_policy=self.gate_policy,
                     post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
+                    adaptive_outcome_checkin=bool(getattr(self.config, "automatic_adaptive_outcome_checkin", False)),
                 ).status != "stale"
             ):
                 raise RuntimeError("candidate_close_deferred")
@@ -1426,6 +1431,7 @@ class CandidateProcessor:
             event_recheck_cutoff=policy.event_recheck_cutoff,
             gate_policy=self.gate_policy,
             post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
+            adaptive_outcome_checkin=bool(getattr(self.config, "automatic_adaptive_outcome_checkin", False)),
         )
         parents, ambiguous = self._resolve_parents(conn, scope, fact, now)
         if ambiguous:
@@ -1774,6 +1780,7 @@ class CandidateProcessor:
             event_recheck_cutoff=self.config.automatic.event_recheck_cutoff,
             gate_policy=self.gate_policy,
             post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
+            adaptive_outcome_checkin=bool(getattr(self.config, "automatic_adaptive_outcome_checkin", False)),
         )
         if decision.status != "resolved" and not (
             case["policy_epoch"] == state["epoch"]
@@ -1924,6 +1931,7 @@ class CandidateProcessor:
                 event_recheck_cutoff=policy.event_recheck_cutoff,
                 gate_policy=self.gate_policy,
                 post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
+                adaptive_outcome_checkin=bool(getattr(self.config, "automatic_adaptive_outcome_checkin", False)),
             )
             if decision.status == "stale":
                 self._save_state(conn, case, "stale", decision.reason, now, clear=True)
