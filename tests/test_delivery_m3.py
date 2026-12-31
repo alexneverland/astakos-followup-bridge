@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
@@ -279,6 +280,27 @@ class M3SendGateAndDeliveryTests(unittest.TestCase):
             transport=transport,
             live_delivery_enabled=live_delivery_enabled,
         )
+
+    def test_explicit_memory_suppression_fences_new_and_existing_manual_delivery(self) -> None:
+        fact, followup = self._add_fact_and_followup(slot_key="m3.explicit-suppression")
+        snap = self.ro.get_fact_lineage_snapshot(fact, self.bctx_tg, delivery_channel="telegram")
+        runner = self._make_runner()
+        self.assertTrue(runner.verifier.verify(followup, ctx=self.bctx_tg, now=self.now, require_lease=False).ok)
+
+        # Simulate a current binding made by a previous version before it checked suppression.
+        snap["structured_value"] = {"followup_v1": {"notification_suppressed": True}}
+        with patch.object(self.ro, "get_fact_lineage_snapshot", return_value=snap):
+            preview = runner.run_shadow(ctx=self.bctx_tg, now=self.now)
+        self.assertEqual(preview.would_send_followup_ids, ())
+        self.assertEqual(preview.pre_send_rejected, {followup: "source_notification_suppressed"})
+
+        with patch.object(self.ro, "get_authorized_fact", return_value=snap):
+            create = self.store.create_followup(
+                ctx=self.bctx_tg, fact_id=fact, title="No rearm", trigger_kind="waiting_external",
+                next_eval_at=self.now.isoformat(), delivery_channel="telegram", now=self.now,
+            )
+        self.assertEqual(create, {"status": "rejected", "reason": "source_notification_suppressed"})
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM delivery_attempts").fetchone()[0], 0)
 
     # -- 1. Quiet hours, midnight boundaries & Europe/Athens DST ------------
 

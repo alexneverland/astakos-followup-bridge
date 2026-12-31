@@ -1483,6 +1483,11 @@ class BridgeStore:
         if not ok:
             return {"status": "rejected", "reason": reason}
 
+        from .candidate_rules import source_notification_suppressed
+
+        if source_notification_suppressed(verified_primary.get("structured_value")):
+            return {"status": "rejected", "reason": "source_notification_suppressed"}
+
         auth_id = str(verified_primary.get("id") or "").strip()
         raw_content = verified_primary.get("content")
         if not auth_id:

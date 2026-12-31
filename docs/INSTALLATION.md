@@ -1,13 +1,13 @@
-# Installation: v0.1.0-rc.9
+# Installation: v0.1.0-rc.10
 
 This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.19` recommended; `v0.2.0-rc.18` compatibility verified in CI; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 
-Check out the exact v0.1.0-rc.8 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
+Check out the exact v0.1.0-rc.10 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
 
 ```bash
-git clone --branch v0.1.0-rc.9 https://github.com/alexneverland/astakos-followup-bridge.git
+git clone --branch v0.1.0-rc.10 https://github.com/alexneverland/astakos-followup-bridge.git
 cd astakos-followup-bridge
 ```
 
@@ -37,7 +37,7 @@ When regular items are eligible, one due `outcome_checkin` can join the regular 
 
 ## 5. Stop or roll back
 
-Use `/bridge live off` and `/bridge auto off` for the corresponding grants. Pause only the Bridge job and disable its config ceilings for maintenance. Preserve its journal. Follow [rollback instructions](M4_ROLLOUT.md), accounting for current schema v6. Never overwrite another profile's data or remove the Autonomous job.
+Use `/bridge live off` and `/bridge auto off` for the corresponding grants. Pause only the Bridge job and disable its config ceilings for maintenance. Preserve its journal. Follow [rollback instructions](M4_ROLLOUT.md), accounting for current schema v6. Never overwrite another profile's data or remove the Autonomous job. After enabling verified automatic resolution in Memory, run the Memory lifecycle rollback gate before returning to rc.9 or earlier. Those versions cannot enforce explicit suppression on existing manual bindings. Keep the compatible Bridge and preserve live databases if the gate blocks the downgrade.
 
 ## Development vs installation
 
