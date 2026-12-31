@@ -4,6 +4,14 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.11] - 2026-12-31
+
+- Add opt-in deterministic adaptive scheduling for `outcome_checkin` follow-ups using validated `followup_v1.checkin_delay_hours` (`1..48` hours) after event end or observation, with automatic fallback to configured `automatic_recheck_hours.outcome_checkin`.
+- Gate adaptive delays behind `automatic_adaptive_outcome_checkin: false` by default on `Companion` (leaving `AutomaticPolicy` repr and existing `m5_policy`/`m6_live` consent fingerprints byte-identical when disabled; enabling appends `"adaptive-outcome-checkin-v1"` and requires fresh explicit owner consent).
+- Preserve quiet hours, DST handling, cooldown, validity expiry, suppression, non-revival of closed/suppressed items, lifetime send budgets, Schema v6, 6 tools, dependencies, and zero extra LLM calls.
+- Pair with Astakos Memory `v0.2.0-rc.22` (`a04cc0d2f8c339bdea7d5180c540c75091d1f396`; `v0.2.0-rc.18` compatibility retained in CI) and remain compatible with Explorer `v1.0.0-rc.4`.
+- Bridge PR #43 passed GitHub CI (10/10) and Codex code review (0 findings). Paired Hermes runtime verification passed 332 tests (and 41/41 Explorer compatibility tests).
+
 ## [0.1.0-rc.10] - 2026-12-31
 
 - Enforce explicit Memory source suppression when creating follow-ups and before delivery, including existing manual bindings.
