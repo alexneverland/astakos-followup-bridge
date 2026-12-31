@@ -1,4 +1,4 @@
-# Astakos Follow-up Bridge (`v0.1.0-rc.9`)
+# Astakos Follow-up Bridge (`v0.1.0-rc.10`)
 
 **Remember what matters. Follow up when it matters.**
 
@@ -24,7 +24,7 @@ flowchart LR
     H --> C
 ```
 
-Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live delivery](docs/M6_LIVE_DELIVERY.md) · [Security](SECURITY.md) · [Latest pre-release](https://github.com/alexneverland/astakos-followup-bridge/releases/tag/v0.1.0-rc.9)
+Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live delivery](docs/M6_LIVE_DELIVERY.md) · [Security](SECURITY.md) · [Latest pre-release](https://github.com/alexneverland/astakos-followup-bridge/releases/tag/v0.1.0-rc.10)
 
 Independent community pre-release. Not an official Nous Research product or an approved Marketplace listing. Live pilot verified on the maintainer's Hermes installation; continuous-mode dispatch was tested with mock transports. Real-world multi-send reliability remains under observation.
 
@@ -32,7 +32,7 @@ Bridge rc.10 honors explicit Memory notification suppression at creation and at 
 
 ## Before you install
 
-- Requires a compatible Hermes installation and the paired Astakos Memory `v0.2.0-rc.19` build (upgrade Memory before Bridge; `v0.2.0-rc.18` compatibility is retained and verified in CI; cron/shadow/slash-command operation remains schema-v3 compatible with `v0.2.0-beta.5`–`beta.9`, while Bridge agent write tools fail closed unless paired Memory `batch_confirmation` is installed). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.
+- Requires a compatible Hermes installation and the paired Astakos Memory `v0.2.0-rc.21` build (upgrade Memory before Bridge; `v0.2.0-rc.18` compatibility is retained and verified in CI; cron/shadow/slash-command operation remains schema-v3 compatible with `v0.2.0-beta.5`–`beta.9`, while Bridge agent write tools fail closed unless paired Memory `batch_confirmation` is installed). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.
 - Reads authorized structured facts and curator log entries from the Memory database; reads Autonomous state for overlap diagnostics if available. Writes its own local Bridge SQLite journal.
 - Eligible due previews may be sent to the configured Hermes inference provider. A live, explicitly consented SEND uses the Hermes CLI to deliver a bounded message to the verified owner's Telegram DM. Network delivery is not exactly-once; ambiguous outcomes are held rather than automatically retried.
 - The manual setup installs local script launchers and provisions a paused cron job; it does not install a daemon or start sending on its own. No external credential files are read directly by Bridge code; the current cron adapter delegates profile environment loading to Hermes. Current pre-releases use some internal Hermes APIs and are not yet catalog-ready.
