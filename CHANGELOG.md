@@ -4,6 +4,13 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.10] - 2026-12-31
+
+- Enforce explicit Memory source suppression when creating follow-ups and before delivery, including existing manual bindings.
+- Preserve the Bridge schema, consent fingerprint, delivery history, counts and uncertain-delivery quarantine.
+- Pair with Memory v0.2.0-rc.21 and Explorer v1.0.0-rc.4. Keep a suppression-capable Bridge when the [rollback gate](docs/INSTALLATION.md#lifecycle-suppression-and-legacy-rollback) blocks a downgrade.
+- [Bridge PR #41](https://github.com/alexneverland/astakos-followup-bridge/pull/41) passed GitHub CI and Codex review. The paired Hermes run passed 327 tests.
+
 ## [0.1.0-rc.9] - 2026-12-30
 
 Follow-up Lifecycle Management compatibility, stale proposal expiry, opt-in post-event check-ins, and duplicate-lineage delivery safety (PR #38, merged at `b05dde8`), paired with Astakos Memory `v0.2.0-rc.19` (`46ca50ab5bc2b754c7a8ac47f079fb3c9a24a195`; `v0.2.0-rc.18` compatibility verified in CI) and Astakos Memory Explorer `v1.0.0-rc.3`. Schema v6, 6 tools, dependencies, and LLM invocation budget unchanged.
