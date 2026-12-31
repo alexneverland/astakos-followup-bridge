@@ -28,6 +28,8 @@ Start here: [Installation and setup](docs/INSTALLATION.md) · [Consent and live 
 
 Independent community pre-release. Not an official Nous Research product or an approved Marketplace listing. Live pilot verified on the maintainer's Hermes installation; continuous-mode dispatch was tested with mock transports. Real-world multi-send reliability remains under observation.
 
+Bridge rc.10 honors explicit Memory notification suppression at creation and at the final send check, including manual bindings. It preserves current consent, delivery history and quarantined attempts. Memory's verified automatic resolution mode requires this fence when Bridge is installed.
+
 ## Before you install
 
 - Requires a compatible Hermes installation and the paired Astakos Memory `v0.2.0-rc.19` build (upgrade Memory before Bridge; `v0.2.0-rc.18` compatibility is retained and verified in CI; cron/shadow/slash-command operation remains schema-v3 compatible with `v0.2.0-beta.5`–`beta.9`, while Bridge agent write tools fail closed unless paired Memory `batch_confirmation` is installed). Default operation is shadow-only; no automatic outgoing message is authorized by installation alone.

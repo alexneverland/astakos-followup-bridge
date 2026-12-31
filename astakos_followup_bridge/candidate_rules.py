@@ -365,6 +365,11 @@ def source_veto(value):
     ))
 
 
+def source_notification_suppressed(structured):
+    envelope = structured.get("followup_v1") if isinstance(structured, Mapping) else None
+    return isinstance(envelope, Mapping) and envelope.get("notification_suppressed") is True
+
+
 def owner_checkin_allowed(structured):
     """Legacy envelopes omit responsibility; explicit non-owner values fail closed."""
     if not isinstance(structured, dict):

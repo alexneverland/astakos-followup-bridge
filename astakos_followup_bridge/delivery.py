@@ -39,7 +39,7 @@ from .gate import (
     event_policy_expired,
 )
 from .renderer import NotificationRenderer, RenderedNotification, verified_notification_details
-from .candidate_rules import owner_checkin_allowed
+from .candidate_rules import owner_checkin_allowed, source_notification_suppressed
 from .secrets import contains_secret, redact_secrets, validate_transport_message_id
 from .structured_rules import evaluate_dependency_rule
 
@@ -695,6 +695,9 @@ class PreSendVerifier:
 
         # A current, explicitly agent-owned (or uncertain) source cannot
         # generate an owner-facing check-in, even for an existing enrollment.
+        if source_notification_suppressed(snap.get("structured_value")):
+            return PreSendCheckResult(ok=False, reason="source_notification_suppressed",
+                                      needs_reconciliation=True, followup=fu)
         if not owner_checkin_allowed(snap.get("structured_value")):
             return PreSendCheckResult(ok=False, reason="not_owner_responsibility",
                                       needs_reconciliation=True, followup=fu)
