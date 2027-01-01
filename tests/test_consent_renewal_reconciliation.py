@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import tempfile
 import unittest
 
@@ -243,6 +244,10 @@ class ConsentRenewalReconciliationTests(unittest.TestCase):
 
     def test_revoked_source_fact_cancels_stale_epoch_managed_followup(self):
         p = self._make_profile()
+        if not hasattr(p.memory, "revoke_fact"):
+            if os.environ.get("ASTAKOS_REQUIRE_PAIRED_MEMORY") == "1":
+                self.fail("Paired Memory must provide revoke_fact()")
+            self.skipTest("offline Memory fixture predates revoke_fact()")
         fid, before = self._create_enrolled_outcome_checkin(p)
 
         # Rotate epoch without running grant reconciliation first, then revoke source fact.
