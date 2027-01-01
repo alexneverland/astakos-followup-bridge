@@ -54,8 +54,8 @@ jobs:
 
   paired-memory-tests:
     env:
-      # Immutable Memory v0.2.0-rc.22 release (adaptive outcome check-in).
-      PAIRED_MEMORY_SHA: a04cc0d2f8c339bdea7d5180c540c75091d1f396
+      # Immutable Memory v0.2.0-rc.24 release.
+      PAIRED_MEMORY_SHA: 2c2ac2e72f6739277e9db4f15419a0383d5071ee
     strategy:
       fail-fast: false
       matrix:
