@@ -1,13 +1,13 @@
-# Installation: v0.1.0-rc.11
+# Installation: v0.1.0-rc.12
 
-This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14 and the paired Astakos Memory build (`v0.2.0-rc.22` recommended; `v0.2.0-rc.18` compatibility verified in CI; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`). Marketplace admission has not occurred; the release requires manual setup.
+This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14, the paired Astakos Memory build (`v0.2.0-rc.24` recommended; `v0.2.0-rc.18` compatibility verified in CI; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`), and Astakos Memory Explorer `v1.0.0-rc.6`. Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 
-Check out the exact v0.1.0-rc.11 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
+Check out the exact v0.1.0-rc.12 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
 
 ```bash
-git clone --branch v0.1.0-rc.11 https://github.com/alexneverland/astakos-followup-bridge.git
+git clone --branch v0.1.0-rc.12 https://github.com/alexneverland/astakos-followup-bridge.git
 cd astakos-followup-bridge
 ```
 
@@ -37,6 +37,17 @@ To enable natural post-event and ongoing-situation check-ins (including the stan
 When regular items are eligible, one due `outcome_checkin` can join the regular review batch. When no regular item is eligible, due `outcome_checkin` items run through the deterministic zero-LLM standalone path (`batch.deterministic = true`, rejecting mixed batches fail-closed) with zero extra LLM calls, while preserving `SendGate` (quiet hours, cooldown, `max_batch_size`, 48-hour `event_policy_expiry` window, `max_sends=1`, `LIFETIME_MAX_SENDS`), M6 grant rotation, M3 reservations, the 10-point `PreSendVerifier`, and `uncertain_sent` quarantine.
 
 ## 5. Stop or roll back
+
+### Safe upgrade sequence for already-confirmed commitments after consent-epoch reconciliation
+
+Bridge `v0.1.0-rc.12` reconciles eligible active M5 follow-ups whose stored `bridge_m5_grant` belongs to an older consent epoch. If an already-confirmed commitment is still `active`/`committed` in Memory with a past-due `next_eval_at_utc`, reconciling its grant on the first `rc.12` tick can cause `ReviewQueue.wake()` to surface it as an overdue review and queue a notification.
+
+When upgrading with any such commitment (requires separate explicit owner approval before any production change):
+
+1. Pause the Bridge cron job and create consistent backups of both SQLite databases.
+2. Upgrade Astakos Memory (`v0.2.0-rc.24`), Follow-up Bridge (`v0.1.0-rc.12`), and Memory Explorer (`v1.0.0-rc.6`).
+3. Before resuming Bridge cron, resolve the already-confirmed commitment via an authorized, owner-approved Memory update (`status=completed`, `verification_state=user_confirmed`) — never directly edit SQLite or fabricate receipts.
+4. Resume the Bridge cron job so the first `rc.12` tick transitions the follow-up cleanly to `completed` / `confirmed_completion` with zero notification.
 
 Use `/bridge live off` and `/bridge auto off` for the corresponding grants. Pause only the Bridge job and disable its config ceilings for maintenance. Preserve its journal. Follow [rollback instructions](M4_ROLLOUT.md), accounting for current schema v6. Never overwrite another profile's data or remove the Autonomous job. After enabling verified automatic resolution in Memory, run the Memory lifecycle rollback gate before returning to rc.9 or earlier. Those versions cannot enforce explicit suppression on existing manual bindings. Keep the compatible Bridge and preserve live databases if the gate blocks the downgrade.
 

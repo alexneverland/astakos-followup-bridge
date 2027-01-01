@@ -4,6 +4,13 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.12] - 2027-01-01
+
+- Add bounded, deterministic consent-renewal grant reconciliation in `candidates.py` and `bridge_store.py` so eligible active M5 follow-ups are no longer silently orphaned after legitimate owner policy-epoch renewals ([PR #45](https://github.com/alexneverland/astakos-followup-bridge/pull/45)), preserving follow-up identity, schedule, deadlines, lifetime send budgets, suppression, authorization boundaries, and `uncertain_sent` quarantine without requiring a new Memory revision or an LLM call.
+- Pair with Astakos Memory `v0.2.0-rc.24` (`v0.2.0-rc.18` compatibility retained in CI) and Astakos Memory Explorer `v1.0.0-rc.6` (Schema v6, 6 tools, zero extra LLM calls).
+- Document the safe deployment sequence for already-confirmed commitments whose grant binding is reconciled (pause Bridge cron, upgrade, resolve confirmed facts via separate owner-approved Memory update, then resume Bridge cron so the first tick closes as `confirmed_completion` with zero overdue notification).
+- Future improvement documented (not implemented yet): explicit capability-based compatibility negotiation between Memory, Bridge, and Explorer so compatible Bridge releases do not repeatedly require hardcoded version allowlist updates.
+
 ## [0.1.0-rc.11] - 2026-12-31
 
 - Add opt-in deterministic adaptive scheduling for `outcome_checkin` follow-ups using validated `followup_v1.checkin_delay_hours` (`1..48` hours) after event end or observation, with automatic fallback to configured `automatic_recheck_hours.outcome_checkin`.
