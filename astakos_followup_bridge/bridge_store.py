@@ -2137,10 +2137,20 @@ class BridgeStore:
         astakos_client: Optional[AstakosReadOnlyClient] = None,
         _candidate_transaction: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
+        is_grant_reconcile = (
+            event_type == "CANDIDATE_GRANT_RECONCILED"
+            and condition is not None
+            and expected_status is not None
+            and new_status == expected_status
+            and new_status in {"active", "snoozed", "needs_recheck"}
+            and next_eval_at_utc is None
+            and deadline_utc is None
+            and not clear_deadline
+        )
         if _candidate_transaction is not None and (
             _candidate_transaction is not self._conn or not self._conn.in_transaction
             or actor != "m5_policy" or not ctx.scheduled_review_only
-            or new_status not in {"completed", "cancelled", "expired", "needs_recheck"}
+            or (new_status not in {"completed", "cancelled", "expired", "needs_recheck"} and not is_grant_reconcile)
         ):
             raise RuntimeError("invalid_candidate_transaction")
         if condition is not None and (_candidate_transaction is None or scheduled_review is not None):
@@ -2262,6 +2272,12 @@ class BridgeStore:
                 enroll_cond["bridge_m4_review"] = scheduled_review
                 enroll_cond["bridge_m4_enrollment"] = cur["state_version"] + 1
             condition_changed = cond_obj is not None and cond_obj != json.loads(cur["condition_json"])
+            if is_grant_reconcile:
+                old_cond_obj = json.loads(cur["condition_json"])
+                old_rest = {k: v for k, v in old_cond_obj.items() if k not in {"bridge_m5_grant", "bridge_m4_review"}}
+                new_rest = {k: v for k, v in (cond_obj or {}).items() if k not in {"bridge_m5_grant", "bridge_m4_review"}}
+                if old_rest != new_rest or not str((cond_obj or {}).get("bridge_m5_grant") or "").strip():
+                    raise RuntimeError("invalid_candidate_transaction")
             if old_status == new_status and not (
                 schedule_changed or record_event_if_same_status or enrollment_changed or condition_changed
             ):

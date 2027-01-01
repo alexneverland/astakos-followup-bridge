@@ -403,6 +403,15 @@ class CandidateProcessor:
                         fresh_active_in_tick=fresh_active_in_tick,
                     )
             self._reclassify_upgraded(conn, scope, state, now)
+            if (
+                state["level"] >= LEVELS["create"]
+                and grant
+                and (
+                    state.get("grant_reconcile_epoch") != state["epoch"]
+                    or state.get("grant_reconcile_cursor")
+                )
+            ):
+                self._reconcile_renewed_grants(conn, scope, state, now)
             if state.get("terminal_lineage_repair") != TERMINAL_LINEAGE_REPAIR:
                 # Resume a bounded sweep of already tracked cases after upgrading.
                 state["terminal_lineage_repair"] = TERMINAL_LINEAGE_REPAIR
@@ -1337,14 +1346,19 @@ class CandidateProcessor:
     def _revoke_case_and_managed_followup(self, conn, scope, state, case, now, *, reason="source_revoked"):
         if case is None:
             return
-        if case["followup_id"] and case["policy_epoch"] == state["epoch"]:
+        if case["followup_id"]:
             bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
             if bound is not None and bound["status"] in OPEN_STATUSES:
-                managed = json.loads(bound["condition_json"] or "{}").get("bridge_m5_grant") == scope.grant
+                managed = (
+                    _is_scope_m5_managed(bound, scope)
+                    if state["level"] >= LEVELS["create"]
+                    else json.loads(bound["condition_json"] or "{}").get("bridge_m5_grant") == scope.grant
+                )
                 if managed and bound["status"] != "uncertain_sent":
-                    fu_ctx = replace(scope.ctx, review_dependency_ids=frozenset({bound["id"]}))
+                    fu_ctx = _managed_fu_ctx(scope, bound)
                     if (
-                        can_access_followup(fu_ctx, dict(bound))[0]
+                        fu_ctx is not None
+                        and can_access_followup(fu_ctx, dict(bound))[0]
                         and not self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx)
                     ):
                         res = self.store.transition_status(
@@ -1365,6 +1379,276 @@ class CandidateProcessor:
                         self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
         if case["decision"] != "suppressed":
             self._save_state(conn, case, "revoked", reason, now, clear=True)
+
+    def _lineage_block_state(self, conn, case, bound, fact, decision):
+        """Enforce suppression, uncertain-delivery quarantine, and lifetime send budget across dedup lineage."""
+        lineage_suppressed_reason = None
+        lineage_uncertain = False
+        other_lineage_sends = 0
+        raw_env = (fact.get("structured") or {}).get("followup_v1")
+        lineage_eps = raw_env.get("dedup_lineage_episode_keys") if isinstance(raw_env, dict) else None
+        if isinstance(lineage_eps, list):
+            cats = tuple(
+                dict.fromkeys(
+                    c for c in (decision.category, "appointment", "task", "commitment", "outcome_checkin") if c
+                )
+            )
+            lineage_keys = list(
+                dict.fromkeys(
+                    fingerprint([cat, ep])
+                    for ep in lineage_eps[:8]
+                    if isinstance(ep, str) and SAFE_ID.fullmatch(ep)
+                    for cat in cats
+                )
+            )
+            if lineage_keys:
+                lph = ",".join("?" for _ in lineage_keys)
+                lcases = conn.execute(
+                    f"SELECT id, decision, reason, followup_id FROM candidate_cases WHERE scope=? AND case_key IN ({lph})",
+                    (self.scope_id, *lineage_keys),
+                ).fetchall()
+                for lc in lcases:
+                    if case is not None and lc["id"] == case["id"]:
+                        continue
+                    if (
+                        lineage_suppressed_reason is None
+                        and lc["decision"] == "suppressed"
+                        and lc["reason"] in {"owner_cancelled", "owner_dismissed", "owner_suppressed"}
+                    ):
+                        lineage_suppressed_reason = lc["reason"]
+                    if lc["followup_id"]:
+                        if bound is not None and lc["followup_id"] == bound["id"]:
+                            continue
+                        lfu = conn.execute(
+                            "SELECT id, status, sends_count FROM followups WHERE id=?", (lc["followup_id"],)
+                        ).fetchone()
+                        if lfu is not None:
+                            if lfu["status"] == "cancelled" and lineage_suppressed_reason is None:
+                                lineage_suppressed_reason = "owner_cancelled"
+                            if lfu["status"] == "uncertain_sent":
+                                lineage_uncertain = True
+                            else:
+                                att_unc = conn.execute(
+                                    "SELECT 1 FROM delivery_attempts WHERE followup_id=? AND status IN ('claimed','uncertain') LIMIT 1",
+                                    (lfu["id"],),
+                                ).fetchone()
+                                if att_unc is not None:
+                                    lineage_uncertain = True
+                            other_lineage_sends += int(lfu["sends_count"] or 0)
+
+        lineage_block_reason = lineage_suppressed_reason or (
+            "lineage_uncertain_delivery"
+            if lineage_uncertain
+            else ("lineage_budget_exhausted" if other_lineage_sends >= 1 else None)
+        )
+        return lineage_suppressed_reason, lineage_uncertain, other_lineage_sends, lineage_block_reason
+
+    def _reconcile_renewed_grants(self, conn, scope, state, now):
+        """Deterministically reconcile eligible active M5 follow-ups after valid consent epoch renewal.
+
+        Preserves follow-up ID, schedule, lifetime send budget, suppression, and quarantine state.
+        Makes zero LLM calls and never requires a new Memory revision.
+        """
+        if state["level"] < LEVELS["create"] or not scope.grant:
+            return
+        cursor = str(state.get("grant_reconcile_cursor") or "")
+        rows = conn.execute(
+            """SELECT c.* FROM candidate_cases c
+               JOIN followups f ON f.id = c.followup_id
+               WHERE c.scope = ?
+                 AND c.id > ?
+                 AND c.decision IN ('accepted', 'enrolled')
+                 AND f.status IN ('active', 'snoozed', 'needs_recheck')
+                 AND (c.policy_epoch < ? OR COALESCE(json_extract(f.condition_json, '$.bridge_m5_grant'), '') != ?)
+               ORDER BY c.id LIMIT ?""",
+            (self.scope_id, cursor, state["epoch"], scope.grant, SWEEP_SIZE),
+        ).fetchall()
+        policy = self.config.automatic
+        ts = utc_now(now)
+        had_deferred = False
+
+        for case in rows:
+            bound = conn.execute("SELECT * FROM followups WHERE id=?", (case["followup_id"],)).fetchone()
+            if (
+                bound is None
+                or bound["status"] not in {"active", "snoozed", "needs_recheck"}
+                or not _is_scope_m5_managed(bound, scope)
+            ):
+                continue
+            fu_ctx = _managed_fu_ctx(scope, bound)
+            if fu_ctx is None or not can_access_followup(fu_ctx, dict(bound))[0]:
+                continue
+            if self.store.has_pending_restore_divergence(bound["id"], ctx=fu_ctx):
+                had_deferred = True
+                continue
+            fact = self._fact(scope, case["source_fact_id"])
+            if fact is None:
+                unscoped_probe = (
+                    self._fact(scope, case["source_fact_id"], allow_unscoped_lineage=True)
+                    if not scope.include_unscoped
+                    else None
+                )
+                if unscoped_probe is None or unscoped_probe["status"] in {"forgotten", "archived"}:
+                    self._save_state(conn, case, "revoked", "source_unavailable", now, clear=True)
+                continue
+            if fact["status"] == "revoked":
+                self._revoke_case_and_managed_followup(conn, scope, state, case, now, reason="source_revoked")
+                continue
+            if fact["status"] == "superseded":
+                state["sweep_pending"] = True
+                continue
+            if fact["status"] != "active" or not is_interval_current(fact["valid_from"], fact["valid_until"], now):
+                self._expire_or_hold_invalid(conn, scope, state, case, fact, now)
+                continue
+            if (
+                bound["bound_fact_id"] != fact["id"]
+                or int(bound["bound_revision"]) != int(fact["revision"])
+            ):
+                continue
+
+            decision = classify(
+                fact,
+                policy.recheck_hours,
+                now,
+                event_recheck_cutoff=policy.event_recheck_cutoff,
+                gate_policy=self.gate_policy,
+                post_event_outcome_checkin=bool(getattr(self.config, "automatic_post_event_outcome_checkin", False)),
+                adaptive_outcome_checkin=bool(getattr(self.config, "automatic_adaptive_outcome_checkin", False)),
+            )
+            _, _, _, lineage_block_reason = self._lineage_block_state(conn, case, bound, fact, decision)
+            if lineage_block_reason is not None:
+                res = self.store.transition_status(
+                    bound["id"],
+                    "expired",
+                    ctx=fu_ctx,
+                    actor="m5_policy",
+                    respect_active_lease=True,
+                    expected_bound_fact_id=bound["bound_fact_id"],
+                    expected_bound_revision=int(bound["bound_revision"]),
+                    expected_status=bound["status"],
+                    expected_state_version=int(bound["state_version"]),
+                    event_type="CANDIDATE_STALE_EXPIRED",
+                    reason=lineage_block_reason,
+                    _candidate_transaction=conn,
+                    now=now,
+                )
+                if res.get("reason") == "orphaned_attempt_marked_uncertain":
+                    self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
+                if res.get("status") == "rejected":
+                    had_deferred = True
+                    continue
+                self._save_state(conn, case, "suppressed", lineage_block_reason, now)
+                continue
+
+            if decision.status == "resolved":
+                close = "completed" if decision.reason in {"confirmed_completion", "response_acknowledged"} else "cancelled"
+                if self._close(conn, scope, bound, close, fact["id"], fact["revision"], now):
+                    self._save_state(conn, case, "suppressed", decision.reason, now)
+                else:
+                    had_deferred = True
+                continue
+            if decision.status == "stale":
+                res = self.store.transition_status(
+                    bound["id"],
+                    "expired",
+                    ctx=fu_ctx,
+                    actor="m5_policy",
+                    respect_active_lease=True,
+                    expected_bound_fact_id=bound["bound_fact_id"],
+                    expected_bound_revision=int(bound["bound_revision"]),
+                    expected_status=bound["status"],
+                    expected_state_version=int(bound["state_version"]),
+                    event_type="CANDIDATE_STALE_EXPIRED",
+                    reason=decision.reason,
+                    _candidate_transaction=conn,
+                    now=now,
+                )
+                if res.get("reason") == "orphaned_attempt_marked_uncertain":
+                    self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
+                if res.get("status") == "rejected":
+                    had_deferred = True
+                    continue
+                self._save_state(conn, case, "stale", decision.reason, now)
+                continue
+            if decision.status == "suppressed":
+                res = self.store.transition_status(
+                    bound["id"],
+                    "expired",
+                    ctx=fu_ctx,
+                    actor="m5_policy",
+                    respect_active_lease=True,
+                    expected_bound_fact_id=bound["bound_fact_id"],
+                    expected_bound_revision=int(bound["bound_revision"]),
+                    expected_status=bound["status"],
+                    expected_state_version=int(bound["state_version"]),
+                    event_type="CANDIDATE_STALE_EXPIRED",
+                    reason=decision.reason,
+                    _candidate_transaction=conn,
+                    now=now,
+                )
+                if res.get("reason") == "orphaned_attempt_marked_uncertain":
+                    self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
+                if res.get("status") == "rejected":
+                    had_deferred = True
+                    continue
+                self._save_state(conn, case, "suppressed", decision.reason, now)
+                continue
+            if decision.status != "eligible":
+                # Fail closed on proposed/non-eligible classifications after policy change.
+                continue
+
+            try:
+                existing_cond = json.loads(bound["condition_json"] or "{}")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(existing_cond, dict):
+                continue
+            updated_cond = dict(existing_cond)
+            updated_cond["bridge_m5_grant"] = scope.grant
+            if state["level"] < LEVELS["enroll"]:
+                updated_cond.pop("bridge_m4_review", None)
+            elif existing_cond.get("bridge_m4_review") is True or case["decision"] == "enrolled":
+                updated_cond["bridge_m4_review"] = True
+
+            res = self.store.transition_status(
+                bound["id"],
+                bound["status"],
+                ctx=fu_ctx,
+                actor="m5_policy",
+                respect_active_lease=True,
+                expected_bound_fact_id=bound["bound_fact_id"],
+                expected_bound_revision=int(bound["bound_revision"]),
+                expected_status=bound["status"],
+                expected_state_version=int(bound["state_version"]),
+                event_type="CANDIDATE_GRANT_RECONCILED",
+                reason="consent_epoch_renewed",
+                condition=updated_cond,
+                _candidate_transaction=conn,
+                now=now,
+            )
+            if res.get("reason") == "orphaned_attempt_marked_uncertain":
+                self._handle_tx_result(res, bound, scope, grant=fu_ctx.candidate_grant)
+            if res.get("status") == "rejected":
+                had_deferred = True
+                continue
+            new_decision = "enrolled" if updated_cond.get("bridge_m4_review") is True else "accepted"
+            conn.execute(
+                """UPDATE candidate_cases
+                   SET policy_epoch = ?, decision = ?, reason = 'grant_reconciled',
+                       updated_at = ?, state_version = state_version + 1
+                   WHERE id = ?""",
+                (state["epoch"], new_decision, ts, case["id"]),
+            )
+
+        if len(rows) == SWEEP_SIZE:
+            state["grant_reconcile_cursor"] = rows[-1]["id"]
+            if had_deferred:
+                state["grant_reconcile_retry"] = True
+        elif had_deferred or state.pop("grant_reconcile_retry", False):
+            state["grant_reconcile_cursor"] = ""
+        else:
+            state.pop("grant_reconcile_cursor", None)
+            state["grant_reconcile_epoch"] = state["epoch"]
 
     def _consume(self, conn, scope, state, action, fact_id, now, *, event_ts="", fresh_active_in_tick=None):
         existing = self._case(conn, fact_id)
@@ -1495,65 +1779,12 @@ class CandidateProcessor:
         # Enforce suppression, uncertain-delivery quarantine, and lifetime send budget across
         # dedup_lineage_episode_keys (including cross-category dedup pairs), explicitly excluding
         # this case and its own bound follow-up so a winner never self-suppresses.
-        lineage_suppressed_reason = None
-        lineage_uncertain = False
-        other_lineage_sends = 0
-        raw_env = (fact.get("structured") or {}).get("followup_v1")
-        lineage_eps = raw_env.get("dedup_lineage_episode_keys") if isinstance(raw_env, dict) else None
-        if isinstance(lineage_eps, list):
-            cats = tuple(
-                dict.fromkeys(
-                    c for c in (decision.category, "appointment", "task", "commitment", "outcome_checkin") if c
-                )
-            )
-            lineage_keys = list(
-                dict.fromkeys(
-                    fingerprint([cat, ep])
-                    for ep in lineage_eps[:8]
-                    if isinstance(ep, str) and SAFE_ID.fullmatch(ep)
-                    for cat in cats
-                )
-            )
-            if lineage_keys:
-                lph = ",".join("?" for _ in lineage_keys)
-                lcases = conn.execute(
-                    f"SELECT id, decision, reason, followup_id FROM candidate_cases WHERE scope=? AND case_key IN ({lph})",
-                    (self.scope_id, *lineage_keys),
-                ).fetchall()
-                for lc in lcases:
-                    if case is not None and lc["id"] == case["id"]:
-                        continue
-                    if (
-                        lineage_suppressed_reason is None
-                        and lc["decision"] == "suppressed"
-                        and lc["reason"] in {"owner_cancelled", "owner_dismissed", "owner_suppressed"}
-                    ):
-                        lineage_suppressed_reason = lc["reason"]
-                    if lc["followup_id"]:
-                        if bound is not None and lc["followup_id"] == bound["id"]:
-                            continue
-                        lfu = conn.execute(
-                            "SELECT id, status, sends_count FROM followups WHERE id=?", (lc["followup_id"],)
-                        ).fetchone()
-                        if lfu is not None:
-                            if lfu["status"] == "cancelled" and lineage_suppressed_reason is None:
-                                lineage_suppressed_reason = "owner_cancelled"
-                            if lfu["status"] == "uncertain_sent":
-                                lineage_uncertain = True
-                            else:
-                                att_unc = conn.execute(
-                                    "SELECT 1 FROM delivery_attempts WHERE followup_id=? AND status IN ('claimed','uncertain') LIMIT 1",
-                                    (lfu["id"],),
-                                ).fetchone()
-                                if att_unc is not None:
-                                    lineage_uncertain = True
-                            other_lineage_sends += int(lfu["sends_count"] or 0)
-
-        lineage_block_reason = lineage_suppressed_reason or (
-            "lineage_uncertain_delivery"
-            if lineage_uncertain
-            else ("lineage_budget_exhausted" if other_lineage_sends >= 1 else None)
-        )
+        (
+            lineage_suppressed_reason,
+            lineage_uncertain,
+            other_lineage_sends,
+            lineage_block_reason,
+        ) = self._lineage_block_state(conn, case, bound, fact, decision)
 
         status, reason = decision.status, decision.reason
         followup_id = bound["id"] if bound is not None else None
