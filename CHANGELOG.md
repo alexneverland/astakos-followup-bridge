@@ -4,6 +4,13 @@ All notable milestones for `astakos-followup-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.1.0-rc.13] - 2027-01-02
+
+- Publish the machine-readable, versioned capability contract `astakos_capabilities.json` (`contract_version: 1`, `schema: {bridge_db: 6, memory_db: 3}`, `verified_dedup_safety: v1`, `authoritative_policy_status: v1`) alongside `plugin.yaml` and `__init__.py` in both repo root and `integration/hermes/astakos-followup-bridge/`, plus validation helpers in `astakos_followup_bridge/capabilities.py` ([PR #47](https://github.com/alexneverland/astakos-followup-bridge/pull/47)).
+- Enforce 3-file parity (`plugin.yaml`, `__init__.py`, `astakos_capabilities.json`) in CI so future compatible Bridge releases work with existing Memory and Explorer installs without release-version allowlist edits.
+- Add `MANIFEST.in` so the official source distribution (`astakos_followup_bridge-0.1.0rc13.tar.gz`) includes `plugin.yaml`, `__init__.py`, `astakos_capabilities.json`, `integration/hermes/astakos-followup-bridge/{plugin.yaml,__init__.py,astakos_capabilities.json}`, `integration/hermes/scripts/bridge-*.py`, `integration/hermes/config.example.yaml`, and `astakos_followup_bridge/capabilities.py` (note: the Python wheel alone contains `capabilities.py` but not `plugin.yaml` or `astakos_capabilities.json`).
+- Pair with Astakos Memory `v0.2.0-rc.25` (CI pinned to immutable release commit `c9502657f1ca367c8bbf398279baf997a8e54363`; `v0.2.0-rc.18` compatibility retained in CI) and Astakos Memory Explorer `v1.0.0-rc.7` (Schema v6, 6 tools, zero extra LLM calls).
+
 ## [0.1.0-rc.12] - 2027-01-01
 
 - Add bounded, deterministic consent-renewal grant reconciliation in `candidates.py` and `bridge_store.py` so eligible active M5 follow-ups are no longer silently orphaned after legitimate owner policy-epoch renewals ([PR #45](https://github.com/alexneverland/astakos-followup-bridge/pull/45)), preserving follow-up identity, schedule, deadlines, lifetime send budgets, suppression, authorization boundaries, and `uncertain_sent` quarantine without requiring a new Memory revision or an LLM call.

@@ -1,0 +1,4 @@
+include CHANGELOG.md LICENSE README.md SECURITY.md
+include plugin.yaml __init__.py astakos_capabilities.json
+recursive-include integration *
+recursive-include docs *.md
