@@ -99,7 +99,7 @@ from .structured_rules import (
     validate_condition_rules,
 )
 
-__version__ = "0.1.0rc12"
+__version__ = "0.1.0rc13"
 
 __all__ = [
     "ALL_KNOWN_VISIBILITIES",

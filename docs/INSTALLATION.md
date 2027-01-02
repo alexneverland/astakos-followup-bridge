@@ -1,13 +1,13 @@
-# Installation: v0.1.0-rc.12
+# Installation: v0.1.0-rc.13
 
-This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14, the paired Astakos Memory build (`v0.2.0-rc.24` recommended; `v0.2.0-rc.18` compatibility verified in CI; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`), and Astakos Memory Explorer `v1.0.0-rc.6`. Marketplace admission has not occurred; the release requires manual setup.
+This independent community pre-release requires a compatible Hermes runtime, Python 3.11–3.14, the paired Astakos Memory build (`v0.2.0-rc.25` recommended; `v0.2.0-rc.18` compatibility verified in CI; install and upgrade Memory first — agent write tools require the paired Memory `batch_confirmation` module and fail closed on older builds, while cron/shadow/slash commands remain compatible with `beta.5`–`beta.9`), and Astakos Memory Explorer `v1.0.0-rc.7`. Marketplace admission has not occurred; the release requires manual setup.
 
 ## 1. Prepare
 
-Check out the exact v0.1.0-rc.12 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
+Check out the exact v0.1.0-rc.13 release. Select the intended Hermes profile and discover its actual Python and CLI executables. Verify IANA timezone data (on Windows, the runtime needs `tzdata`). Back up the profile config and SQLite databases, and stop active workers before copying code. Use only a verified linked owner's personal Telegram DM.
 
 ```bash
-git clone --branch v0.1.0-rc.12 https://github.com/alexneverland/astakos-followup-bridge.git
+git clone --branch v0.1.0-rc.13 https://github.com/alexneverland/astakos-followup-bridge.git
 cd astakos-followup-bridge
 ```
 
@@ -53,7 +53,7 @@ Use `/bridge live off` and `/bridge auto off` for the corresponding grants. Paus
 
 ## Development vs installation
 
-The release's manual layout assembles the Python package beside the plugin entrypoint, manifest, and capability contract (`astakos_capabilities.json`). Installing only the integration subdirectory is insufficient. Copy `plugin.yaml`, `__init__.py`, and `astakos_capabilities.json` together with `astakos_followup_bridge/*.py` so Memory and Explorer can negotiate compatibility without release-version allowlist updates. A breaking change to `contract_version`, schema versions, or a capability contract version requires upgrading the corresponding consumer plugins. A clean catalog-compatible distribution and documented public API migration remain future work.
+The release's manual layout assembles the Python package beside the plugin entrypoint, manifest, and capability contract (`astakos_capabilities.json`). Installing only the integration subdirectory is insufficient, and the Python wheel alone does not contain `plugin.yaml` or `astakos_capabilities.json`. Starting with `v0.1.0-rc.13`, the source distribution (`astakos_followup_bridge-0.1.0rc13.tar.gz`) includes `MANIFEST.in` packaging for `plugin.yaml`, `__init__.py`, `astakos_capabilities.json`, `integration/hermes/astakos-followup-bridge/{plugin.yaml,__init__.py,astakos_capabilities.json}`, `integration/hermes/scripts/bridge-*.py`, and `astakos_followup_bridge/*.py` (including `capabilities.py`). Copy `plugin.yaml`, `__init__.py`, and `astakos_capabilities.json` together with `astakos_followup_bridge/*.py` into `$ProfileHome/plugins/astakos-followup-bridge/` so Memory and Explorer can negotiate compatibility without release-version allowlist updates. A breaking change to `contract_version`, schema versions, or a capability contract version requires upgrading the corresponding consumer plugins. A clean catalog-compatible distribution and documented public API migration remain future work.
 
 The development branch also contains a repository-root manifest and entrypoint for distribution validation. They are kept in parity with the manual deployment files. The root is not yet a supported one-command installer: manual script provisioning and the consent steps above are still required.
 
