@@ -1,0 +1,23 @@
+{
+  "contract_version": 1,
+  "plugin": "astakos-followup-bridge",
+  "schema": {
+    "bridge_db": 6,
+    "memory_db": 3
+  },
+  "capabilities": {
+    "verified_dedup_safety": {
+      "version": 1,
+      "suppression_enforcement": true,
+      "final_send_fencing": true,
+      "lineage_budget_preservation": true
+    },
+    "authoritative_policy_status": {
+      "version": 1,
+      "companion_entry": "astakos_followup_bridge.companion:Companion",
+      "live_status_method": "live_status",
+      "auto_signature_entry": "astakos_followup_bridge.candidates:_signature",
+      "readonly_safe": true
+    }
+  }
+}

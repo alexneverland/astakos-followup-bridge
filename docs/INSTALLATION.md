@@ -53,7 +53,7 @@ Use `/bridge live off` and `/bridge auto off` for the corresponding grants. Paus
 
 ## Development vs installation
 
-The release's manual layout assembles the Python package beside the plugin entrypoint. Installing only the integration subdirectory is insufficient. A clean catalog-compatible distribution and documented public API migration remain future work.
+The release's manual layout assembles the Python package beside the plugin entrypoint, manifest, and capability contract (`astakos_capabilities.json`). Installing only the integration subdirectory is insufficient. Copy `plugin.yaml`, `__init__.py`, and `astakos_capabilities.json` together with `astakos_followup_bridge/*.py` so Memory and Explorer can negotiate compatibility without release-version allowlist updates. A breaking change to `contract_version`, schema versions, or a capability contract version requires upgrading the corresponding consumer plugins. A clean catalog-compatible distribution and documented public API migration remain future work.
 
 The development branch also contains a repository-root manifest and entrypoint for distribution validation. They are kept in parity with the manual deployment files. The root is not yet a supported one-command installer: manual script provisioning and the consent steps above are still required.
 
