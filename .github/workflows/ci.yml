@@ -50,7 +50,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
       - name: Verify source distribution entrypoint parity
-        run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py'))"
+        run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py','astakos_capabilities.json'))"
 
   paired-memory-tests:
     env:
@@ -99,7 +99,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
       - name: Verify source distribution entrypoint parity
-        run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py'))"
+        run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py','astakos_capabilities.json'))"
 
   paired-memory-rc18-compat:
     env:
@@ -147,4 +147,4 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
       - name: Verify source distribution entrypoint parity
-        run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py'))"
+        run: python -c "from pathlib import Path; p=Path('integration/hermes/astakos-followup-bridge'); assert all(Path(n).read_bytes().replace(b'\r\n',b'\n')==(p/n).read_bytes().replace(b'\r\n',b'\n') for n in ('plugin.yaml','__init__.py','astakos_capabilities.json'))"

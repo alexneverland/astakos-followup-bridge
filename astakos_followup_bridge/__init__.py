@@ -85,6 +85,12 @@ from .secrets import (
     redact_secrets,
     validate_transport_message_id,
 )
+from .capabilities import (
+    BRIDGE_CAPABILITIES,
+    CAPABILITY_CONTRACT_VERSION,
+    build_bridge_capabilities,
+    validate_bridge_capabilities,
+)
 from .structured_rules import (
     canonical_structured_sha256,
     evaluate_binding_rule,
@@ -105,10 +111,12 @@ __all__ = [
     "AstakosSchemaVersionError",
     "AutonomousCoexistenceReader",
     "AutonomousSnapshot",
+    "BRIDGE_CAPABILITIES",
     "BRIDGE_VISIBILITIES",
     "BatchGateDecision",
     "BridgeAccessContext",
     "BridgeStore",
+    "CAPABILITY_CONTRACT_VERSION",
     "CuratorLogPage",
     "DELIVERY_ATTEMPT_STATUSES",
     "DeliveryReport",
@@ -141,6 +149,7 @@ __all__ = [
     "TRIGGER_KINDS",
     "TimezoneDatabaseUnavailableError",
     "__version__",
+    "build_bridge_capabilities",
     "can_access_followup",
     "can_bind_fact",
     "can_link_fact",
@@ -168,6 +177,7 @@ __all__ = [
     "sql_astakos_retrieval_filter",
     "utc_now",
     "validate_condition_rules",
+    "validate_bridge_capabilities",
     "validate_timezone",
     "validate_transport_message_id",
 ]
